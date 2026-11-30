@@ -1,0 +1,13 @@
+# Instance-level hermeto generic-fetcher lock file for fabric-access-ai-dev.
+# Consumed by the {"type":"generic","path":"."} prefetch entry; artifacts land
+# at /cachi2/output/deps/generic/<filename> during hermetic builds.
+# The sha256 matches the pin verified in setup.sh.
+---
+metadata:
+  version: "1.0"
+artifacts:
+  # PostgreSQL 16.16 source — setup.sh compiles the server and clients into
+  # /opt/rbac-postgres (UBI publishes no PostgreSQL 16 server RPM).
+  - download_url: https://ftp.postgresql.org/pub/source/v16.16/postgresql-16.16.tar.gz
+    checksum: sha256:3e930f3366f675ab26e873d16201201f8e9b6d9bc13686e4465380271145ea2d
+    filename: postgresql-16.16.tar.gz
