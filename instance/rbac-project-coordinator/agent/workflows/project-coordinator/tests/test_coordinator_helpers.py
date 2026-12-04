@@ -24,6 +24,46 @@ TEAM_ID = "b3a2bba6-3493-446f-aa14-a58d8b2334b8"
 CONFIG = ("dev-bot-coordinator", TEAM_FIELD, "hcc-ai-platform-accessmanagement")
 
 
+def test_sandbox_coordinator_identity_comes_from_dispatcher_input(tmp_path, monkeypatch):
+    input_file = tmp_path / "rehor-input.json"
+    input_file.write_text(json.dumps({
+        "schemaVersion": 1,
+        "metadata": {
+            "action": "start",
+            "scripts": [{"name": "fabric-project-state", "status": "start"}],
+            "verifiedJiraAccountId": "jira-account-123",
+        },
+        "prompt": "Coordinator work",
+    }))
+    input_file.chmod(0o600)
+    monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
+    monkeypatch.setenv("REHOR_INPUT_FILE", str(input_file))
+    monkeypatch.setenv("BOT_COORDINATOR_JIRA_BOT_ID", "stale-configured-id")
+    monkeypatch.setenv("FABRIC_COORDINATOR_JIRA_BOT_ID", "stale-sandbox-id")
+    assert coordinator.coordinator_bot_id() == "jira-account-123"
+
+
+def test_sandbox_coordinator_identity_fails_closed_when_dispatcher_input_is_missing(tmp_path, monkeypatch):
+    input_file = tmp_path / "rehor-input.json"
+    input_file.write_text(json.dumps({
+        "schemaVersion": 1,
+        "metadata": {"action": "start", "scripts": []},
+        "prompt": "Coordinator work",
+    }))
+    input_file.chmod(0o600)
+    monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
+    monkeypatch.setenv("REHOR_INPUT_FILE", str(input_file))
+    with pytest.raises(RuntimeError, match="did not supply a valid Coordinator Jira identity"):
+        coordinator.coordinator_bot_id()
+
+
+def test_legacy_coordinator_identity_keeps_authenticated_myself_lookup(monkeypatch):
+    monkeypatch.setenv("REHOR_INPUT_SOURCE", "legacy")
+    monkeypatch.setenv("JIRA_MCP_URL", "https://gateway.example/jira/mcp")
+    monkeypatch.setattr(coordinator, "authenticated_jira_bot_id", lambda endpoint: endpoint)
+    assert coordinator.coordinator_bot_id() == "https://gateway.example/jira/mcp"
+
+
 def issue(key: str, *, parent: str | None = "RHCLOUD-100", team: str = TEAM_ID, labels=None, status="New", links=None, summary=None, description="Clear acceptance criteria") -> dict:
     data = {
         "key": key,

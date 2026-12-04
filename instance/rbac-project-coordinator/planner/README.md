@@ -176,20 +176,15 @@ deployment parameter.
 | `BOT_PLANNER_DOCS_BASE_URL` | HTTPS repository or directory used to resolve relative Git paths |
 | `BOT_PLANNER_DOCS_GLOB` | Default directory filter, `*.md` |
 | `BOT_PLANNER_DOCS_ALLOWED_REPOSITORIES` | Comma separated HTTPS repositories approved for full document URL declarations. The base repository and supported HTTPS upstreams in the review catalog are also allowed. |
-| `BOT_COORDINATOR_JIRA_BOT_ID` | Jira `accountId` of the Coordinator service account |
 
-The Coordinator uses the Jira account ID configured by the operator. Store it
-as `BOT_COORDINATOR_JIRA_BOT_ID` in the `ai-dev-bot-config` Vault secret.
-The `fabric-access-rehor` ExternalSecret projects that key into the runtime
-secret. The dispatcher passes it to the preflight as `jiraBotAccountId` and
-to the agent sandbox as `FABRIC_COORDINATOR_JIRA_BOT_ID`; legacy deployments
-may set `BOT_COORDINATOR_JIRA_BOT_ID` directly. The ID is compared with each Jira
-comment author's account ID to recognize Coordinator receipts and ignore the
-bot's own comments. If it is missing or malformed, the Coordinator stops
-without trusting receipts or application markers. Jira issue permissions
-determine which people can comment and request coordinator actions. For an
-older active plan, submit a fresh approval to record its verified snapshot
-before automatic handoff resumes.
+The dispatcher reads Jira `/myself` through its authenticated host-side route
+and passes the verified account ID in the sandbox input envelope's
+`metadata.verifiedJiraAccountId`. Coordinator helpers compare that value with
+Jira comment authors to recognize receipts and ignore the bot's own comments;
+they do not call Jira REST from the sandbox. No Jira account ID Vault setting
+is required. Jira issue permissions determine which people can comment and
+request coordinator actions. For an older active plan, submit a fresh approval
+to record its verified snapshot before automatic handoff resumes.
 
 If no repo labels and no project documentation can be loaded, the planner
 posts a context-gap comment and does not draft a technical plan. Add project

@@ -26,26 +26,16 @@ const EXPECTED_SANDBOX = {
   "rbac-project-coordinator": {
     AGENTS_CONFIG_PATH: reference("AGENTS_CONFIG_PATH"),
     FABRIC_PLANNER_DOCS_BASE_URL: reference("BOT_PLANNER_DOCS_BASE_URL"),
-    FABRIC_COORDINATOR_JIRA_BOT_ID: reference("BOT_COORDINATOR_JIRA_BOT_ID"),
   },
 };
 
 // The catalog, review component and Slack keys supplied by App Interface.
 const EXPECTED_KEYS = [
   "AGENTS_CONFIG_PATH",
-  "BOT_COORDINATOR_JIRA_BOT_ID",
   "BOT_PLANNER_DOCS_BASE_URL",
   "bot-jira-component-id-insights-chrome",
   "slack-webhook-url",
 ].sort();
-const EXPECTED_REFERENCES = [
-  `${SECRET_NAME}:BOT_COORDINATOR_JIRA_BOT_ID`,
-  `${SECRET_NAME}:AGENTS_CONFIG_PATH`,
-  `${SECRET_NAME}:BOT_PLANNER_DOCS_BASE_URL`,
-  `${SECRET_NAME}:bot-jira-component-id-insights-chrome`,
-  `${SECRET_NAME}:slack-webhook-url`,
-].sort();
-
 test("every profile declares its exact sandbox.env map over the remaining keys", async () => {
   const profiles = await discoverAgentProfiles(fileURLToPath(new URL("../../../../../", import.meta.url)));
   assert.equal(profiles.length, 5);
@@ -57,12 +47,12 @@ test("every profile declares its exact sandbox.env map over the remaining keys",
     assert.deepEqual(profile.sandboxEnv, expected, `sandbox.env map mismatch for ${name}`);
     for (const references of Object.values(profile.sandboxEnv).map((template) => scanSecretReferences(template))) {
       for (const item of references) {
-        assert.ok([SECRET_NAME, BOT_ID_SECRET_NAME].includes(item.name), `unexpected Secret name in ${name}`);
-        referenced.add(`${item.name}:${item.key}`);
+        assert.equal(item.name, SECRET_NAME, `unexpected Secret name in ${name}`);
+        referenced.add(item.key);
       }
     }
   }
-  assert.deepEqual([...referenced].sort(), EXPECTED_REFERENCES, "secret references must match the explicit map");
+  assert.deepEqual([...referenced].sort(), EXPECTED_KEYS, "referenced keys must be exactly the mapped key union");
 });
 
 test("every reference renders from synthetic data and a missing component key fails the review render", async () => {
