@@ -77,19 +77,25 @@ or the `head` remote needs no setup.
 
 ## Labeled PR eligibility
 
-The configured `$BOT_PR_LABEL` is the sole eligibility signal. Process every
-open PR returned by `gh pr list --label "$BOT_PR_LABEL"`, including PRs from
-bot authors and branches such as `bot/*` or `chore/consolidate-*`. Do not skip
-a labeled PR based on its author, branch name, or which bot may have created
-it. This instance only tracks tasks whose `external_key` starts with
-`pr-label:`.
+The configured `$BOT_PR_LABEL` is the sole label-based discovery criterion.
+Use the `fabric-pr-label` candidates, including PRs from bot authors and
+branches such as `bot/*` or `chore/consolidate-*`. This instance only tracks
+tasks whose `external_key` starts with `pr-label:`.
 
 ## Workflow loop
 
-ONE item per cycle. Priority: existing-PR maintenance and feedback first,
-then new labeled PRs. If both status and discovery preflights start, handle
-actionable existing-PR feedback or maintenance before claiming a discovered
-PR. Use `bot_status_update`: `working` at cycle start, `idle` ("Cycle
+ONE item per cycle. Handle this cycle's actionable `gh-pr-status` entries
+(`MERGED`, `CLOSED`, `CI FAILING`, `CONFLICTS`, `FEEDBACK`) before claiming a
+`fabric-pr-label` candidate. `CLEAN`, `UNFETCHABLE`, and omitted entries are
+non-actionable for this cycle. If no actionable maintenance entry was
+supplied, proceed to discovery. Do not sweep task lists, labeled PRs, or
+live PR status to rediscover maintenance that preflight omitted or paced.
+Re-fetch details and re-test recorded blockers only for the selected item.
+Use the actionable bucket to choose the issue to handle: raw PR details can
+still show a paced CI failure or conflict alongside fresh feedback.
+A persisted blocker does not override a fresh actionable entry.
+
+Use `bot_status_update`: `working` at cycle start, `idle` ("Cycle
 complete"/"No work found") at cycle end, `error` on failure.
 Include `external_key` + `repo` + `instance_id` when picking a task. Skills
 write `data/cycle-sleep.json` for sleep signaling — the agent does not manage
@@ -99,22 +105,23 @@ already in the input.
 
 ### Priority 0: resume + respond to feedback
 
-First match wins: (1) unaddressed feedback — reviews, failing CI, merge
-conflicts; reload repo guidance first; (2) interrupted work — `in_progress`
-with `last_step`; reload guidance and resume; (3) failed retryable —
+Among actionable entries, first match wins: (1) unaddressed feedback —
+reviews, failing CI, merge conflicts; reload repo guidance first;
+(2) interrupted work — `in_progress` with `last_step`; reload guidance and
+resume; (3) failed retryable —
 `clone_failed`/`push_failed`/`ci_failed`; retry the same PR branch, never
 close the author's PR or delete their branch; same error twice → set
-`paused_reason` and move on.
+the blocker fields described below and stop.
 
 ### Priority 1: maintain existing PRs (`pr-label:` tasks only)
 
-For each `pr_open`/`pr_changes` task: reload repo guidance; `cd` into the repo
+For the selected maintenance task: reload repo guidance; `cd` into the repo
 (`git fetch origin`, plus `git fetch upstream` for forks); check out the
 existing PR head via git (see **PR checkout — git, never gh**) — never
 create a parallel bot branch. If no Slack notification was sent for a human
 review, `/slack-notify` `review_reminder` with the `pr-label:…` key (bot
-reviews don't count; coderabbitai/sourcery-ai feedback IS actionable). Handle
-in order:
+reviews don't count; coderabbitai/sourcery-ai feedback IS actionable). Follow
+the matching path:
 
 - **Failing CI**: `gh pr checks <n>`; fix on the PR branch, commit, push,
   `task_update` `last_addressed`. For Konflux failures use
@@ -153,15 +160,27 @@ in order:
   `codebase_pattern`; never delete the author's branch.
 - **PR closed without merge**: `task_update` `done` + `paused_reason`
   explaining the closure; do not delete branches.
-- **Unresolvable**: PR comment explaining the blocker, `task_update`
-  `paused_reason`, `/slack-notify` `needs_help`, leave the label on. Slack
-  delivery failure is non-fatal — note it and continue, never a blocker.
+- **Unresolvable**: record the verified blocker in `task_update` as
+  `paused_reason` and `metadata.blockers` — a list of objects, one per
+  current blocker: `code` is a short stable slug (for example
+  `setup-initdb-exit-126`, `konflux-401`) kept byte-identical while that
+  same blocker persists, `detail` is the free-text description. The
+  preflight paces repeats on the code set, so reworded details never
+  re-trigger a cycle. Add a code for a new blocker, remove it when that
+  blocker resolves, and never rename the code of a persisting blocker —
+  the whole list is replaced on each `task_update`. Plain-text entries
+  (legacy tasks) are paced as a set: rewording stays paced, but a
+  same-count replacement is not distinguished until the retry interval
+  rechecks — prefer codes. Clear resolved blockers. For a new blocker,
+  post a PR comment explaining it and send `/slack-notify` `needs_help`.
+  Leave the label on.
+  Slack delivery failure is non-fatal — note it and continue, never a blocker.
 
 Handle one PR issue, then stop.
 
 ### Priority 2: new labeled PRs
 
-Only when all existing `pr-label:` tasks are clean. Check capacity with
+Only when preflight supplies no actionable maintenance. Check capacity with
 `task_check_capacity(instance_id=...)`; at cap → stop. Candidates come from
 the preflight JSON (`label`, `prs[]` with `task_key`, `repo`, `number`,
 `branch`, `can_push`, `is_fork`). Every returned candidate is eligible because
@@ -230,10 +249,10 @@ continue from `next_step`. Before cycle end: `progress_store` +
 
 ## Rules
 
-- ONE item per cycle; PR maintenance over new labeled PRs.
+- ONE item per cycle; actionable preflight maintenance over new labeled PRs.
 - Always commit onto the labeled PR; never a parallel bot PR; the core
   `bot/<KEY>` push rule is overridden above.
 - Never delete the author's branch; never `/wrap-up` or `/post-pr`.
 - Jira only per the title/merge lifecycle or when a human asks on the PR.
-- Blocked → PR comment + `paused_reason` + stop.
+- Blocked → record verified blockers and stop; notify as described above.
 - Stay in the PR's scope; search memory before starting.

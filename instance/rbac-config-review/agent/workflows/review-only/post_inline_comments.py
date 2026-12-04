@@ -93,7 +93,12 @@ def main() -> None:
         ledger = json.loads(args.ledger.read_text())
         if not isinstance(ledger, list) or any(not isinstance(item, dict) for item in ledger):
             parser.error("--ledger must contain a JSON array of findings")
-        link_ids.update(item.get("id") for item in ledger if isinstance(item.get("id"), str))
+        # Rejected findings never receive inline comments and the summary
+        # never links them, so they carry no thread URL to require.
+        link_ids.update(
+            item.get("id") for item in ledger
+            if isinstance(item.get("id"), str) and item.get("status") != "rejected"
+        )
     if any(not isinstance(ident, str) or not re.fullmatch(r"F[1-9]\d*", ident) for ident in link_ids):
         parser.error("Finding links need IDs in the F1, F2, ... format")
     if not comments and not link_ids:

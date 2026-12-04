@@ -18,7 +18,11 @@ ubi_dnf=(dnf --disableplugin=subscription-manager --disablerepo='*' --enablerepo
     pg_version=16.16
     pg_sha256=3e930f3366f675ab26e873d16201201f8e9b6d9bc13686e4465380271145ea2d
     pg_archive="postgresql-$pg_version.tar.gz"
-    pg_prefix=/opt/rbac-postgres
+    # Keep the prefix inside /usr/local: the sandbox filesystem policy grants
+    # execute under /usr (the gateway baseline), while /opt outside /opt/rehor
+    # and /opt/opencode is denied. /usr/local/bin symlinks into /opt/rbac-postgres
+    # therefore failed with EACCES under the OpenShell Landlock supervisor.
+    pg_prefix=/usr/local/rbac-postgres
     build_dir=$(mktemp -d)
     trap 'rm -rf -- "$build_dir"' EXIT
     cd "$build_dir"
