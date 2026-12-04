@@ -26,12 +26,14 @@ const EXPECTED_SANDBOX = {
   "rbac-project-coordinator": {
     AGENTS_CONFIG_PATH: reference("AGENTS_CONFIG_PATH"),
     FABRIC_PLANNER_DOCS_BASE_URL: reference("BOT_PLANNER_DOCS_BASE_URL"),
+    FABRIC_COORDINATOR_JIRA_BOT_ID: reference("BOT_COORDINATOR_JIRA_BOT_ID"),
   },
 };
 
 // The catalog, review component and Slack keys supplied by App Interface.
 const EXPECTED_KEYS = [
   "AGENTS_CONFIG_PATH",
+  "BOT_COORDINATOR_JIRA_BOT_ID",
   "BOT_PLANNER_DOCS_BASE_URL",
   "bot-jira-component-id-insights-chrome",
   "slack-webhook-url",

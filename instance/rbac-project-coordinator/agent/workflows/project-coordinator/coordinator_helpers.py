@@ -7,9 +7,7 @@ import json
 import os
 import re
 from collections import defaultdict
-from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 from jira_mcp import jira_call
 from fabric_agent_catalog import CatalogError, load_catalog
@@ -104,29 +102,17 @@ def jira_author_id(comment: dict) -> str:
     return account if isinstance(account, str) and ACCOUNT_ID_RE.fullmatch(account) else ""
 
 
-@lru_cache(maxsize=1)
-def authenticated_jira_bot_id(endpoint: str) -> str:
-    from bot.sandbox_transport import mcp_headers, no_redirect_client
-
-    route = urlsplit(endpoint)
-    headers = mcp_headers("jira", endpoint)
-    if route.scheme != "https" or route.path != "/jira/mcp" or not headers:
-        raise RuntimeError("Coordinator Jira identity requires the authenticated services gateway")
-    target = urlunsplit((route.scheme, route.netloc, "/jira/rest/api/2/myself", "", ""))
-    try:
-        with no_redirect_client(headers=headers, timeout=15) as client:
-            response = client.get(target)
-            response.raise_for_status()
-            account = jira_author_id({"author": response.json()})
-    except Exception:
-        raise RuntimeError("Could not verify the coordinator Jira account") from None
-    if not account:
-        raise RuntimeError("The services gateway returned no Jira account ID")
-    return account
-
-
 def coordinator_bot_id() -> str:
-    return authenticated_jira_bot_id(os.getenv("JIRA_MCP_URL", "").rstrip("/"))
+    """Read the configured Jira account ID for this Coordinator deployment."""
+    account = (
+        os.getenv("FABRIC_COORDINATOR_JIRA_BOT_ID", "").strip()
+        or os.getenv("BOT_COORDINATOR_JIRA_BOT_ID", "").strip()
+    )
+    if not account:
+        raise RuntimeError("Coordinator Jira bot ID is not configured")
+    if not ACCOUNT_ID_RE.fullmatch(account):
+        raise RuntimeError("Coordinator Jira bot ID is invalid")
+    return account
 
 
 def is_bot_authored(comment: dict) -> bool:

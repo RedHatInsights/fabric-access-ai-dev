@@ -22,8 +22,9 @@ test("coordinator preflight declares current catalog settings without project se
     implementationLabel: "hcc-ai-platform-accessmanagement",
     project: "RHCLOUD",
     includeBacklog: true,
+    jiraBotAccountId: "${{ secret('fabric-access-rehor', 'BOT_COORDINATOR_JIRA_BOT_ID') }}",
   });
-  assert.equal(containsSecretTemplate(entry.with), false);
+  assert.equal(containsSecretTemplate(entry.with), true);
   assert.equal(coordinator.sandboxEnv.FABRIC_JIRA_PROJECT, undefined);
   assert.equal(entry.with.controlLabel, coordinatorAgent.trigger.jira.labels[0]);
   assert.equal(entry.with.teamFieldId, team.jira_team_field_id);
@@ -50,5 +51,8 @@ test("coordinator preflight declares current catalog settings without project se
     }
     assert.equal(config.ok, true, `${profile.name}: ${JSON.stringify(config)}`);
   }
-  assert.equal(validateResolvedParams(registry.get("fabric-project-state"), entry.with).ok, true);
+  assert.equal(validateResolvedParams(registry.get("fabric-project-state"), {
+    ...entry.with,
+    jiraBotAccountId: "configured-bot-account",
+  }).ok, true);
 });
