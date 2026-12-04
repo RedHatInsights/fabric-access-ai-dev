@@ -17,11 +17,11 @@ sandbox:
   env:
     AGENTS_CONFIG_PATH: "${{ secret('fabric-access-rehor', 'AGENTS_CONFIG_PATH') }}"
     FABRIC_PLANNER_DOCS_BASE_URL: "${{ secret('fabric-access-rehor', 'BOT_PLANNER_DOCS_BASE_URL') }}"
-    FABRIC_COORDINATOR_JIRA_BOT_ID: "${{ secret('fabric-access-rehor', 'BOT_COORDINATOR_JIRA_BOT_ID') }}"
+    FABRIC_COORDINATOR_JIRA_BOT_ID: "${{ secret('ai-dev-bot-config', 'BOT_COORDINATOR_JIRA_BOT_ID') }}"
 preflights:
   - id: fabric-project-state
     with:
-      jiraBotAccountId: "${{ secret('fabric-access-rehor', 'BOT_COORDINATOR_JIRA_BOT_ID') }}"
+      jiraBotAccountId: "${{ secret('ai-dev-bot-config', 'BOT_COORDINATOR_JIRA_BOT_ID') }}"
       controlLabel: dev-bot-coordinator
       # Keep this aligned with teams.console_access.jira_team_field_id in shared-agents.yaml.
       teamFieldId: customfield_10001

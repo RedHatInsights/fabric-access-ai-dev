@@ -179,7 +179,7 @@ deployment parameter.
 | `BOT_COORDINATOR_JIRA_BOT_ID` | Jira `accountId` of the Coordinator service account |
 
 The Coordinator uses the Jira account ID configured by the operator. Store it
-as `BOT_COORDINATOR_JIRA_BOT_ID` in the `fabric-access-rehor` Vault secret.
+as `BOT_COORDINATOR_JIRA_BOT_ID` in the `ai-dev-bot-config` Vault secret.
 The dispatcher passes it to the preflight as `jiraBotAccountId` and to the
 agent sandbox as `FABRIC_COORDINATOR_JIRA_BOT_ID`; legacy deployments may set
 `BOT_COORDINATOR_JIRA_BOT_ID` directly. The ID is compared with each Jira
