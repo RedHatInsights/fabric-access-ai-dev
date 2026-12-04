@@ -5,8 +5,7 @@ import { discoverAgentProfiles } from "../../../../../dev-bot/packages/agent-dis
 import { renderSandboxEnvironment, scanSecretReferences } from "../../../../../dev-bot/packages/agent-dispatcher/dist/secret-rendering.js";
 
 const SECRET_NAME = "fabric-access-rehor";
-const BOT_ID_SECRET_NAME = "ai-dev-bot-config";
-const reference = (key, name = SECRET_NAME) => "${{ secret('" + name + "', '" + key + "') }}";
+const reference = (key) => "${{ secret('fabric-access-rehor', '" + key + "') }}";
 
 // The exact per-profile sandbox.env maps. Every FABRIC_ name is a nonreserved
 // alias the pinned dispatcher accepts where reserved BOT_ names are rejected;
@@ -27,7 +26,7 @@ const EXPECTED_SANDBOX = {
   "rbac-project-coordinator": {
     AGENTS_CONFIG_PATH: reference("AGENTS_CONFIG_PATH"),
     FABRIC_PLANNER_DOCS_BASE_URL: reference("BOT_PLANNER_DOCS_BASE_URL"),
-    FABRIC_COORDINATOR_JIRA_BOT_ID: reference("BOT_COORDINATOR_JIRA_BOT_ID", BOT_ID_SECRET_NAME),
+    FABRIC_COORDINATOR_JIRA_BOT_ID: reference("BOT_COORDINATOR_JIRA_BOT_ID"),
   },
 };
 
@@ -40,7 +39,7 @@ const EXPECTED_KEYS = [
   "slack-webhook-url",
 ].sort();
 const EXPECTED_REFERENCES = [
-  `${BOT_ID_SECRET_NAME}:BOT_COORDINATOR_JIRA_BOT_ID`,
+  `${SECRET_NAME}:BOT_COORDINATOR_JIRA_BOT_ID`,
   `${SECRET_NAME}:AGENTS_CONFIG_PATH`,
   `${SECRET_NAME}:BOT_PLANNER_DOCS_BASE_URL`,
   `${SECRET_NAME}:bot-jira-component-id-insights-chrome`,
@@ -70,7 +69,7 @@ test("every reference renders from synthetic data and a missing component key fa
   const profiles = await discoverAgentProfiles(fileURLToPath(new URL("../../../../../", import.meta.url)));
   const synthetic = new Map(EXPECTED_KEYS.map((key) => [key, Buffer.from(`synthetic:${key}`)]));
   const reader = async (name) => {
-    assert.ok([SECRET_NAME, BOT_ID_SECRET_NAME].includes(name));
+    assert.equal(name, SECRET_NAME);
     return synthetic;
   };
   for (const profile of profiles) {
