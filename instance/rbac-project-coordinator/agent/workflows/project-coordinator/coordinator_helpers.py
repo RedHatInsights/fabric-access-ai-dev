@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
@@ -104,14 +105,60 @@ def jira_author_id(comment: dict) -> str:
     return account if isinstance(account, str) and ACCOUNT_ID_RE.fullmatch(account) else ""
 
 
+def coordinator_bot_id() -> str:
+    """Use dispatcher-verified identity in sandbox; preserve legacy auth locally."""
+    if os.getenv("REHOR_INPUT_SOURCE", "").strip() == "sandbox":
+        return dispatcher_verified_jira_bot_id()
+    return authenticated_jira_bot_id(os.getenv("JIRA_MCP_URL", "").rstrip("/"))
+
+
+def dispatcher_verified_jira_bot_id() -> str:
+    """Read the identity delivered in the protected dispatcher input envelope."""
+    path = os.getenv("REHOR_INPUT_FILE", "/tmp/rehor-input.json").strip()
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
+                raise ValueError("unsafe input file")
+            raw = stream.read(1_048_577)
+            if len(raw) > 1_048_576:
+                raise ValueError("input too large")
+        envelope = json.loads(raw)
+    except Exception:
+        raise RuntimeError("Could not read dispatcher-verified Coordinator Jira identity") from None
+    metadata = envelope.get("metadata") if isinstance(envelope, dict) else None
+    account = metadata.get("verifiedJiraAccountId") if isinstance(metadata, dict) else None
+    scripts = metadata.get("scripts") if isinstance(metadata, dict) else None
+    if (
+        not isinstance(envelope, dict)
+        or type(envelope.get("schemaVersion")) is not int
+        or envelope.get("schemaVersion") != 1
+        or not isinstance(metadata, dict)
+        or metadata.get("action") != "start"
+        or not isinstance(scripts, list)
+        or not any(
+            isinstance(item, dict)
+            and item.get("name") == "fabric-project-state"
+            and item.get("status") == "start"
+            for item in scripts
+        )
+        or not isinstance(account, str)
+        or not ACCOUNT_ID_RE.fullmatch(account)
+    ):
+        raise RuntimeError("Dispatcher did not supply a valid Coordinator Jira identity")
+    return account
+
+
 @lru_cache(maxsize=1)
 def authenticated_jira_bot_id(endpoint: str) -> str:
+    """Legacy-only `/myself` lookup for non-dispatcher local deployments."""
     from bot.sandbox_transport import mcp_headers, no_redirect_client
 
     route = urlsplit(endpoint)
     headers = mcp_headers("jira", endpoint)
     if route.scheme != "https" or route.path != "/jira/mcp" or not headers:
-        raise RuntimeError("Coordinator Jira identity requires the authenticated services gateway")
+        raise RuntimeError("Coordinator Jira identity requires an authenticated Jira route")
     target = urlunsplit((route.scheme, route.netloc, "/jira/rest/api/2/myself", "", ""))
     try:
         with no_redirect_client(headers=headers, timeout=15) as client:
@@ -121,12 +168,8 @@ def authenticated_jira_bot_id(endpoint: str) -> str:
     except Exception:
         raise RuntimeError("Could not verify the coordinator Jira account") from None
     if not account:
-        raise RuntimeError("The services gateway returned no Jira account ID")
+        raise RuntimeError("The Jira route returned no account ID")
     return account
-
-
-def coordinator_bot_id() -> str:
-    return authenticated_jira_bot_id(os.getenv("JIRA_MCP_URL", "").rstrip("/"))
 
 
 def is_bot_authored(comment: dict) -> bool:

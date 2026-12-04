@@ -177,13 +177,14 @@ deployment parameter.
 | `BOT_PLANNER_DOCS_GLOB` | Default directory filter, `*.md` |
 | `BOT_PLANNER_DOCS_ALLOWED_REPOSITORIES` | Comma separated HTTPS repositories approved for full document URL declarations. The base repository and supported HTTPS upstreams in the review catalog are also allowed. |
 
-The coordinator resolves its Jira account ID through the authenticated
-services gateway's Jira `/myself` endpoint and fails closed if the identity
-cannot be verified. Coordinator commands require a Jira account ID on the
-commenter and reject comments authored by the Coordinator itself. Jira issue
-permissions determine which people can comment and request coordinator
-actions. For an older active plan, submit a fresh approval to record its
-verified snapshot before automatic handoff resumes.
+The dispatcher reads Jira `/myself` through its authenticated host-side route
+and passes the verified account ID in the sandbox input envelope's
+`metadata.verifiedJiraAccountId`. Coordinator helpers compare that value with
+Jira comment authors to recognize receipts and ignore the bot's own comments;
+they do not call Jira REST from the sandbox. No Jira account ID Vault setting
+is required. Jira issue permissions determine which people can comment and
+request coordinator actions. For an older active plan, submit a fresh approval
+to record its verified snapshot before automatic handoff resumes.
 
 If no repo labels and no project documentation can be loaded, the planner
 posts a context-gap comment and does not draft a technical plan. Add project

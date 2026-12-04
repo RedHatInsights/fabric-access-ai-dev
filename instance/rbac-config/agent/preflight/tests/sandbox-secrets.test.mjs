@@ -36,7 +36,6 @@ const EXPECTED_KEYS = [
   "bot-jira-component-id-insights-chrome",
   "slack-webhook-url",
 ].sort();
-
 test("every profile declares its exact sandbox.env map over the remaining keys", async () => {
   const profiles = await discoverAgentProfiles(fileURLToPath(new URL("../../../../../", import.meta.url)));
   assert.equal(profiles.length, 5);
