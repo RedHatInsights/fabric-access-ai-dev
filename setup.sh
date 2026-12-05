@@ -3,6 +3,18 @@ set -e
 
 echo "fabric-access-ai-dev" > /home/botuser/app/.instance-id
 
+# Hermetic Konflux builds: this repository's rpms.lock.yaml,
+# artifacts.lock.yaml and requirements.txt feed the cachi2 prefetch
+# ({"type":"rpm","path":"."}, {"type":"generic","path":"."} and
+# {"type":"pip","path":"."} prefetch entries). The dnf commands below then
+# resolve offline from the local hermeto repos, which keep the ubi-* repo
+# ids. Non-hermetic and local builds keep the network paths. Dockerfile.runner
+# sources /cachi2/cachi2.env before this script runs.
+hermetic_artifact() {
+    local f="/cachi2/output/deps/generic/$1"
+    [ -f "$f" ] && echo "$f"
+}
+
 # Bake in Redis and PostgreSQL for on-demand startup, not at image build or boot.
 # Keep libpq-devel for psycopg2; nss_wrapper supports initdb under unmapped UIDs.
 ubi_dnf=(dnf --disableplugin=subscription-manager --disablerepo='*' --enablerepo='ubi-*')
@@ -26,9 +38,15 @@ ubi_dnf=(dnf --disableplugin=subscription-manager --disablerepo='*' --enablerepo
     build_dir=$(mktemp -d)
     trap 'rm -rf -- "$build_dir"' EXIT
     cd "$build_dir"
-    curl --fail --silent --show-error --location --retry 3 \
-        --proto '=https' --proto-redir '=https' --output "$pg_archive" \
-        "https://ftp.postgresql.org/pub/source/v$pg_version/$pg_archive"
+    # Hermetic builds take the checksummed copy from the cachi2 prefetch
+    # (artifacts.lock.yaml); the sha256 check below still applies to it.
+    if [ -n "$(hermetic_artifact "$pg_archive")" ]; then
+        cp "$(hermetic_artifact "$pg_archive")" "$pg_archive"
+    else
+        curl --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' --output "$pg_archive" \
+            "https://ftp.postgresql.org/pub/source/v$pg_version/$pg_archive"
+    fi
     printf '%s  %s\n' "$pg_sha256" "$pg_archive" | sha256sum --check --strict
     tar -xzf "$pg_archive"
     cd "postgresql-$pg_version"
@@ -44,13 +62,20 @@ ubi_dnf=(dnf --disableplugin=subscription-manager --disablerepo='*' --enablerepo
     done
 )
 
-# pipenv — RBAC project uses pipenv for virtualenv and dependency management
+# pipenv — RBAC project uses pipenv for virtualenv and dependency management.
+# Hermetic builds resolve it (and its dependencies) from this repository's
+# requirements.txt via the cachi2 pip index.
 pip3.12 install --no-cache-dir pipenv
 
-# entitlements-api-go requires Go 1.26.5 (goenv preset installs 1.24.2 + 1.25.7)
+# entitlements-api-go requires Go 1.26.5; the goenv preset already installs
+# newer toolchains (GOVERSIONS), so only download 1.26.5 when nothing
+# satisfying it is present — never under hermetic builds, where goenv would
+# need the network.
 export GOENV_ROOT="${GOENV_ROOT:-/usr/local/goenv}"
 export PATH="$GOENV_ROOT/bin:$PATH"
 eval "$(goenv init -)"
-goenv install 1.26.5
+if ! goenv versions --bare 2>/dev/null | grep -qE '^1\.26\.([5-9]|[1-9][0-9])$'; then
+    goenv install 1.26.5
+fi
 
 echo "Instance setup complete: fabric-access-ai-dev"

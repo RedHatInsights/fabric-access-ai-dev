@@ -1,0 +1,26 @@
+# Instance-level RPM lockfile for fabric-access-ai-dev's setup.sh.
+# Consumed by the {"type":"rpm","path":"."} prefetch entry alongside the
+# shared dev-bot lockfile; the repo ids keep the ubi-* prefix so setup.sh's
+# --enablerepo='ubi-*' flags match the local hermeto repos too.
+arches: [x86_64, aarch64]
+allowerasing: true
+moduleEnable:
+  - redis:7
+packages:
+  - redis
+  - nss_wrapper
+  - libpq-devel
+  - openssl-devel
+  - libicu-devel
+  - zlib-devel
+  - gcc
+  - make
+  - pkgconf-pkg-config
+  - tar
+  - gzip
+contentOrigin:
+  repos:
+    - repoid: ubi-9-appstream-rpms
+      baseurl: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/$basearch/appstream/os
+    - repoid: ubi-9-baseos-rpms
+      baseurl: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/$basearch/baseos/os
