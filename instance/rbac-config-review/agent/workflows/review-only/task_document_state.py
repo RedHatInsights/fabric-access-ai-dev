@@ -33,10 +33,15 @@ def validate_state(value: object, task_key: str, repo: str, pr: int) -> dict:
     errors = sorted(Draft202012Validator(schema).iter_errors(value), key=lambda err: list(err.absolute_path))
     if errors:
         first = errors[0]
-        path = ".".join(str(item) for item in first.absolute_path) or "$"
-        raise TaskDocumentError(
-            f"Review task state failed JSON Schema at {path} (rule: {first.validator})"
+        path = "$" + "".join(
+            f"[{item}]" if isinstance(item, int) else f".{item}" for item in first.absolute_path
         )
+        message = f"Review task document {DOC_NAME} failed JSON Schema at {path} ({first.validator})."
+        if first.validator == "additionalProperties":
+            properties = first.schema.get("properties", {})
+            if properties:
+                message += f" Allowed fields are {', '.join(sorted(properties))}."
+        raise TaskDocumentError(message)
     if value.get("task_key") != task_key or task_key != f"review-only:github:{repo}#{pr}":
         raise TaskDocumentError("Review task state identity does not match the selected GitHub PR task")
     normalized = public_ledger(value.get("findings"))

@@ -75,18 +75,12 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
     links = load_comment_links(comment_links_path)
     if comment_links_path is not None:
         body = resolve_finding_links(body, links)
-    ledger_path = state.get("ledger_path")
-    if not isinstance(ledger_path, str) or not ledger_path:
-        raise ValueError("Pending state must name the validated ledger_path")
-    ledger = load_json(Path(ledger_path), "validated review ledger")
-    if not isinstance(ledger, list):
-        raise ValueError("Validated review ledger must be an array")
-    risk_path = state.get("risk_assessment_path")
-    risk_assessment = load_json(Path(risk_path), "validated risk assessment") if isinstance(risk_path, str) and risk_path else None
-    if isinstance(risk_assessment, dict):
-        risk_assessment["stale"] = (
-            risk_assessment.get("head_sha") != head or risk_assessment.get("base_sha") != base
-        )
+
+    ensure_public_content(canonical(publication), "Pending publication JSON")
+    bundle = collect_cycle_artifacts(state, pending_state_path, repo, pr, head, base)
+    artifacts = bundle["artifacts"]
+    ledger = artifacts["ledger"]
+    risk_assessment = artifacts["risk_assessment"]
     append_to_body(body, repo, pr, head, base, update_count, ledger)
     review_state = {
         "schema_version": 1,
@@ -97,21 +91,19 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
         "base_sha": base,
         "update_count": update_count,
         "findings": ledger,
-        "risk_assessment": risk_assessment,
+        "risk_assessment": {**risk_assessment, "stale": False},
     }
-    ensure_public_content(canonical(publication), "Pending publication JSON")
-    artifacts = collect_cycle_artifacts(state, pending_state_path, repo, pr, head, base)
     combined_bytes = len(canonical(publication).encode("utf-8"))
     combined_bytes += sum(
         len(canonical(value).encode("utf-8"))
-        for value in artifacts["artifacts"].values() if value is not None
+        for value in artifacts.values() if value is not None
     )
     if combined_bytes > MAX_ARTIFACT_BYTES:
         raise ValueError("Sanitized publication bundle exceeds the recovery size limit")
 
     publication["body"] = body
     if (comment_links_path is not None
-            and artifacts["artifacts"].get("comment_links") != links):
+            and artifacts["comment_links"] != links):
         raise ValueError("Pending comment-links path does not match the supplied links")
     local_path_fields = set(ARTIFACT_PATHS.values()) | {"publication_json_path", "manifest_path"}
     durable_state = {key: value for key, value in state.items() if key not in local_path_fields}
@@ -120,7 +112,7 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
         "publication_json": publication,
         "publication_body": body,
         "publication_sha256": digest(publication),
-        "publication_artifacts": artifacts,
+        "publication_artifacts": bundle,
     }
 
     memory_call, memory_cleanup = resolve_memory_tools()
@@ -158,21 +150,15 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
                 existing_artifacts = validate_bundle(existing_bundle, repo, pr, head, base)
             except ArtifactError as error:
                 raise RuntimeError("Existing pending publication has invalid recovery artifacts") from error
-            new_artifacts = artifacts.get("artifacts")
-            if not isinstance(new_artifacts, dict):
-                raise RuntimeError("Existing pending publication has no recoverable artifact bundle")
-            if (existing_artifacts["ledger"] != ledger
-                    or existing_artifacts["risk_assessment"] != risk_assessment):
-                raise RuntimeError("Existing pending publication differs from the validated task document state")
-            stable_names = set(new_artifacts) - {"comment_links"}
-            if any(existing_artifacts.get(name) != new_artifacts.get(name) for name in stable_names):
+            stable_names = artifacts.keys() - {"comment_links"}
+            if any(existing_artifacts[name] != artifacts[name] for name in stable_names):
                 raise RuntimeError("Pending publication artifacts changed after preparation")
             old_publication = {key: value for key, value in existing_publication.items() if key != "body"}
             new_publication = {key: value for key, value in publication.items() if key != "body"}
             if old_publication != new_publication:
                 raise RuntimeError("Pending publication metadata changed after preparation")
-            old_links = existing_artifacts.get("comment_links")
-            new_links = new_artifacts.get("comment_links")
+            old_links = existing_artifacts["comment_links"]
+            new_links = artifacts["comment_links"]
             if old_links is not None and old_links != new_links:
                 raise RuntimeError("Pending inline-comment links changed after they were recorded")
 
