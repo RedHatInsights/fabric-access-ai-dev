@@ -204,6 +204,22 @@ def working_finding():
     }
 
 
+def test_schema_error_shows_path_and_allowed_fields_without_echoing_input():
+    state = review_state()
+    finding = working_finding()
+    finding["evidence"]["refs"][0]["privateField"] = "private value"
+    state["findings"] = [finding]
+
+    with pytest.raises(task_state.TaskDocumentError) as exc:
+        task_state.validate_state(state, TASK, REPO, PR)
+
+    message = str(exc.value)
+    assert "$.findings[0].evidence.refs[0] (additionalProperties)" in message
+    assert "Allowed fields are file, id, line, repo, sha, url." in message
+    assert "privateField" not in message and "private value" not in message
+    assert finding["evidence"]["refs"][0]["text"] not in message
+
+
 def test_persist_first_review_and_refresh_with_canonical_ledger(tmp_path, monkeypatch):
     task = {"external_key": TASK, "source_type": "github", "instance_id": "review-instance",
             "status": "in_progress", "metadata": {}}
