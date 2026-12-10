@@ -41,8 +41,11 @@ read.
 
    The runner image also contains the workflow under
    `/home/botuser/app/instance/rbac-project-coordinator/agent/workflows/project-planner/`.
-   Use the script from the same config as preflight. If live inputs changed
-   during drafting, rebuild context and publish a fresh repository mapping
+   Use the script from the same config as preflight. If `build` returns
+   `status: published` with `recovered: true`, it finalized an existing Jira
+   receipt. Report recovery and end this run; the next scan can route a newer
+   command. Otherwise, if live inputs changed during drafting, rebuild context
+   and publish a fresh repository mapping
    before regenerating the plan. The new mapping replaces only unfinished
    state and carries its own receipt. Retrying a prepared plan carries the
    same questions and Jira answers forward. A technical plan receipt belongs

@@ -21,6 +21,7 @@ from actions import (  # noqa: E402
 )
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_helpers import (  # noqa: E402
+    PLANNER_HEADING,
     PLANNER_PUBLICATION_INPUT,
     PLANNER_RECEIPT,
     acceptance_criteria_fields,
@@ -212,10 +213,38 @@ def receipt_matches_draft(item: dict, request_comment_id: str, state: dict | Non
     return state.get("status") == "prepared" and state.get("publication_input") == publication_input
 
 
+def recover_prepared_publication(
+    control_key: str, state: dict | None, items: list[dict], comment_id: str,
+) -> dict | None:
+    """Finalize a receipt that names the exact prepared technical plan."""
+    if not state or state["status"] != "prepared" or state["request_comment_id"] != comment_id:
+        return None
+    matches = [
+        item for item in items
+        if receipt_matches_draft(item, comment_id, state)
+        and planner_receipt_input(item) == state.get("publication_input")
+        and comment_body(item).strip().splitlines()[0].lstrip("#").strip().casefold().startswith(
+            PLANNER_HEADING.casefold()
+        )
+    ]
+    if len(matches) > 1:
+        raise RuntimeError("Multiple Jira comments already contain this planner request receipt")
+    if not matches:
+        return None
+    receipt_id = str(matches[0].get("id") or "")
+    # The plan was already posted. Finalize exactly what was validated and prepared,
+    # rather than requiring the live Jira inputs to match that earlier publication.
+    saved = store_state(control_key, {**state, "status": "published", "published_comment_id": receipt_id})
+    return {"status": "published", "control_key": control_key, "comment_id": receipt_id,
+            "recovered": True, "task_document_revision": saved["revision"]}
+
+
 def current_request(
     control_key: str,
     comment_id: str,
     expected_parent: str | None = None,
+    *,
+    recover_publication: bool = False,
 ) -> dict:
     if not PARENT_KEY_RE.fullmatch(control_key) or not re.fullmatch(r"[1-9][0-9]*", comment_id):
         raise ValueError("Invalid control ticket key or planner comment ID")
@@ -242,6 +271,12 @@ def current_request(
     focus = planner_focus(matched[0]) if len(matched) == 1 else None
     if focus is None:
         raise RuntimeError(f"{control_key}: planner command comment was removed or changed")
+    team = bot_team_config("rbac-project-coordinator")
+    team_field_id = team["jira_team_field_id"]
+    if control_key.split("-", 1)[0] != team["jira-project"]:
+        raise ValueError("Control ticket project differs from the bot catalog")
+    if team_id(control, team_field_id) != team["jira_team_id"]:
+        raise ValueError("Control ticket Team ID differs from the bot catalog")
     ensure_task_record(
         control_key,
         str(value(control, "summary") or control_key),
@@ -249,6 +284,10 @@ def current_request(
     )
     saved_plan = read_state(control_key, parent)
     saved_state = saved_plan["data"] if saved_plan else None
+    if recover_publication:
+        recovered = recover_prepared_publication(control_key, saved_state, items, comment_id)
+        if recovered is not None:
+            return recovered
     has_receipt = any(receipt_matches_draft(item, comment_id, saved_state) for item in items)
     if has_receipt and not (
         saved_plan is not None
@@ -297,9 +336,16 @@ def current_request(
                 if str(item.get("id") or "") == published_comment_id
                 and planner_receipt(item) == state["request_comment_id"]
             ]
-            if len(prior_indexes) != 1 or prior_indexes[0] >= command_index:
+            if len(prior_indexes) != 1:
                 raise RuntimeError(f"{control_key}: saved planner state has no matching published Jira comment")
             previous_plan_index = prior_indexes[0]
+            # A newer command can arrive while the older plan's receipt is in flight.
+            # Verify the older human request; the receipt index still bounds the answer window.
+            if previous_plan_index >= command_index and not any(
+                str(item.get("id") or "") == state["request_comment_id"] and planner_focus(item) is not None
+                for item in items[:command_index]
+            ):
+                raise RuntimeError(f"{control_key}: saved planner request does not precede this command")
     else:
         # A missing task document is a fresh baseline only after preflight has
         # confirmed that this is a new task or an explicit re-initialization.
@@ -318,15 +364,9 @@ def current_request(
                     **answer,
                     "comment_id": str(answer_comment.get("id") or ""),
                 }
-    team = bot_team_config("rbac-project-coordinator")
-    team_field_id = team["jira_team_field_id"]
     parent_issue = get_issue(parent, fields="summary,description,labels,priority,issuetype,issuelinks")
     parent_context = issue_context(parent_issue, team_field_id)
     control_context = issue_context(control, team_field_id)
-    if control_key.split("-", 1)[0] != team["jira-project"]:
-        raise ValueError("Control ticket project differs from the bot catalog")
-    if team_id(control, team_field_id) != team["jira_team_id"]:
-        raise ValueError("Control ticket Team ID differs from the bot catalog")
     implementation_tickets = []
     ticket_snapshot_hash = ""
     ticket_snapshot = {}
@@ -700,7 +740,9 @@ def publish(manifest_path: Path) -> dict:
     expected_parent = manifest.get("parent_key")
     if not expected_parent and isinstance(manifest_parent, dict):
         expected_parent = manifest_parent.get("key")
-    request = current_request(control_key, comment_id, expected_parent)
+    request = current_request(control_key, comment_id, expected_parent, recover_publication=True)
+    if request.get("recovered"):
+        return {**request, "warnings": manifest["warnings"]}
     if manifest["request_id"] != request["request_id"]:
         raise RuntimeError(f"{control_key}: the planner inputs changed after the plan was drafted")
     repository_review = require_repository_review(manifest, plan_data)
@@ -736,17 +778,10 @@ def publish(manifest_path: Path) -> dict:
         current = saved["data"]
         if current["status"] == "published":
             raise RuntimeError(f"{control_key}: that planner command already has a published plan")
-        matching = [item for item in comments(get_issue(control_key, comments=True))
-                    if receipt_matches_draft(item, comment_id, current)]
-        if len(matching) > 1:
-            raise RuntimeError("Multiple Jira comments already contain this planner request receipt")
-        if matching and current["status"] == "prepared":
-            recovered = store_state(control_key, {
-                **current, "status": "published", "published_comment_id": str(matching[0]["id"]),
-            })
-            return {"status": "published", "control_key": control_key,
-                    "comment_id": matching[0]["id"], "recovered": True,
-                    "task_document_revision": recovered["revision"], "warnings": manifest["warnings"]}
+        live_comments = comments(get_issue(control_key, comments=True))
+        recovered = recover_prepared_publication(control_key, current, live_comments, comment_id)
+        if recovered is not None:
+            return {**recovered, "warnings": manifest["warnings"]}
         if current["status"] == "prepared":
             if "publication_input" not in current:
                 document.pop("publication_input")
@@ -754,8 +789,8 @@ def publish(manifest_path: Path) -> dict:
                 raise RuntimeError("Saved prepared planner document differs from the validated draft")
         if current["status"] == "mapping" and current.get("pending_repository_review") != repository_review:
             raise RuntimeError("Saved repository review differs from the validated draft")
-        if matching:
-            raise RuntimeError("A legacy Jira publication receipt exists without a matching prepared plan")
+        if any(receipt_matches_draft(item, comment_id, current) for item in live_comments):
+            raise RuntimeError("A Jira publication receipt exists without a matching prepared plan")
     warnings = manifest["warnings"]
     parent = request["parent"]["key"]
     body = f"PLANNER: Planner update - Technical plan for {parent}\n\n{plan_body}\n"
@@ -842,10 +877,9 @@ def main() -> None:
         if args.action == "build":
             from build_planner_context import build_context
 
-            result = build_context(
-                current_request(args.control_key, args.comment_id, args.parent_key),
-                load_jira_document=load_jira_document,
-            )
+            result = current_request(args.control_key, args.comment_id, args.parent_key, recover_publication=True)
+            if not result.get("recovered"):
+                result = build_context(result, load_jira_document=load_jira_document)
         elif args.action == "publish":
             result = publish(args.manifest)
         elif args.action == "review-repositories":

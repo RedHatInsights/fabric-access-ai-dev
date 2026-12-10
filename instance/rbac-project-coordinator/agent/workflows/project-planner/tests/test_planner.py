@@ -487,6 +487,70 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         assert planner.publish(revised_path)["status"] == "published"
 
 
+
+@pytest.mark.parametrize("newer_first", [False, True], ids=["receipt-first", "newer-command-first"])
+def test_build_recovers_posted_plan_after_input_changes(planner, coordinator, jira, monkeypatch, capsys, newer_first):
+    store, _ = jira
+    control_key, parent_key = "RHCLOUD-101", "RHCLOUD-100"
+    monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
+    del store["RHCLOUD-102"]
+    request = planner.current_request(control_key, "504", parent_key)
+    prepared = {
+        "schema_version": 1, "task_key": control_key, "control_key": control_key, "parent_key": parent_key,
+        "request_comment_id": "504", "published_comment_id": None, "publication_input": request["request_id"],
+        "status": "prepared", "plan_version": 1, "input_snapshot_hash": request["ticket_snapshot_hash"],
+        "ticket_snapshot": request["ticket_snapshot"],
+        "validation_manifest": planner.planner_validation_manifest({**request, "context_available": False}),
+        "repository_review": None, "previous_repository_review": None, "pending_repository_review": None,
+        "plan": {
+            "schema_version": 1, "plan_version": 1, "epic_key": parent_key,
+            "input_snapshot_hash": request["ticket_snapshot_hash"],
+            "project_goal": "Clarify the rollout", "technical_design": "Confirm scope before planning execution",
+            "criteria": [], "tickets": [], "diff": [], "assumptions": [], "questions": [
+                {"id": "Q-1", "question": "What is the rollout scope?", "ticket_ids": []},
+            ],
+        },
+    }
+    planner.store_state(control_key, prepared)
+    control = store[control_key]["fields"]
+    control["description"] = "Rollout scope changed after preparation"
+    receipt = {
+        "id": "602" if newer_first else "601", "author": {"account_id": "jira-bot"},
+        "body": (f"{coordinator.PLANNER_HEADING} for {parent_key}\n\n"
+                 f"{coordinator.PLANNER_PUBLICATION_INPUT} {request['request_id']}\n"
+                 f"{coordinator.PLANNER_RECEIPT} 504"),
+    }
+    newer = {
+        "id": "601" if newer_first else "603", "author": {"account_id": "human"},
+        "body": "/coord plan revised scope",
+    }
+    answer = {"id": "602", "author": {"account_id": "human"}, "body": "answer Q-1: Start with canaries"}
+    control["comment"]["comments"].extend([
+        {**receipt, "id": "598", "body": receipt["body"].replace(request["request_id"], "0" * 64)},
+        {**receipt, "id": "599", "author": {"account_id": "human"}},
+        {**answer, "id": "600"},  # Predates the plan and must not count as an answer.
+        *([newer, receipt] if newer_first else [receipt, answer, newer]),
+    ])
+    builder = importlib.import_module("build_planner_context")
+    with monkeypatch.context() as recovery:
+        recovery.setattr(builder, "build_context", lambda *args, **kwargs: pytest.fail("Recovery rebuilt context"))
+        recovery.setattr(planner, "call", lambda *args: pytest.fail("Recovery posted to Jira again"))
+        recovery.setattr(sys, "argv", ["planner.py", "build", control_key, "504", parent_key])
+        planner.main()
+    result = json.loads(capsys.readouterr().out)
+    assert (result["status"], result["recovered"], result["comment_id"]) == ("published", True, receipt["id"])
+    state = planner.read_state(control_key, parent_key)["data"]
+    assert state == {**prepared, "status": "published", "published_comment_id": receipt["id"]}
+
+    following = planner.current_request(control_key, newer["id"], parent_key)
+    assert following["plan_version"] == 2
+    assert following["control"]["description"] == control["description"]
+    assert following["prior_questions"] == prepared["plan"]["questions"]
+    assert following["answers"] == ([] if newer_first else [
+        {"question_id": "Q-1", "answer": "Start with canaries", "comment_id": answer["id"]},
+    ])
+
+
 def test_legacy_build_to_publish_context_gap(planner, coordinator, jira, monkeypatch, tmp_path):
     store, _ = jira
     # No Jira brief, same-Team tickets, repo labels, or declarations yields a
@@ -605,8 +669,8 @@ def test_cli_build_receives_exact_preflight_payload(planner, jira, monkeypatch, 
     captured = []
     monkeypatch.setattr(
         planner, "current_request",
-        lambda control_key, comment_id, preflight_parent=None: captured.append(
-            (control_key, comment_id, preflight_parent)
+        lambda control_key, comment_id, preflight_parent=None, *, recover_publication=False: captured.append(
+            (control_key, comment_id, preflight_parent, recover_publication)
         ) or {"control_key": control_key, "comment_id": comment_id},
     )
     stub = types.ModuleType("build_planner_context")
@@ -620,14 +684,14 @@ def test_cli_build_receives_exact_preflight_payload(planner, jira, monkeypatch, 
         "planner.py", "build", entry["control_key"], entry["comment_id"], entry["parent_key"],
     ])
     planner.main()
-    assert captured == [(entry["control_key"], entry["comment_id"], entry["parent_key"])]
+    assert captured == [(entry["control_key"], entry["comment_id"], entry["parent_key"], True)]
     assert json.loads(capsys.readouterr().out)["status"] == "context_ready"
 
     # The legacy two-argument invocation still passes no parent key.
     monkeypatch.delenv("REHOR_INPUT_SOURCE", raising=False)
     monkeypatch.setattr(sys, "argv", ["planner.py", "build", "RHCLOUD-101", "504"])
     planner.main()
-    assert captured[-1] == ("RHCLOUD-101", "504", None)
+    assert captured[-1] == ("RHCLOUD-101", "504", None, True)
 
 
 def test_cli_build_rejects_wrong_argument_shapes(planner, jira, monkeypatch, capsys):
