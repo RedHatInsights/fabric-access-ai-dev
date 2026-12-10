@@ -13,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from publication_artifacts import digest  # noqa: E402
+import persist_pending_publication as pending_publication  # noqa: E402
 import restore_review_ledger as restore  # noqa: E402
 import task_document_state as task_state  # noqa: E402
 
@@ -184,6 +185,94 @@ def test_non_actionable_C_statuses_remain_invalid_for_F_findings():
 
     with pytest.raises(ValueError, match="invalid for a code finding"):
         task_state.validate_state(state, TASK, REPO, PR)
+
+
+def working_finding():
+    ref = {
+        "id": "R1", "repo": REPO, "sha": HEAD, "file": "api.py", "line": 1,
+        "url": f"https://github.com/{REPO}/blob/{HEAD}/api.py#L1",
+        "text": "Source line for local verification",
+    }
+    return {
+        "id": "F1", "status": "open", "severity": "nit", "source_dimensions": ["documentation"],
+        "location": {"repo": REPO, "sha": HEAD, "file": "api.py", "line": 1,
+                     "side": "added", "text": ref["text"]},
+        "claim": "The default is undocumented.", "trigger": "A caller uses the default.",
+        "impact": "Callers may rely on another value.", "suggested_fix": "Document the default.",
+        "scenario": ["Read the API docs.", "Call the API without specifying the option."],
+        "refs": [ref], "evidence": {"explanation": "The default is declared here [R1].", "refs": [ref]},
+    }
+
+
+def test_persist_first_review_and_refresh_with_canonical_ledger(tmp_path, monkeypatch):
+    task = {"external_key": TASK, "source_type": "github", "instance_id": "review-instance",
+            "status": "in_progress", "metadata": {}}
+    document = {}
+
+    def memory_call(tool, arguments):
+        if tool == "task_get":
+            return task
+        if tool == "task_document_list":
+            return [{"name": document["name"]}] if document else []
+        if tool == "task_document_create":
+            assert not document
+            document.update(id=91, revision=1, **arguments)
+            return document
+        if tool == "task_document_get":
+            return document
+        if tool == "task_update":
+            task["metadata"].update(arguments["metadata"])
+            return task
+        raise AssertionError(tool)
+
+    monkeypatch.setenv("BOT_INSTANCE_ID", "review-instance")
+    for module in (task_state, pending_publication):
+        monkeypatch.setattr(module, "resolve_memory_tools", lambda: (memory_call, Mock()))
+
+    def write(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value))
+        return path
+
+    finding = working_finding()
+    ledger_file = write("ledger.json", [finding])
+    publication = write("publication.json", {
+        "body": body(count=0) + "\n[Finding F1](review-comment:F1)",
+    })
+    state = {
+        "repo": REPO, "pr": PR, "head_sha": HEAD, "base_sha": BASE,
+        "operation": "review", "update_count": 0,
+        "ledger_path": str(ledger_file),
+        "publication_json_path": str(publication),
+        "inline_comments_path": str(write("inline-comments.json", [])),
+        "risk_assessment_path": str(write("risk-assessment.json", risk_assessment())),
+    }
+    state_file = write("pending-state.json", state)
+
+    result = pending_publication.persist(TASK, publication, state_file)
+
+    assert result["task_document_revision"] == 1
+    saved_finding = document["data"]["findings"][0]
+    saved_ref = saved_finding["evidence"]["refs"][0]
+    assert saved_ref == {k: v for k, v in finding["refs"][0].items() if k != "text"}
+    assert saved_finding["refs"] == [saved_ref]
+    assert saved_finding["location"] == {
+        "repo": REPO, "file": "api.py", "line": 1, "side": "added",
+    }
+    assert json.loads(ledger_file.read_text()) == [finding]
+    bundle = task["metadata"]["pending_publication"]["publication_artifacts"]["artifacts"]
+    assert bundle["ledger"] == document["data"]["findings"]
+    assert bundle["risk_assessment"] == risk_assessment()
+    assert document["data"]["risk_assessment"] == {**risk_assessment(), "stale": False}
+
+    link = f"https://github.com/{REPO}/pull/{PR}#discussion_r1"
+    links_file = write("comment-links.json", {"F1": link})
+    state["comment_links_path"] = str(links_file)
+    write("pending-state.json", state)
+    refreshed = pending_publication.persist(TASK, publication, state_file, links_file)
+
+    assert refreshed["task_document_revision"] == 1
+    assert f"[Finding F1]({link})" in task["metadata"]["pending_publication"]["publication_body"]
 
 
 def test_restores_validated_body_for_pending_retry(runner, capsys):
