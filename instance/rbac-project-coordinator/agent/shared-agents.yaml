@@ -133,6 +133,45 @@ agents:
           - red-hat-konflux[bot]
           - dependabot[bot]
 
+  fullsend-triage:
+    description: Triage insights-rbac Jira tickets and identify missing requirements.
+    teams:
+      - console_access
+    repositories:
+      - name: insights-rbac
+        jira:
+          - labels:
+              - "repo:project-kessel/insights-rbac"
+    role: triage
+    trigger:
+      jira:
+        comment: "/fs-triage"
+
+  fullsend-implementation:
+    description: Implement approved insights-rbac Jira work.
+    teams:
+      - console_access
+    repositories:
+      - name: insights-rbac
+        jira:
+          - labels:
+              - "repo:project-kessel/insights-rbac"
+    role: implementation
+    trigger:
+      jira:
+        comment: "/fs-code"
+
+  fullsend-review:
+    description: Review insights-rbac GitHub pull requests.
+    teams:
+      - console_access
+    repositories:
+      - name: insights-rbac
+    role: reviewer
+    trigger:
+      github:
+        comment: "/fs-review"
+
   rbac-project-coordinator:
     description: Scheduled Jira project planner and coordinator.
     config_path: instance/rbac-project-coordinator

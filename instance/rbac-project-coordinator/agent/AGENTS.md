@@ -10,5 +10,5 @@ contains review guidance only and is not the handoff registry.
 Follow the `teams` reference in the `rbac-project-coordinator` entry to the
 top-level team in `shared-agents.yaml`; read its `name`, `jira_team_id`, and
 `jira_team_field_id`. Require the control
-ticket's Team ID to match the catalog and include only direct children of its
-parent with that same Team ID in coordination.
+ticket's Team ID to match the catalog. Include all direct work tickets of its
+parent in coordination and use Team ownership to determine implementation routing.

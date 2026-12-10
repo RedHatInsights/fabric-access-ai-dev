@@ -248,9 +248,11 @@ def test_planner_rejects_control_team_different_from_catalog(planner, jira, monk
     with pytest.raises(ValueError, match="differs from the bot catalog"):
         planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
 
-@pytest.mark.parametrize("repository_form", ["configured", "null", "omitted"])
+@pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted"])
 def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tmp_path, repository_form):
     store, _ = jira
+    repository = "insights-rbac" if repository_form == "fullsend" else "rbac-config"
+    store["RHCLOUD-100"]["fields"]["labels"] = [f"repo:{repository}"]
     monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
     builder = importlib.import_module("build_planner_context")
     monkeypatch.setattr(builder, "update_related_repo", lambda url, destination: "deadbeef")
@@ -281,15 +283,14 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
             "id": "RHCLOUD-102", "action": "keep", "summary": "Update the rule",
             "description": "Use the configured route", "definition_of_done": ["The route resolves"],
             "verification": ["Check the route"], "touched_modules": ["config"], "dependencies": [],
-            "routing": {"lane": "agent", "repository": "rbac-config"}, "criterion_ids": ["AC-1"],
+            "routing": {"lane": "agent", "repository": repository}, "criterion_ids": ["AC-1"],
             "readiness": {field: True for field in [
                 "clear_goal", "verifiable_done", "one_pr_scope", "touched_modules_known", "dependencies_known",
             ]},
         }],
         "questions": [], "assumptions": [], "diff": [],
     }
-    repository = "rbac-config"
-    if repository_form != "configured":
+    if repository_form in {"null", "omitted"}:
         repository = None
         ticket = plan["tickets"][0]
         ticket["routing"] = {"lane": "human", "reason": "Publication owner is unknown"}
@@ -319,6 +320,11 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     mapping = planner.publish_repository_review(manifest_path, review_path)
     assert mapping["status"] == ("ready" if repository else "needs_input")
     posted.clear()
+
+    store["RHCLOUD-102"]["fields"]["labels"].append("repo:project-kessel/insights-rbac")
+    after_triage = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert after_triage["request_id"] == request["request_id"]
+    assert after_triage["ticket_snapshot_hash"] == request["ticket_snapshot_hash"]
 
     # A tampered manifest parent is revalidated against the live control parent.
     manifest["parent_key"] = "RHCLOUD-102"
@@ -412,6 +418,14 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     assert result["status"] == "published"
     assert posted[0]["issue_key"] == "RHCLOUD-101"
     assert "Technical plan for RHCLOUD-100" in posted[0]["comment"]
+    next_steps = posted[0]["comment"].split("### Possible next steps", 1)[1].split("**Actions:**", 1)[0]
+    assert "`/coord triage all`" in next_steps
+    assert "`/coord triage RHCLOUD-102`" in next_steps
+    assert ("Start with tickets that have blocking questions" in next_steps) is (repository is None)
+    assert "**Implementation** defaults to `rbac-config`" in next_steps
+    assert "**Review** defaults to `rbac-config-review`" in next_steps
+    assert ("`implementation: fullsend-implementation`" in next_steps) is (repository_form == "fullsend")
+    assert ("`review: rbac-config-review, fullsend-review`" in next_steps) is (repository_form == "fullsend")
     assert f"{coordinator.PLANNER_RECEIPT} 504" in posted[0]["comment"]
     saved = planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]
     assert saved["status"] == "published"

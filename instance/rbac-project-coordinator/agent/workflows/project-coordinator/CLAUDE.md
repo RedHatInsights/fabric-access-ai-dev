@@ -23,7 +23,9 @@ The key contract is:
 - Agent and human tickets share one dependency DAG. Dispatch only unblocked
   `dev-bot-agent-ready` work; notify owners for unblocked
   `dev-bot-human-ready` work.
-- Review agent PRs through `dev-bot-review`; human review and merge remain part
-  of the flow.
+- When announcing a published plan, offer `/coord triage all` and triage of
+  selected direct Epic children, especially when requirements are unclear.
+- Route PRs for direct child tickets in Code Review through `label-review-prs`
+  for follow-up and review. Human review and merge remain part of the flow.
 - `/coord complete` moves the Epic and control ticket to Release
   Pending after all planned work and Epic criteria are verified.

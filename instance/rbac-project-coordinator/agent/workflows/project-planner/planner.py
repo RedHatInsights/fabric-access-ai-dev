@@ -28,6 +28,7 @@ from coordinator_helpers import (  # noqa: E402
     comment_body,
     comments,
     is_bot_authored,
+    is_plan_repo_label,
     key_of,
     labels,
     load_project_repos,
@@ -45,6 +46,7 @@ from coordinator_helpers import (  # noqa: E402
     team_id,
     value,
 )
+from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
 from plan_contract import load_plan, render_approval_sections, validate_plan  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
 from repository_review import render_review, render_team_suggestions, validate_review  # noqa: E402
@@ -101,32 +103,28 @@ def operational_planning_labels(implementation_label: str | None = None) -> set[
 def stable_planner_inputs(data: dict, implementation_label: str | None = None) -> dict:
     """Drop only workflow-owned labels, retaining user labels as planning context."""
     ignored_labels = operational_planning_labels(implementation_label)
+
+    def planning_labels(raw):
+        if not isinstance(raw, list):
+            return raw
+        return sorted(
+            label for label in raw
+            if isinstance(label, str)
+            and label not in ignored_labels
+            and not label.startswith("dev-bot-coordinator:")
+            # Qualified repo labels are external trigger metadata, not planner routes.
+            and not (label.startswith("repo:") and not is_plan_repo_label(label))
+        )
+
     inputs = dict(data)
     for key in ("control", "parent"):
         item = inputs.get(key)
         if isinstance(item, dict):
-            labels_value = item.get("labels")
-            inputs[key] = {
-                **item,
-                "labels": sorted(
-                    label for label in labels_value
-                    if isinstance(label, str)
-                    and label not in ignored_labels
-                    and not label.startswith("dev-bot-coordinator:")
-                ) if isinstance(labels_value, list) else labels_value,
-            }
+            inputs[key] = {**item, "labels": planning_labels(item.get("labels"))}
     tickets = inputs.get("implementation_tickets")
     if isinstance(tickets, list):
         inputs["implementation_tickets"] = [
-            {
-                **item,
-                "labels": sorted(
-                    label for label in item.get("labels", [])
-                    if isinstance(label, str)
-                    and label not in ignored_labels
-                    and not label.startswith("dev-bot-coordinator:")
-                ) if isinstance(item.get("labels"), list) else item.get("labels"),
-            }
+            {**item, "labels": planning_labels(item.get("labels"))}
             if isinstance(item, dict) else item
             for item in tickets
         ]
@@ -175,7 +173,7 @@ def issue_context(issue: dict, team_field_id: str | None = None, suggested_team:
         ],
         "repo_labels": sorted({
             label for label in labels(issue)
-            if isinstance(label, str) and label.startswith("repo:")
+            if isinstance(label, str) and is_plan_repo_label(label)
         }),
         "labels": sorted(label for label in labels(issue) if isinstance(label, str)),
         "status": status_name(issue),
@@ -420,7 +418,7 @@ def repository_label_hints(manifest: dict) -> set[str]:
     """Collect repository labels attached to the control, parent, or child tickets."""
     hints = {
         label for label in manifest.get("repository_label_hints", [])
-        if isinstance(label, str) and label.startswith("repo:")
+        if isinstance(label, str) and is_plan_repo_label(label)
     }
     sources = [manifest.get("control"), manifest.get("parent")]
     sources.extend(manifest.get("implementation_tickets") or [])
@@ -428,7 +426,7 @@ def repository_label_hints(manifest: dict) -> set[str]:
         if isinstance(source, dict):
             hints.update(
                 label for label in source.get("repo_labels", [])
-                if isinstance(label, str) and label.startswith("repo:")
+                if isinstance(label, str) and is_plan_repo_label(label)
             )
     return hints
 
@@ -764,6 +762,17 @@ def publish(manifest_path: Path) -> dict:
     if warnings:
         body += "**Context gaps**\n\n" + "".join(f"- {warning}\n" for warning in warnings) + "\n"
     body += "### Possible next steps\n"
+    existing_keys = sorted({ticket["key"] for ticket in manifest.get("implementation_tickets", [])})
+    if existing_keys:
+        question_keys = sorted(set(existing_keys) & {
+            key for question in (plan_data.get("questions") or []) for key in question.get("ticket_ids", [])
+        })
+        selection = ",".join(question_keys[:3] or existing_keys[:1])
+        offer = "Start with tickets that have blocking questions" if question_keys else "Check a specific ticket"
+        body += (
+            f"- {offer} with `/coord triage {selection}`. "
+            "Use `/coord triage all` to check every direct Epic child.\n"
+        )
     if plan_data.get("questions"):
         body += "- Answer blocking questions with `answer Q-1: <answer>`, then request `/coord plan` to publish the revised plan.\n"
     if plan_data.get("diff"):
@@ -773,7 +782,28 @@ def publish(manifest_path: Path) -> dict:
             "- The coordinator applies approved changes and dispatches unblocked agent tickets.\n"
         )
     elif not plan_data.get("questions"):
-        body += "- No Jira changes are proposed; provide project scope and request `/coord plan` again.\n"
+        if plan_data.get("tickets"):
+            body += "- Post `approve all` to apply the plan and start eligible implementation work.\n"
+        else:
+            body += "- Provide project scope and request `/coord plan` again.\n"
+    if plan_data.get("tickets"):
+        catalog = bot_registry()
+        implementations = alternative_agents(catalog, "implementation", plan_data["tickets"])
+        reviewers = alternative_agents(catalog, "review", plan_data["tickets"])
+        default_implementation = DEFAULT_AGENTS["implementation"]
+        default_review = DEFAULT_AGENTS["review"]
+        body += f"- **Implementation** defaults to `{default_implementation}`. Choose one agent for the plan."
+        if implementations:
+            commands = ", ".join(f"`implementation: {name}`" for name in implementations)
+            body += f" Add {commands} below your approval to choose an alternative."
+        body += f"\n- **Review** defaults to `{default_review}`."
+        if reviewers:
+            commands = ", ".join(f"`review: {name}`" for name in reviewers)
+            body += (
+                f" Add {commands} below your approval to choose another reviewer, "
+                f"or use `review: {default_review}, {reviewers[0]}` to run both on the same PR."
+            )
+        body += "\n"
     body += "\n"
     body += f"\n{COMMAND_HELP_FOOTER}\n\n"
     if document.get("publication_input"):

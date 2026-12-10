@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -41,6 +42,7 @@ from coordinator_helpers import (  # noqa: E402
     is_bot_authored,
     is_own_comment,
     is_assigned,
+    is_plan_repo_label,
     key_of,
     labels,
     load_project_repos,
@@ -53,10 +55,20 @@ from coordinator_helpers import (  # noqa: E402
     planner_ticket_snapshot,
     search_all,
     is_complete,
+    status_name,
     team_id,
     ticket_plan_digest,
     ticket_plan_snapshot,
     value,
+)
+from coordinator_agent_routes import (  # noqa: E402
+    APPLYING_HEADING,
+    DEFAULT_AGENTS,
+    agent_selection_marker,
+    approval_choices,
+    comment_route,
+    stage_agents,
+    stored_agent_choices,
 )
 
 STATES = COORD_STATES
@@ -72,13 +84,21 @@ CREATE_SELECTOR_RE = re.compile(
     r"/coord[ \t]+create[ \t]+(plan|phase:\d{2}|P-\d+(?:,P-\d+)*)",
     re.IGNORECASE,
 )
+TRIAGE_SELECTOR_RE = re.compile(
+    r"/coord[ \t]+triage[ \t]+(all|[A-Z][A-Z0-9]+-\d+(?:[ \t]*,[ \t]*[A-Z][A-Z0-9]+-\d+)*)"
+    r"(?:[ \t]+using[ \t]+([a-z0-9][a-z0-9-]*))?",
+    re.IGNORECASE,
+)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
 COMMAND_HELP_FOOTER = """---
 **Actions:**
 - `/coord plan` — draft or refresh the plan from the parent description and every direct Epic child, regardless of Jira Team; repository context adds detail. For tickets without a Team, recommend the control ticket's Team without changing Jira. Missing context becomes blocking questions, not a stop. Add an optional focus after the command.
 - `answer Q-1: <answer>` — record an answer to a planner question. Then run `/coord plan` to incorporate it.
 - `/coord status` — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
+- `/coord triage all` or `/coord triage RHCLOUD-123,RHCLOUD-456` — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
+- Add `using fullsend-triage` to a triage request to send eligible tickets to Fullsend.
 - `approve all` or `approve D1,D2` — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
+- Add `implementation: <agent>` and `review: <agent[,agent]>` on separate lines below the approval to use the agents offered in the plan. Choose one implementation agent. You can choose multiple reviewers.
 - `/coord create plan`, `/coord create phase:01`, or `/coord create P-1,P-2` — create tickets from an applicable Coordinator proposal.
 - `/coord complete` — after verification, move the parent and control ticket to Release Pending."""
 
@@ -193,7 +213,7 @@ def coordinator_repositories() -> set[str]:
 
 
 def implementation_bot() -> dict:
-    """Resolve and validate the catalog's implementation bot."""
+    """Resolve and validate the default label-triggered implementation bot."""
     agents = bot_registry()["agents"]
     coordinator = agents.get("rbac-project-coordinator")
     team_refs = coordinator.get("teams") if isinstance(coordinator, dict) else None
@@ -207,9 +227,10 @@ def implementation_bot() -> dict:
         and team_refs[0] in bot["teams"]
         and isinstance(bot.get("trigger"), dict)
         and isinstance(bot["trigger"].get("jira"), dict)
+        and "comment" not in bot["trigger"]["jira"]
     ]
     if len(matches) != 1:
-        raise ValueError("Bot catalog must define exactly one Jira implementation bot")
+        raise ValueError("Bot catalog must define exactly one label-triggered Jira implementation bot")
     bot = matches[0]
     trigger = bot.get("trigger")
     repositories = bot.get("repositories")
@@ -284,19 +305,38 @@ def review_label_for(repo_name: str) -> str:
     matches = [
         agent for agent in agents.values()
         if isinstance(agent, dict) and agent.get("role") == "reviewer"
+        and "labels" in github_trigger(agent)
         and isinstance(agent.get("teams"), list) and team_refs[0] in agent["teams"]
         and isinstance(agent.get("repositories"), list)
         and any(isinstance(repo, dict) and repo.get("name") == repo_name for repo in agent["repositories"])
     ]
     if len(matches) != 1:
         raise ValueError(f"Expected exactly one review agent for repository {repo_name}")
-    trigger = matches[0].get("trigger")
+    return github_trigger_label(matches[0], "Review agent")
+
+
+def github_trigger(agent: dict) -> dict:
+    trigger = agent.get("trigger")
     github = trigger.get("github") if isinstance(trigger, dict) else None
-    values = github.get("labels") if isinstance(github, dict) else None
+    return github if isinstance(github, dict) else {}
+
+
+def github_trigger_label(agent: dict, name: str) -> str:
+    values = github_trigger(agent).get("labels")
     if (not isinstance(values, list) or len(values) != 1
             or not isinstance(values[0], str) or not LABEL_RE.fullmatch(values[0])):
-        raise ValueError(f"Review agent has no valid GitHub trigger label for {repo_name}")
+        raise ValueError(f"{name} must define exactly one valid GitHub trigger label")
     return values[0]
+
+
+def pr_followup_label_for(repo_name: str) -> str | None:
+    agent = bot_registry()["agents"].get("rbac-config-pr-label")
+    repos = agent.get("repositories") if isinstance(agent, dict) else None
+    if not isinstance(repos, list):
+        raise ValueError("PR-label agent must define its repositories")
+    if any(isinstance(repo, dict) and repo.get("name") == repo_name for repo in repos):
+        return github_trigger_label(agent, "PR-label agent")
+    return None
 
 
 def github_repo(repo_config: dict) -> str:
@@ -320,6 +360,29 @@ def set_labels(issue_key: str, new_labels: list[str]) -> None:
     actual = set(labels(get_issue(issue_key)))
     if actual != set(new_labels):
         raise RuntimeError(f"Label update not verified for {issue_key}")
+
+
+def dispatch_jira_comment(
+    ticket_key: str, command: str, required_labels: list[str], *, triage_request: str | None = None,
+) -> bool:
+    issue = get_issue(ticket_key)
+    intent_prefix = "Coordinator triage request: "
+    intent = f"{intent_prefix}{triage_request} {command}" if triage_request else None
+    last_intent = None
+    for item in comments(issue):
+        body = comment_body(item).strip()
+        if intent and body.startswith(intent_prefix) and is_bot_authored(item):
+            last_intent = body
+        elif body == command and (intent is None or last_intent == intent) and is_bot_authored(item):
+            return False
+    existing = labels(issue)
+    if set(required_labels) - set(existing):
+        set_labels(ticket_key, existing + required_labels)
+    if intent is not None and last_intent != intent:
+        # Persist a request anchor while keeping the external slash command exact.
+        call_write("jira_add_comment", {"issue_key": ticket_key, "comment": intent})
+    call_write("jira_add_comment", {"issue_key": ticket_key, "comment": command})
+    return True
 
 
 def ensure_block_link(blocked_key: str, blocker_key: str) -> bool:
@@ -412,6 +475,8 @@ def is_plan_feedback(comment: dict) -> bool:
         return False
     body = comment_body(comment)
     first = coordinator_request_line(body)
+    if TRIAGE_SELECTOR_RE.fullmatch(first):
+        return False
     return body.lstrip().casefold().startswith(COORDINATOR_ROLE_PREFIX.casefold()) or any(
         pattern.fullmatch(first) for pattern in (APPROVAL_RE, CREATE_SELECTOR_RE, COMPLETE_RE)
     )
@@ -711,7 +776,7 @@ def handoff(
         raise ValueError("Selected repos must be configured and allowed on the control ticket")
     if set(selected_repos) != {planned_assignment["repository"]}:
         raise ValueError("Selected repositories differ from the current PLANNER assignment")
-    existing_repos = {label[5:] for label in labels(child) if label.startswith("repo:")}
+    existing_repos = {label[5:] for label in labels(child) if is_plan_repo_label(label)}
     if existing_repos and existing_repos != set(selected_repos):
         raise ValueError("Existing ticket repo labels differ from selected repos")
     if not approved_plan and expected_snapshot_hash is not None:
@@ -722,15 +787,23 @@ def handoff(
         if current_snapshot_hash != expected_snapshot_hash:
             raise ValueError("Plan inputs changed during handoff validation; refresh the PLANNER plan and request approval")
         child = next(item for item in current_children if key_of(item) == ticket_key)
-    handoff_labels = repository_handoff_labels(selected_repos, implementation_label)
-    updated = labels(child) + handoff_labels
-    set_labels(ticket_key, updated)
+    choices = stored_agent_choices(control, planner_plan["plan_digest"]) or {}
+    agent = choices.get("implementation", DEFAULT_AGENTS["implementation"])
+    if agent == DEFAULT_AGENTS["implementation"]:
+        handoff_labels = repository_handoff_labels(selected_repos, implementation_label)
+        set_labels(ticket_key, labels(child) + handoff_labels)
+        triggered = True
+    else:
+        command, handoff_labels = comment_route(bot_registry(), "implementation", agent, planned_assignment["repository"])
+        triggered = dispatch_jira_comment(ticket_key, command, handoff_labels)
     refreshed_control = get_issue(key_of(control))
     refreshed_children, _ = fresh_assessment(refreshed_control, config)
     return {
         "ticket_key": ticket_key,
         "released_repos": sorted(set(selected_repos)),
         "released_labels": handoff_labels,
+        "agent": agent,
+        "triggered": triggered,
         "plan_snapshot": ticket_plan_snapshot(
             refreshed_children, team_field_id, implementation_label
         ),
@@ -741,59 +814,98 @@ def handoff(
 
 
 def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
-    """Add the review queue label to open PRs whose title names this Jira ticket."""
+    """Route open GitHub PRs whose title contains the direct child's Jira key."""
     control = checked_control(request["control_key"], config)
-    _, team_field_id, implementation_label = config
+    control_label, team_field_id, implementation_label = config
     ticket_key = request.get("ticket_key")
     child = checked_child(control, ticket_key, team_field_id)
     child_labels = labels(child)
-    if implementation_label not in child_labels:
-        raise ValueError("Ticket has not been released to the implementation bot")
+    if control_label in child_labels:
+        raise ValueError("Control ticket cannot be an implementation ticket")
+    code_review = status_name(child).strip().casefold() == "code review"
+    released = implementation_label in child_labels
+    choices = stored_agent_choices(control) or {}
+    default_reviewer = DEFAULT_AGENTS["review"]
+    reviewers = stage_agents("review", choices.get("review", default_reviewer))
+    comment_reviewers = [agent for agent in reviewers if agent != default_reviewer]
 
-    allowed_repos = {label[5:] for label in labels(control) if label.startswith("repo:")}
-    selected_repos = {label[5:] for label in child_labels if label.startswith("repo:")}
-    if not selected_repos or selected_repos - allowed_repos:
+    allowed_repos = {label[5:] for label in labels(control) if is_plan_repo_label(label)}
+    selected_repos = {label[5:] for label in child_labels if is_plan_repo_label(label)}
+    if not code_review and (not released or not selected_repos):
+        return {"ticket_key": ticket_key, "labeled": [], "already_labeled": []}
+    if selected_repos - allowed_repos:
         raise ValueError("Ticket repo labels must be present on the control ticket allowlist")
 
-    review_labels = {repo_name: review_label_for(repo_name) for repo_name in selected_repos}
-    if len(set(review_labels.values())) != 1:
-        raise ValueError("Selected repositories have different review trigger labels")
-    review_label = next(iter(review_labels.values()))
     project_repos = load_project_repos()
     labeled: list[dict] = []
     already_labeled: list[dict] = []
-    for repo_name in sorted(selected_repos):
-        repo_config = project_repos.get(repo_name)
-        if not isinstance(repo_config, dict):
-            raise ValueError(f"Repository {repo_name} is missing from project-repos.json")
-        upstream = github_repo(repo_config)
+    reviews_requested: list[dict] = []
+    review_failures: list[dict] = []
+    repository_errors: dict[str, str] = {}
+    title_marker = re.compile(rf"(?<![A-Za-z0-9])\[{re.escape(ticket_key)}\](?![A-Za-z0-9])", re.IGNORECASE)
+    bot_login = os.environ.get("GH_USER_NAME", "").strip().casefold()
+    for repo_name in sorted(selected_repos or allowed_repos):
         try:
+            repo_config = project_repos.get(repo_name)
+            if not isinstance(repo_config, dict):
+                raise ValueError(f"Repository {repo_name} is missing from project-repos.json")
+            if repo_config.get("host") == "gitlab":
+                continue
+            upstream = github_repo(repo_config)
             prs = json.loads(run_gh([
                 "pr", "list", "--repo", upstream, "--state", "open", "--limit", "1000",
-                "--json", "number,title,labels",
+                "--json", "number,title,labels,author",
             ]))
-        except (json.JSONDecodeError, TypeError) as error:
-            raise RuntimeError(f"Could not read open pull requests from {upstream}") from error
-        if not isinstance(prs, list):
-            raise RuntimeError(f"gh pr list returned an invalid list for {upstream}")
-        title_marker = re.compile(rf"(?<![A-Za-z0-9])\[{re.escape(ticket_key)}\](?![A-Za-z0-9])", re.IGNORECASE)
+            if not isinstance(prs, list):
+                raise RuntimeError(f"gh pr list returned an invalid list for {upstream}")
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            if released and selected_repos:
+                raise
+            repository_errors[repo_name] = str(error)
+            continue
+        followup_label = pr_followup_label_for(repo_name) if code_review else None
         for pr in prs:
             if not isinstance(pr, dict) or not isinstance(pr.get("number"), int):
                 continue
             if not title_marker.search(str(pr.get("title") or "")):
+                continue
+            desired = {followup_label} if followup_label else set()
+            if default_reviewer in reviewers:
+                if released or (code_review and "review" in choices):
+                    desired.add(review_label_for(repo_name))
+                elif code_review:
+                    author = pr.get("author")
+                    login = author.get("login") if isinstance(author, dict) else None
+                    if isinstance(login, str) and login:
+                        if not bot_login:
+                            bot_login = run_gh(["api", "user", "--jq", ".login"]).strip().casefold()
+                            if not bot_login:
+                                raise RuntimeError("Could not identify the GitHub bot account")
+                        if login.casefold() != bot_login:
+                            desired.add(review_label_for(repo_name))
+            entry = {"repo": upstream, "number": pr["number"], "url": f"https://github.com/{upstream}/pull/{pr['number']}"}
+            if code_review:
+                for agent in comment_reviewers:
+                    try:
+                        review_command, _ = comment_route(bot_registry(), "review", agent, repo_name)
+                        if dispatch_github_comment(upstream, pr["number"], review_command):
+                            reviews_requested.append({**entry, "agent": agent, "command": review_command})
+                    except (OSError, RuntimeError, ValueError) as error:
+                        review_failures.append({**entry, "agent": agent, "error": str(error)})
+            if not desired:
                 continue
             current = pr.get("labels") or []
             current_names = {
                 item.get("name") for item in current
                 if isinstance(item, dict) and isinstance(item.get("name"), str)
             }
-            entry = {"repo": upstream, "number": pr["number"], "url": f"https://github.com/{upstream}/pull/{pr['number']}"}
-            if review_label in current_names:
+            missing = sorted(desired - current_names)
+            if not missing:
                 already_labeled.append(entry)
                 continue
             run_gh([
                 "pr", "edit", str(pr["number"]), "--repo", upstream,
-                "--add-label", review_label,
+                "--add-label", ",".join(missing),
             ])
             verified = json.loads(run_gh([
                 "pr", "view", str(pr["number"]), "--repo", upstream, "--json", "labels",
@@ -802,15 +914,30 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
                 item.get("name") for item in verified.get("labels", [])
                 if isinstance(item, dict) and isinstance(item.get("name"), str)
             } if isinstance(verified, dict) else set()
-            if review_label not in verified_names:
-                raise RuntimeError(f"Review label update was not verified for {upstream}#{pr['number']}")
-            labeled.append(entry)
+            if not set(missing) <= verified_names:
+                raise RuntimeError(f"PR label update was not verified for {upstream}#{pr['number']}")
+            labeled.append({**entry, "added_labels": missing})
     return {
         "ticket_key": ticket_key,
-        "review_label": review_label,
         "labeled": labeled,
         "already_labeled": already_labeled,
+        "reviews_requested": reviews_requested,
+        "review_failures": review_failures,
+        "repository_errors": repository_errors,
     }
+
+
+def dispatch_github_comment(upstream: str, number: int, command: str) -> bool:
+    pages = json.loads(run_gh([
+        "api", "--paginate", "--slurp", f"repos/{upstream}/issues/{number}/comments?per_page=100",
+    ]))
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise RuntimeError(f"Could not verify existing review requests for {upstream}#{number}")
+    if any(isinstance(comment, dict) and str(comment.get("body") or "").strip() == command
+           for page in pages for comment in page):
+        return False
+    run_gh(["pr", "comment", str(number), "--repo", upstream, "--body", command])
+    return True
 
 
 def request_comment(
@@ -842,6 +969,78 @@ def request_comment(
     ):
         raise ValueError(f"User comment does not contain {requirement}")
     return item
+
+
+def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
+    """Collect live Jira inputs for an explicitly requested child-ticket triage."""
+    control = checked_control(request["control_key"], config)
+    comment_id = str(request.get("request_comment_id") or "")
+    if not re.fullmatch(r"[1-9]\d*", comment_id):
+        raise ValueError("A valid request_comment_id is required")
+    command = request_comment(
+        control, comment_id, TRIAGE_SELECTOR_RE, requirement="an explicit /coord triage request",
+    )
+    selection = TRIAGE_SELECTOR_RE.fullmatch(coordinator_request_line(comment_body(command)))
+    selector, requested_agent = selection.groups()
+    parent = parent_key(control)
+    siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
+    children = implementation_children(siblings, control, config[1], config[0])
+    by_key = {key_of(child): child for child in children}
+    if selector.casefold() == "all":
+        selected = sorted(by_key)
+    else:
+        selected = list(dict.fromkeys(key.strip().upper() for key in selector.split(",")))
+        outside = sorted(set(selected) - by_key.keys())
+        if outside:
+            raise ValueError(f"Triage selection is outside the Epic's direct child tickets: {', '.join(outside)}")
+    snapshot = planner_ticket_snapshot([by_key[key] for key in selected], config[1])
+    result = {
+        "control_key": key_of(control),
+        "request_comment_id": comment_id,
+        "parent": planner_ticket_snapshot([get_issue(parent)], config[1])[parent],
+        "tickets": [
+            {"key": key, **snapshot[key], "status": status_name(by_key[key]), "labels": labels(by_key[key])}
+            for key in selected
+        ],
+    }
+    choices = stored_agent_choices(control) or {}
+    agent = (requested_agent or choices.get("triage") or DEFAULT_AGENTS["triage"]).lower()
+    result["agent"] = agent
+    if agent == DEFAULT_AGENTS["triage"]:
+        return result
+
+    catalog = bot_registry()
+    comment_route(catalog, "triage", agent)
+    project_repos = set(load_project_repos())
+    allowed = coordinator_repositories() & project_repos
+    control_repos = {label[5:] for label in labels(control) if is_plan_repo_label(label)}
+    plan = current_planner_plan(control, children, config[1], project_repos)
+    assignments = plan.get("assignments", {}) if plan["current"] else {}
+    queued = []
+    skipped = []
+    for key in selected:
+        repos = {label[5:] for label in labels(by_key[key]) if is_plan_repo_label(label)}
+        if not repos:
+            planned_repo = (assignments.get(key) or {}).get("repository")
+            repos = {planned_repo} if planned_repo else control_repos
+        if len(repos) != 1 or not repos <= allowed or (control_repos and not repos <= control_repos):
+            skipped.append({"key": key, "reason": "A single allowed repository is required"})
+            continue
+        try:
+            trigger, repo_labels = comment_route(catalog, "triage", agent, next(iter(repos)))
+        except ValueError as error:
+            skipped.append({"key": key, "reason": str(error)})
+            continue
+        try:
+            triggered = dispatch_jira_comment(
+                key, trigger, repo_labels, triage_request=f"{key_of(control)}#{comment_id}",
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            skipped.append({"key": key, "reason": str(error)})
+        else:
+            queued.append({"key": key, "triggered": triggered})
+    return {"control_key": key_of(control), "request_comment_id": comment_id,
+            "agent": agent, "queued": queued, "skipped": skipped}
 
 
 def setup_proposal(
@@ -984,16 +1183,37 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         }
     if "dev-bot-coordinator:complete" in labels(control):
         raise ValueError("Setup approval cannot change a complete project plan")
+    choices = approval_choices(control, comment_id, planner_plan["comment_id"], APPROVAL_RE, coordinator_request_line)
+    catalog = bot_registry()
+    removed = {ticket["id"] for ticket in planner_plan.get("tickets", []) if ticket.get("action") == "remove_from_epic"}
+    for stage, choice in choices.items():
+        for agent in stage_agents(stage, choice):
+            if agent == DEFAULT_AGENTS[stage]:
+                continue
+            comment_route(catalog, stage, agent)
+            if stage == "triage":
+                continue
+            for key, assignment in planner_plan["assignments"].items():
+                if key in removed or (stage == "implementation" and assignment.get("lane") != "agent"):
+                    continue
+                repository = assignment.get("repository")
+                if not repository or repository not in repo_names:
+                    raise ValueError(f"{key} needs a configured repository before selecting a {stage} agent")
+                comment_route(catalog, stage, agent, repository)
     if "dev-bot-coordinator:active" in labels(control):
         current_hash = ticket_plan_digest(ticket_plan_snapshot(children, team_field_id, implementation_label))
         applied_marker = f"Coordinator plan applied: {planner_plan['plan_digest']} {current_hash}"
         if any(is_bot_authored(item) and applied_marker in comment_body(item).splitlines() for item in comments(control)):
             raise ValueError("This plan has already been applied to the active project")
-    if not planner_plan.get("application_started"):
+    if planner_plan.get("application_started"):
+        if (stored_agent_choices(control, planner_plan["plan_digest"]) or {}) != choices:
+            raise ValueError("Agent choices are fixed once plan application starts")
+    else:
         marker = plan_application_marker(str(planner_plan["comment_id"]), planner_plan["plan_digest"])
         call_write("jira_add_comment", {
             "issue_key": key_of(control),
-            "comment": "COORDINATOR: Coordinator update - Applying approved plan\n\n" + marker,
+            "comment": f"{APPLYING_HEADING}\n\n"
+            + agent_selection_marker(planner_plan["plan_digest"], choices) + "\n" + marker,
         })
     if direct_plan_approval:
         parent_issue = get_issue(parent)
@@ -1153,7 +1373,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         child = fresh_children[ticket_key]
         existing = labels(child)
         existing_phases = {label for label in existing if PHASE_RE.fullmatch(label)}
-        existing_repositories = {label[5:] for label in existing if label.startswith("repo:")}
+        existing_repositories = {label[5:] for label in existing if is_plan_repo_label(label)}
         selected_repository = repo_by_ticket[ticket_key]
         lane = planner_plan["assignments"].get(ticket_key, {}).get("lane", "agent")
         if lane not in {"agent", "human"}:
@@ -1171,7 +1391,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             status = str(status.get("name", "") if isinstance(status, dict) else status).lower()
             if implementation_label in existing or status not in START_STATUSES:
                 raise ValueError(f"Cannot change phase or repository for handed-off or started ticket {ticket_key}")
-        updated = [label for label in existing if not PHASE_RE.fullmatch(label) and not label.startswith("repo:")]
+        updated = [label for label in existing if not PHASE_RE.fullmatch(label) and not is_plan_repo_label(label)]
         updated = [label for label in updated if label not in {AGENT_READY_LABEL, HUMAN_READY_LABEL}]
         updated.extend([
             phase,
@@ -1181,7 +1401,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         phase_updates[ticket_key] = updated
 
     selected_repositories = sorted(set(repo_by_ticket.values()))
-    updated_control_labels = [label for label in current_control_labels if not label.startswith("repo:")]
+    updated_control_labels = [label for label in current_control_labels if not is_plan_repo_label(label)]
     updated_control_labels.extend(f"repo:{repo}" for repo in selected_repositories)
     control_repo_labels_added = sorted(
         set(updated_control_labels) - set(current_control_labels)
@@ -1227,11 +1447,11 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             ticket_key = ready_ticket["key"]
             child_repos = {
                 label[5:] for label in labels(children_by_key[ticket_key])
-                if label.startswith("repo:")
+                if is_plan_repo_label(label)
             }
             selected_repos = sorted(child_repos) or [repo_by_ticket[ticket_key]]
             try:
-                handoff(
+                outcome = handoff(
                     {"control_key": key_of(control), "ticket_key": ticket_key, "repos": selected_repos},
                     config,
                     approved_plan=True,
@@ -1239,7 +1459,8 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             except (RuntimeError, ValueError) as error:
                 handoff_failures.append({"ticket_key": ticket_key, "error": str(error)})
             else:
-                handed_off.append(ticket_key)
+                if outcome["triggered"]:
+                    handed_off.append(ticket_key)
 
     already_released = [
         ticket["key"] for ticket in assessment["tickets"]
@@ -1271,6 +1492,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         "dependency_links_created": dependency_links_created,
         "definitions_of_done_written": definitions_written,
         "approval_comment_id": comment_id,
+        "agents": {**DEFAULT_AGENTS, **choices},
         "handed_off": handed_off,
         "already_released": already_released,
         "handoff_failures": handoff_failures,
@@ -1398,7 +1620,7 @@ def create_selection(control: dict, request_comment_id: str, config: tuple[str, 
     selected_proposals = [by_id[item] for item in selected_ids]
     allowed_repositories = {
         label.removeprefix("repo:") for label in labels(control)
-        if isinstance(label, str) and label.startswith("repo:")
+        if isinstance(label, str) and is_plan_repo_label(label)
     }
     for proposal in selected_proposals:
         repository = proposal.get("repository")
@@ -1436,7 +1658,7 @@ def create_from_proposal(
     if repository:
         allowed_repositories = {
             label.removeprefix("repo:") for label in labels(control)
-            if isinstance(label, str) and label.startswith("repo:")
+            if isinstance(label, str) and is_plan_repo_label(label)
         }
         if repository not in allowed_repositories or repository not in load_project_repos():
             raise ValueError(f"{proposal_id} repository {repository} is not allowed on the control ticket")
@@ -1701,6 +1923,8 @@ def dispatch(request: dict) -> dict:
         return handoff(request, config)
     if action == "label-review-prs":
         return label_review_prs(request, config)
+    if action == "triage-tickets":
+        return triage_tickets(request, config)
     if action == "sync-needs-info":
         return sync_needs_info(request, config)
     if action == "create-ticket":
