@@ -41,8 +41,14 @@ read.
 
    The runner image also contains the workflow under
    `/home/botuser/app/instance/rbac-project-coordinator/agent/workflows/project-planner/`.
-   Use the script from the same config as preflight. If it reports a stale
-   or already published request, stop and report its status. A `context_missing`
+   Use the script from the same config as preflight. If live inputs changed
+   during drafting, rebuild context and publish a fresh repository mapping
+   before regenerating the plan. The new mapping replaces only unfinished
+   state and carries its own receipt. Retrying a prepared plan carries the
+   same questions and Jira answers forward. A technical plan receipt belongs
+   to the input revision in its publication marker, so a late receipt from a
+   superseded draft cannot complete the refreshed attempt. If a newer user
+   command superseded the request, follow that command. A `context_missing`
    status describes the inputs; it does not cancel planning. Always continue
    with a draft, using blocking questions to identify missing inputs.
 2. Before drafting the plan, ask the `project-planner` subagent to review the

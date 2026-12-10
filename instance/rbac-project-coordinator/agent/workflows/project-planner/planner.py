@@ -21,6 +21,7 @@ from actions import (  # noqa: E402
 )
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_helpers import (  # noqa: E402
+    PLANNER_PUBLICATION_INPUT,
     PLANNER_RECEIPT,
     acceptance_criteria_fields,
     bot_team_config,
@@ -34,6 +35,7 @@ from coordinator_helpers import (  # noqa: E402
     planner_focus,
     planner_question_answer,
     planner_receipt,
+    planner_receipt_input,
     implementation_children,
     linked_issues,
     planner_ticket_snapshot,
@@ -199,6 +201,19 @@ def load_jira_document(key: str) -> dict:
     return {**issue_context(issue), "url": issue.get("url")}
 
 
+def receipt_matches_draft(item: dict, request_comment_id: str, state: dict | None) -> bool:
+    if planner_receipt(item) != request_comment_id:
+        return False
+    publication_input = planner_receipt_input(item)
+    if publication_input is None:
+        return True  # historical Jira receipts, before input-bound publication
+    if not state or state.get("request_comment_id") != request_comment_id:
+        return False
+    if state.get("status") == "published":
+        return str(item.get("id") or "") == state.get("published_comment_id")
+    return state.get("status") == "prepared" and state.get("publication_input") == publication_input
+
+
 def current_request(
     control_key: str,
     comment_id: str,
@@ -235,7 +250,8 @@ def current_request(
         parent,
     )
     saved_plan = read_state(control_key, parent)
-    has_receipt = any(planner_receipt(item) == comment_id for item in items)
+    saved_state = saved_plan["data"] if saved_plan else None
+    has_receipt = any(receipt_matches_draft(item, comment_id, saved_state) for item in items)
     if has_receipt and not (
         saved_plan is not None
         and saved_plan["data"]["request_comment_id"] == comment_id
@@ -243,24 +259,36 @@ def current_request(
     ):
         raise RuntimeError(f"{control_key}: that planner command already has a published plan")
     command_index = items.index(matched[0])
+    if not has_receipt and any(planner_focus(item) is not None for item in items[command_index + 1:]):
+        raise RuntimeError(f"{control_key}: a newer planner command superseded this request")
     previous_plan_index = None
     previous_plan = {}
     previous_review = None
+    prior_questions = []
+    answers: dict[str, dict] = {}
     if saved_plan is not None:
         state = saved_plan["data"]
-        if state["request_comment_id"] == comment_id:
-            if state["status"] not in {"mapping", "prepared"}:
-                raise RuntimeError(f"{control_key}: that planner command already has a published plan")
+        if state["status"] in {"mapping", "prepared"}:
+            if state["request_comment_id"] != comment_id and any(
+                receipt_matches_draft(item, state["request_comment_id"], state) for item in items
+            ):
+                raise RuntimeError(f"{control_key}: recover the earlier published plan receipt first")
             plan_version = state["plan_version"]
             prior_review = state.get("previous_repository_review")
             if prior_review:
                 previous_review = repository_review_payload(prior_review)
-        elif state["status"] != "published":
-            raise RuntimeError(f"{control_key}: an earlier planner publication is incomplete; recover it before planning again")
+            saved_inputs = state["validation_manifest"]
+            prior_questions = saved_inputs.get("prior_questions", [])
+            answers = {answer["question_id"]: answer for answer in saved_inputs.get("answers", [])}
+            if state["request_comment_id"] != comment_id:
+                previous_plan_index = next((
+                    index for index, item in enumerate(items[:command_index])
+                    if str(item.get("id") or "") == state["request_comment_id"]
+                ), None)
         else:
+            if state["request_comment_id"] == comment_id:
+                raise RuntimeError(f"{control_key}: that planner command already has a published plan")
             pending_review = state.get("pending_repository_review")
-            if pending_review is not None and pending_review["request_comment_id"] != comment_id:
-                raise RuntimeError(f"{control_key}: an earlier planner publication is incomplete; recover it before planning again")
             plan_version = pending_review["plan_version"] if pending_review else state["plan_version"] + 1
             previous_plan = state["plan"]
             if state.get("repository_review"):
@@ -278,13 +306,12 @@ def current_request(
         # A missing task document is a fresh baseline only after preflight has
         # confirmed that this is a new task or an explicit re-initialization.
         plan_version = 1
-    prior_questions = []
-    answers: dict[str, dict] = {}
     if previous_plan_index is not None:
-        prior_questions = [
-            item for item in previous_plan.get("questions", [])
-            if isinstance(item, dict) and re.fullmatch(r"Q-[1-9][0-9]*", str(item.get("id") or ""))
-        ]
+        if previous_plan:
+            prior_questions = [
+                item for item in previous_plan.get("questions", [])
+                if isinstance(item, dict) and re.fullmatch(r"Q-[1-9][0-9]*", str(item.get("id") or ""))
+            ]
         prior_question_ids = {item["id"] for item in prior_questions}
         for answer_comment in items[previous_plan_index + 1:command_index]:
             answer = planner_question_answer(answer_comment)
@@ -415,25 +442,29 @@ def repository_review_payload(record: dict) -> dict:
     }
 
 
-def repository_review_record(manifest: dict, review: dict, needs_info: list[str], comment_id: str | None) -> dict:
+def planner_validation_manifest(manifest: dict) -> dict:
     parent = manifest.get("parent") or {}
+    return {
+        "plan_version": manifest["plan_version"],
+        "control_team_id": (manifest.get("team") or {}).get("jira_team_id", ""),
+        "parent": {"key": manifest.get("parent_key") or parent.get("key")},
+        "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
+        "implementation_tickets": manifest.get("implementation_tickets", []),
+        "available_repositories": manifest.get("available_repositories", []),
+        "context_available": manifest.get("context_available", True),
+        "answers": manifest.get("answers", []),
+        "prior_questions": manifest.get("prior_questions", []),
+    }
+
+
+def repository_review_record(manifest: dict, review: dict, needs_info: list[str], comment_id: str | None) -> dict:
     return {
         "request_comment_id": str(manifest["comment_id"]),
         "request_id": manifest["request_id"],
         "plan_version": manifest["plan_version"],
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "ticket_snapshot": manifest.get("ticket_snapshot", {}),
-        "validation_manifest": {
-            "plan_version": manifest["plan_version"],
-            "control_team_id": (manifest.get("team") or {}).get("jira_team_id", ""),
-            "parent": {"key": manifest.get("parent_key") or parent.get("key")},
-            "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
-            "implementation_tickets": manifest.get("implementation_tickets", []),
-            "available_repositories": manifest.get("available_repositories", []),
-            "context_available": manifest.get("context_available", True),
-            "answers": manifest.get("answers", []),
-            "prior_questions": manifest.get("prior_questions", []),
-        },
+        "validation_manifest": planner_validation_manifest(manifest),
         "repository_label_hints": sorted(repository_label_hints(manifest)),
         "tickets": review["tickets"],
         "needs_info": sorted(needs_info),
@@ -441,41 +472,12 @@ def repository_review_record(manifest: dict, review: dict, needs_info: list[str]
     }
 
 
-def same_repository_review_scope(existing: dict, proposed: dict) -> bool:
-    """Match a saved mapping across bot label changes without changing its assignments."""
-    existing_by_ticket = {
-        item["ticket_id"]: item["repository"] for item in existing.get("tickets", [])
-    }
-    proposed_by_ticket = {
-        item["ticket_id"]: item["repository"] for item in proposed.get("tickets", [])
-    }
-    if existing_by_ticket != proposed_by_ticket or existing.get("needs_info") != proposed.get("needs_info"):
-        return False
-
-    def stable_manifest(record: dict) -> dict:
-        manifest = dict(record.get("validation_manifest") or {})
-        tickets = manifest.get("implementation_tickets")
-        if isinstance(tickets, list):
-            manifest["implementation_tickets"] = stable_planner_inputs(
-                {"implementation_tickets": tickets}
-            )["implementation_tickets"]
-        return manifest
-
-    return (
-        existing.get("request_comment_id") == proposed.get("request_comment_id")
-        and existing.get("plan_version") == proposed.get("plan_version")
-        and existing.get("ticket_snapshot_hash") == proposed.get("ticket_snapshot_hash")
-        and existing.get("ticket_snapshot") == proposed.get("ticket_snapshot")
-        and existing.get("repository_label_hints") == proposed.get("repository_label_hints")
-        and stable_manifest(existing) == stable_manifest(proposed)
-    )
-
-
 def stage_repository_review(manifest: dict, record: dict) -> dict:
     control_key = manifest["control_key"]
     parent_key_value = record["validation_manifest"]["parent"]["key"]
     ensure_task_record(control_key, control_key, parent_key_value)
     saved = read_state(control_key, (manifest.get("parent") or {}).get("key"))
+    restart_from = None
     if saved is None:
         state = {
             "schema_version": 1,
@@ -496,50 +498,39 @@ def stage_repository_review(manifest: dict, record: dict) -> dict:
         }
     else:
         state = dict(saved["data"])
-        current_pending = state.get("pending_repository_review")
-        if current_pending is not None:
-            if current_pending["request_comment_id"] != record["request_comment_id"]:
-                raise ValueError("A different repository review is already pending; finish or reinitialize that planner request")
-            if {key: val for key, val in current_pending.items() if key != "comment_id"} != {
-                key: val for key, val in record.items() if key != "comment_id"
-            }:
-                if not same_repository_review_scope(current_pending, record):
-                    raise ValueError("A different repository review is already saved for this planner request")
-                # The Coordinator may have added its needs-info label after the
-                # mapping comment was posted. Rebind the saved mapping to the
-                # current validated inputs while preserving its Jira receipt.
-                if current_pending.get("comment_id"):
-                    record = {
-                        **current_pending,
-                        "request_id": record["request_id"],
-                        "ticket_snapshot": record["ticket_snapshot"],
-                        "validation_manifest": record["validation_manifest"],
-                    }
-            if record["comment_id"] is None:
-                record = {**record, "comment_id": current_pending["comment_id"]}
-            elif current_pending["comment_id"] not in {None, record["comment_id"]}:
-                raise ValueError("Repository review receipt changed for this planner request")
-        elif state["status"] == "mapping":
-            raise ValueError("An earlier planner repository review is incomplete; recover it before planning again")
-        elif state["status"] != "published":
-            if state["request_comment_id"] == record["request_comment_id"] and state.get("repository_review"):
-                existing = state["repository_review"]
-                if {key: val for key, val in existing.items() if key != "comment_id"} != {
-                    key: val for key, val in record.items() if key != "comment_id"
-                }:
-                    raise ValueError("A different repository review is already saved for this planner request")
+        existing = state.get("repository_review") if state["status"] == "prepared" else state.get("pending_repository_review")
+        if existing and existing["request_id"] == record["request_id"]:
+            def mapping_inputs(review: dict) -> dict:
+                return {
+                    **{key: val for key, val in review.items() if key not in {"comment_id", "validation_manifest", "tickets"}},
+                    "assignments": {item["ticket_id"]: item["repository"] for item in review["tickets"]},
+                }
+
+            if mapping_inputs(existing) != mapping_inputs(record) or (
+                existing["comment_id"] is not None and record["comment_id"] not in {None, existing["comment_id"]}
+            ):
+                raise ValueError("A different repository review is already saved for these planner inputs")
+            record = {**existing, "comment_id": existing["comment_id"] or record["comment_id"]}
+            if state["status"] == "prepared":
                 return state
-            raise ValueError("An earlier planner publication is incomplete; recover it before planning again")
-        else:
-            if record["plan_version"] != state["plan_version"] + 1:
-                raise ValueError("Repository review plan version does not follow the latest published plan")
-            state["pending_repository_review"] = record
-    if state.get("pending_repository_review") != record:
+        elif existing:
+            if record["comment_id"] is not None or existing["plan_version"] != record["plan_version"]:
+                raise ValueError("Stage the refreshed repository review before recording its receipt")
+            live = get_issue(control_key, comments=True)
+            if any(receipt_matches_draft(item, existing["request_comment_id"], state) for item in comments(live)):
+                raise ValueError("A technical plan receipt already exists; recover the published plan first")
+            restart_from = saved
+        elif state["status"] != "published" or record["plan_version"] != state["plan_version"] + 1:
+            raise ValueError("Repository review does not follow the saved planner state")
         state["pending_repository_review"] = record
-        state["validation_manifest"] = record["validation_manifest"]
-        state["ticket_snapshot"] = record["ticket_snapshot"]
-        state["input_snapshot_hash"] = record["ticket_snapshot_hash"]
-    store_state(control_key, state)
+        if state["status"] != "published":
+            state.pop("publication_input", None)
+            state.update(
+                status="mapping", request_comment_id=record["request_comment_id"], plan=None,
+                repository_review=None, validation_manifest=record["validation_manifest"],
+                ticket_snapshot=record["ticket_snapshot"], input_snapshot_hash=record["ticket_snapshot_hash"],
+            )
+    store_state(control_key, state, restart_from=restart_from)
     return state
 
 
@@ -560,15 +551,20 @@ def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
         if item.get("repository") is None or f"repo:{item['repository']}" in missing_labels
     ]
     record = repository_review_record(manifest, review, unresolved, None)
-    stage_repository_review(manifest, record)
+    staged = stage_repository_review(manifest, record)
+    effective = staged.get("pending_repository_review") or staged["repository_review"]
     control = get_issue(manifest["control_key"], comments=True)
     marker = f"Repository review request: {manifest['comment_id']}"
+    input_marker = f"Repository review input: {manifest['request_id']}"
     matches = []
     for item in comments(control):
         if not is_bot_authored(item):
             continue
         body = comment_body(item)
-        if marker in body.splitlines():
+        if marker in body.splitlines() and (
+            str(item.get("id") or "") == effective["comment_id"]
+            or input_marker in body.splitlines()
+        ):
             matches.append(item)
     if len(matches) > 1:
         raise ValueError("Multiple Jira comments already contain this repository review receipt")
@@ -579,7 +575,7 @@ def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
         stage_repository_review(manifest, record)
         return {"status": "needs_input" if unresolved else "ready", "unresolved": unresolved, "comment_id": record["comment_id"]}
     body = f"PLANNER: Planner update - Repository mapping for {request['parent']['key']}\n\n"
-    body += render_review(review)
+    body += render_review({"tickets": effective["tickets"]})
     team_suggestions = render_team_suggestions(manifest)
     if team_suggestions:
         body += "\n\n" + team_suggestions
@@ -599,7 +595,7 @@ def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
     body += (
         "\n\n---\nThe Coordinator will review this mapping on its next run and follow up here. "
         "Please wait for the Coordinator's update."
-        f"\n\n{marker}"
+        f"\n\n{input_marker}\n{marker}"
     )
     result = call("jira_add_comment", {"issue_key": manifest["control_key"], "comment": body})
     record["comment_id"] = str(result.get("id") or "")
@@ -725,21 +721,14 @@ def publish(manifest_path: Path) -> dict:
         "parent_key": parent_key_value,
         "request_comment_id": str(comment_id),
         "published_comment_id": None,
+        "publication_input": manifest["request_id"],
         "status": "prepared",
         "plan_version": manifest["plan_version"],
         "input_snapshot_hash": manifest["ticket_snapshot_hash"],
         "ticket_snapshot": manifest.get("ticket_snapshot", {}),
-        "validation_manifest": {
-            "plan_version": manifest["plan_version"],
-            "parent": {"key": parent_key_value},
-            "control_team_id": (manifest.get("team") or {}).get("jira_team_id", ""),
-            "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
-            "implementation_tickets": manifest.get("implementation_tickets", []),
-            "available_repositories": manifest.get("available_repositories", []),
-            "context_available": manifest.get("context_available", True),
-            "answers": manifest.get("answers", []),
-            "prior_questions": manifest.get("prior_questions", []),
-        },
+        "validation_manifest": (
+            repository_review["validation_manifest"] if repository_review else planner_validation_manifest(manifest)
+        ),
         "repository_review": repository_review,
         "previous_repository_review": previous_repository_review,
         "pending_repository_review": None,
@@ -749,21 +738,26 @@ def publish(manifest_path: Path) -> dict:
         current = saved["data"]
         if current["status"] == "published":
             raise RuntimeError(f"{control_key}: that planner command already has a published plan")
-        if current["status"] == "prepared" and current != document:
-            raise RuntimeError("Saved prepared planner document differs from the validated draft")
-        if current["status"] == "mapping" and current.get("pending_repository_review") != repository_review:
-            raise RuntimeError("Saved repository review differs from the validated draft")
         matching = [item for item in comments(get_issue(control_key, comments=True))
-                    if planner_receipt(item) == comment_id]
+                    if receipt_matches_draft(item, comment_id, current)]
         if len(matching) > 1:
             raise RuntimeError("Multiple Jira comments already contain this planner request receipt")
-        if matching:
-            document["status"] = "published"
-            document["published_comment_id"] = str(matching[0].get("id") or "")
-            recovered = store_state(control_key, document)
+        if matching and current["status"] == "prepared":
+            recovered = store_state(control_key, {
+                **current, "status": "published", "published_comment_id": str(matching[0]["id"]),
+            })
             return {"status": "published", "control_key": control_key,
-                    "comment_id": matching[0].get("id"), "recovered": True,
+                    "comment_id": matching[0]["id"], "recovered": True,
                     "task_document_revision": recovered["revision"], "warnings": manifest["warnings"]}
+        if current["status"] == "prepared":
+            if "publication_input" not in current:
+                document.pop("publication_input")
+            if current != document:
+                raise RuntimeError("Saved prepared planner document differs from the validated draft")
+        if current["status"] == "mapping" and current.get("pending_repository_review") != repository_review:
+            raise RuntimeError("Saved repository review differs from the validated draft")
+        if matching:
+            raise RuntimeError("A legacy Jira publication receipt exists without a matching prepared plan")
     warnings = manifest["warnings"]
     parent = request["parent"]["key"]
     body = f"PLANNER: Planner update - Technical plan for {parent}\n\n{plan_body}\n"
@@ -781,7 +775,10 @@ def publish(manifest_path: Path) -> dict:
     elif not plan_data.get("questions"):
         body += "- No Jira changes are proposed; provide project scope and request `/coord plan` again.\n"
     body += "\n"
-    body += f"\n{COMMAND_HELP_FOOTER}\n\n{PLANNER_RECEIPT} {comment_id}"
+    body += f"\n{COMMAND_HELP_FOOTER}\n\n"
+    if document.get("publication_input"):
+        body += f"{PLANNER_PUBLICATION_INPUT} {document['publication_input']}\n"
+    body += f"{PLANNER_RECEIPT} {comment_id}"
     # Store the validated plan before publishing its readable Jira summary.
     # The task document is the durable source; Jira carries the request receipt.
     store_state(control_key, document)
