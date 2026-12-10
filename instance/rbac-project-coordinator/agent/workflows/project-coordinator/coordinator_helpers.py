@@ -166,8 +166,16 @@ def authenticated_jira_bot_id(endpoint: str) -> str:
             response = client.get(target)
             response.raise_for_status()
             account = jira_author_id({"author": response.json()})
-    except Exception:
-        raise RuntimeError("Could not verify the coordinator Jira account") from None
+    except Exception as error:
+        # Surface the failure class and HTTP status so the next occurrence is
+        # diagnosable; never include headers, tokens, or the target URL in the
+        # message. The chained cause keeps the full detail for tracebacks.
+        kind = type(error).__name__
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        reason = f"{kind} (HTTP {status})" if status else kind
+        raise RuntimeError(
+            f"Could not verify the coordinator Jira account: {reason}"
+        ) from error
     if not account:
         raise RuntimeError("The Jira route returned no account ID")
     return account

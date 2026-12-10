@@ -699,3 +699,44 @@ def test_require_config_reads_both_triggers_from_catalog(monkeypatch):
     monkeypatch.delenv("BOT_LABEL", raising=False)
     monkeypatch.delenv("BOT_IMPLEMENTATION_LABEL", raising=False)
     assert actions.require_config() == CONFIG
+
+
+def test_jira_identity_failure_surfaces_cause_without_leaking_secrets(monkeypatch):
+    class Forbidden(Exception):
+        def __init__(self):
+            super().__init__(
+                "Client error '403 Forbidden' for url 'https://gateway.example/jira/rest/api/2/myself?token=secret'"
+            )
+            self.response = types.SimpleNamespace(status_code=403)
+
+    class Client:
+        def get(self, _target):
+            raise Forbidden()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    transport = types.ModuleType("bot.sandbox_transport")
+    transport.mcp_headers = lambda *_args, **_kwargs: {
+        "authorization": "Bearer secret-token"
+    }
+    transport.no_redirect_client = lambda **_kwargs: Client()
+    bot_package = types.ModuleType("bot")
+    bot_package.sandbox_transport = transport
+    monkeypatch.setitem(sys.modules, "bot", bot_package)
+    monkeypatch.setitem(sys.modules, "bot.sandbox_transport", transport)
+    coordinator.authenticated_jira_bot_id.cache_clear()
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            coordinator.authenticated_jira_bot_id("https://gateway.example/jira/mcp")
+        message = str(raised.value)
+        assert message.startswith("Could not verify the coordinator Jira account")
+        assert "Forbidden" in message and "HTTP 403" in message
+        assert "secret" not in message
+        assert "gateway.example" not in message
+        assert isinstance(raised.value.__cause__, Forbidden)
+    finally:
+        coordinator.authenticated_jira_bot_id.cache_clear()

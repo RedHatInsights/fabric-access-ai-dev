@@ -28,6 +28,9 @@ preflights:
       implementationLabel: hcc-ai-platform-accessmanagement
       project: RHCLOUD
       includeBacklog: true
+      # Pace reoffers of an unanswered planner request whose build failed with
+      # recorded blockers (same convention as jira-sprint/gh-pr-status).
+      blocked_retry_minutes: 120
 schedule:
   triggers:
     - timezone: Europe/Prague

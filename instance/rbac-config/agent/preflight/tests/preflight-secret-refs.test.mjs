@@ -22,6 +22,7 @@ test("coordinator preflight declares current catalog settings without project se
     implementationLabel: "hcc-ai-platform-accessmanagement",
     project: "RHCLOUD",
     includeBacklog: true,
+    blocked_retry_minutes: 120,
   });
   assert.equal(containsSecretTemplate(entry.with), false);
   assert.equal(coordinator.sandboxEnv.FABRIC_JIRA_PROJECT, undefined);
