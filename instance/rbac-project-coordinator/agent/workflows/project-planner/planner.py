@@ -101,32 +101,28 @@ def operational_planning_labels(implementation_label: str | None = None) -> set[
 def stable_planner_inputs(data: dict, implementation_label: str | None = None) -> dict:
     """Drop only workflow-owned labels, retaining user labels as planning context."""
     ignored_labels = operational_planning_labels(implementation_label)
+
+    def planning_labels(raw):
+        if not isinstance(raw, list):
+            return raw
+        return sorted(
+            label for label in raw
+            if isinstance(label, str)
+            and label not in ignored_labels
+            and not label.startswith("dev-bot-coordinator:")
+            # Qualified repo labels are external trigger metadata, not planner routes.
+            and not (label.startswith("repo:") and not is_plan_repo_label(label))
+        )
+
     inputs = dict(data)
     for key in ("control", "parent"):
         item = inputs.get(key)
         if isinstance(item, dict):
-            labels_value = item.get("labels")
-            inputs[key] = {
-                **item,
-                "labels": sorted(
-                    label for label in labels_value
-                    if isinstance(label, str)
-                    and label not in ignored_labels
-                    and not label.startswith("dev-bot-coordinator:")
-                ) if isinstance(labels_value, list) else labels_value,
-            }
+            inputs[key] = {**item, "labels": planning_labels(item.get("labels"))}
     tickets = inputs.get("implementation_tickets")
     if isinstance(tickets, list):
         inputs["implementation_tickets"] = [
-            {
-                **item,
-                "labels": sorted(
-                    label for label in item.get("labels", [])
-                    if isinstance(label, str)
-                    and label not in ignored_labels
-                    and not label.startswith("dev-bot-coordinator:")
-                ) if isinstance(item.get("labels"), list) else item.get("labels"),
-            }
+            {**item, "labels": planning_labels(item.get("labels"))}
             if isinstance(item, dict) else item
             for item in tickets
         ]

@@ -321,6 +321,11 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     assert mapping["status"] == ("ready" if repository else "needs_input")
     posted.clear()
 
+    store["RHCLOUD-102"]["fields"]["labels"].append("repo:project-kessel/insights-rbac")
+    after_triage = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert after_triage["request_id"] == request["request_id"]
+    assert after_triage["ticket_snapshot_hash"] == request["ticket_snapshot_hash"]
+
     # A tampered manifest parent is revalidated against the live control parent.
     manifest["parent_key"] = "RHCLOUD-102"
     manifest_path.write_text(json.dumps(manifest))

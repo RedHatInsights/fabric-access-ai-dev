@@ -233,7 +233,9 @@ state loss.
    For previously handed-off tickets using the default reviewer,
    continue calling `label-review-prs` when a PR is open
    at another status. PR titles must include `[JIRA-KEY]` and repositories
-   must be allowed on the control ticket. Report per-ticket label failures
+   must be allowed on the control ticket. Report optional lookup failures from
+   `repository_errors` alongside results for repositories that were reached.
+   Report per-ticket label failures
    and continue with other children. Human review and merge remain required.
 6. After merge, confirm the implementation ticket's Jira state is complete,
    recompute the unblocked set, and notify newly unblocked human owners. Treat

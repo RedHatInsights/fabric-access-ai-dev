@@ -472,6 +472,11 @@ def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phas
     triage = {**request, "request_comment_id": "601"}
     assert actions.triage_tickets(triage, CONFIG)["queued"] == [{"key": first["key"], "triggered": True}]
     assert actions.triage_tickets(triage, CONFIG)["queued"] == [{"key": first["key"], "triggered": False}]
+    entries.append({"id": "603", "author": {"account_id": "reviewer"}, "body": "/coord triage RHCLOUD-102"})
+    second_triage = {**request, "request_comment_id": "603"}
+    assert actions.triage_tickets(second_triage, CONFIG)["queued"] == [{"key": first["key"], "triggered": True}]
+    assert actions.triage_tickets(triage, CONFIG)["queued"] == [{"key": first["key"], "triggered": False}]
+    assert actions.triage_tickets(second_triage, CONFIG)["queued"] == [{"key": first["key"], "triggered": False}]
 
     first["fields"]["status"] = {"name": "Code Review"}
     review_comments = []
@@ -511,7 +516,8 @@ def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phas
     assert actions.handoff(handoff_request, CONFIG)["triggered"] is False
     assert [(args["issue_key"], args["comment"]) for name, args in writes
             if name == "jira_add_comment" and args["comment"].startswith("/fs-")] == [
-        (first["key"], "/fs-code"), (first["key"], "/fs-triage"), (later["key"], "/fs-code"),
+        (first["key"], "/fs-code"), (first["key"], "/fs-triage"),
+        (first["key"], "/fs-triage"), (later["key"], "/fs-code"),
     ]
 
 
@@ -625,6 +631,40 @@ def test_code_review_routes_human_and_bot_prs_from_a_child_without_repo_labels(j
     assert actions.label_review_prs(request, CONFIG)["labeled"] == []
     assert len(edits) == 3
     assert writes == []
+
+
+def test_optional_pr_lookup_failure_does_not_stop_a_later_repo(jira_store, monkeypatch):
+    store, _ = jira_store
+    store["RHCLOUD-101"]["fields"]["labels"].append("repo:insights-rbac")
+    store["RHCLOUD-102"]["fields"]["status"] = {"name": "Code Review"}
+    monkeypatch.setenv("GH_USER_NAME", "platex-rehor-bot")
+    monkeypatch.setattr(actions, "load_project_repos", lambda: {
+        "insights-rbac": {"upstream": "https://github.com/project-kessel/insights-rbac.git"},
+        "rbac-config": {"upstream": "https://github.com/project-kessel/rbac-config.git"},
+    })
+    updated = []
+
+    def gh(args):
+        if args[:2] == ["pr", "list"]:
+            if args[3] == "project-kessel/insights-rbac":
+                raise RuntimeError("GitHub rate limit")
+            return json.dumps([{"number": 7, "title": "[RHCLOUD-102] Fix", "author": {"login": "alice"}}])
+        if args[:2] == ["pr", "edit"]:
+            updated.extend(args[-1].split(","))
+            return ""
+        assert args[:2] == ["pr", "view"]
+        return json.dumps({"labels": [{"name": label} for label in updated]})
+
+    monkeypatch.setattr(actions, "run_gh", gh)
+    request = {"control_key": "RHCLOUD-101", "ticket_key": "RHCLOUD-102"}
+    result = actions.label_review_prs(request, CONFIG)
+    assert result["repository_errors"] == {"insights-rbac": "GitHub rate limit"}
+    assert [item["number"] for item in result["labeled"]] == [7]
+    assert updated == ["dev-bot", "dev-bot-review"]
+
+    store["RHCLOUD-102"]["fields"]["labels"] = [CONFIG[2], "repo:insights-rbac"]
+    with pytest.raises(RuntimeError, match="GitHub rate limit"):
+        actions.label_review_prs(request, CONFIG)
 
 
 def test_triage_selects_all_or_named_direct_work_tickets(jira_store):

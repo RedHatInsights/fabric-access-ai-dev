@@ -361,13 +361,25 @@ def set_labels(issue_key: str, new_labels: list[str]) -> None:
         raise RuntimeError(f"Label update not verified for {issue_key}")
 
 
-def dispatch_jira_comment(ticket_key: str, command: str, required_labels: list[str]) -> bool:
+def dispatch_jira_comment(
+    ticket_key: str, command: str, required_labels: list[str], *, triage_request: str | None = None,
+) -> bool:
     issue = get_issue(ticket_key)
-    if any(comment_body(item).strip() == command and is_bot_authored(item) for item in comments(issue)):
-        return False
+    intent_prefix = "Coordinator triage request: "
+    intent = f"{intent_prefix}{triage_request} {command}" if triage_request else None
+    last_intent = None
+    for item in comments(issue):
+        body = comment_body(item).strip()
+        if intent and body.startswith(intent_prefix) and is_bot_authored(item):
+            last_intent = body
+        elif body == command and (intent is None or last_intent == intent) and is_bot_authored(item):
+            return False
     existing = labels(issue)
     if set(required_labels) - set(existing):
         set_labels(ticket_key, existing + required_labels)
+    if intent is not None and last_intent != intent:
+        # Persist a request anchor while keeping the external slash command exact.
+        call_write("jira_add_comment", {"issue_key": ticket_key, "comment": intent})
     call_write("jira_add_comment", {"issue_key": ticket_key, "comment": command})
     return True
 
@@ -823,25 +835,29 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     already_labeled: list[dict] = []
     reviews_requested: list[dict] = []
     review_failures: list[dict] = []
+    repository_errors: dict[str, str] = {}
     title_marker = re.compile(rf"(?<![A-Za-z0-9])\[{re.escape(ticket_key)}\](?![A-Za-z0-9])", re.IGNORECASE)
     bot_login = os.environ.get("GH_USER_NAME", "").strip().casefold()
     for repo_name in sorted(selected_repos or allowed_repos):
-        repo_config = project_repos.get(repo_name)
-        if not isinstance(repo_config, dict):
-            raise ValueError(f"Repository {repo_name} is missing from project-repos.json")
-        if repo_config.get("host") == "gitlab":
-            continue
-        upstream = github_repo(repo_config)
-        followup_label = pr_followup_label_for(repo_name) if code_review else None
         try:
+            repo_config = project_repos.get(repo_name)
+            if not isinstance(repo_config, dict):
+                raise ValueError(f"Repository {repo_name} is missing from project-repos.json")
+            if repo_config.get("host") == "gitlab":
+                continue
+            upstream = github_repo(repo_config)
             prs = json.loads(run_gh([
                 "pr", "list", "--repo", upstream, "--state", "open", "--limit", "1000",
                 "--json", "number,title,labels,author",
             ]))
-        except (json.JSONDecodeError, TypeError) as error:
-            raise RuntimeError(f"Could not read open pull requests from {upstream}") from error
-        if not isinstance(prs, list):
-            raise RuntimeError(f"gh pr list returned an invalid list for {upstream}")
+            if not isinstance(prs, list):
+                raise RuntimeError(f"gh pr list returned an invalid list for {upstream}")
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            if released and selected_repos:
+                raise
+            repository_errors[repo_name] = str(error)
+            continue
+        followup_label = pr_followup_label_for(repo_name) if code_review else None
         for pr in prs:
             if not isinstance(pr, dict) or not isinstance(pr.get("number"), int):
                 continue
@@ -901,6 +917,7 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
         "already_labeled": already_labeled,
         "reviews_requested": reviews_requested,
         "review_failures": review_failures,
+        "repository_errors": repository_errors,
     }
 
 
@@ -1009,7 +1026,9 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
             skipped.append({"key": key, "reason": str(error)})
             continue
         try:
-            triggered = dispatch_jira_comment(key, trigger, repo_labels)
+            triggered = dispatch_jira_comment(
+                key, trigger, repo_labels, triage_request=f"{key_of(control)}#{comment_id}",
+            )
         except (OSError, RuntimeError, ValueError) as error:
             skipped.append({"key": key, "reason": str(error)})
         else:
