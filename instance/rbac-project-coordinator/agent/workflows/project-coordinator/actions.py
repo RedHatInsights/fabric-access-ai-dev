@@ -48,6 +48,7 @@ from coordinator_helpers import (  # noqa: E402
     current_planner_plan,
     planner_focus,
     planner_receipt,
+    planner_receipt_input,
     plan_application_marker,
     planner_ticket_snapshot,
     search_all,
@@ -642,11 +643,11 @@ def handoff(
     control = checked_control(request["control_key"], config)
     _, team_field_id, implementation_label = config
     control_comments = comments(control)
-    handled_requests = {planner_receipt(item) for item in control_comments}
-    if any(
-        planner_focus(item) is not None and str(item.get("id") or "") not in handled_requests
-        for item in control_comments
-    ):
+    latest_request = next((
+        str(item.get("id") or "") for item in reversed(control_comments) if planner_focus(item) is not None
+    ), None)
+    receipts = [item for item in control_comments if latest_request and planner_receipt(item) == latest_request]
+    if latest_request and not receipts:
         raise ValueError("A planner request is still pending; wait for the current plan before handoff")
     control_states = set(labels(control)) & STATES
     if "dev-bot-coordinator:needs-plan" in control_states and not approved_plan:
@@ -655,6 +656,11 @@ def handoff(
     if assessment["gaps"]:
         raise ValueError("Plan gate failed: " + "; ".join(assessment["gaps"]))
     planner_plan = current_planner_plan(control, children, team_field_id, set(load_project_repos()))
+    if latest_request and not any(
+        planner_receipt_input(item) is None or str(item.get("id") or "") == planner_plan["comment_id"]
+        for item in receipts
+    ):
+        raise ValueError("A planner request is still pending; wait for its verified publication before handoff")
     if not planner_plan["current"]:
         raise ValueError("A current PLANNER plan is required before implementation handoff")
     if planner_plan.get("questions"):

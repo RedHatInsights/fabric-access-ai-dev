@@ -382,6 +382,32 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         assert len(posted) == 1
         posted.clear()
 
+        stale_input = refreshed["request_id"]
+        refreshed_path = None
+
+        def refresh_during_post(tool, args):
+            nonlocal refreshed_path
+            assert planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]["status"] == "prepared"
+            monkeypatch.setattr(planner, "call", post)
+            store["RHCLOUD-101"]["fields"]["description"] = "New project assessment"
+            refreshed = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+            rebuilt = builder.build_context(
+                refreshed, root=tmp_path / "raced-context", load_jira_document=load_jira_document,
+            )
+            refreshed_path = Path(rebuilt["manifest"])
+            refreshed_path.with_name("plan.v1.yaml").write_text(json.dumps(plan))
+            planner.publish_repository_review(refreshed_path, review_path)
+            return post(tool, args)
+
+        monkeypatch.setattr(planner, "call", refresh_during_post)
+        with pytest.raises(RuntimeError, match="cannot change within an existing plan version"):
+            planner.publish(manifest_path)
+        assert planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]["status"] == "mapping"
+        stale_body = posted[-1]["comment"]
+        assert f"Planner publication input: {stale_input}" in stale_body
+        manifest_path = refreshed_path
+        posted.clear()
+
     result = planner.publish(manifest_path)
     assert result["status"] == "published"
     assert posted[0]["issue_key"] == "RHCLOUD-101"
@@ -417,6 +443,34 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         state = importlib.import_module("planner_task_document_state")
         with pytest.raises(state.TaskDocumentError, match="routing needs a configured repository"):
             state.validate_state(invalid, "RHCLOUD-101", "RHCLOUD-100")
+    if repository_form == "null":
+        store["RHCLOUD-101"]["fields"]["comment"]["comments"].extend([
+            {"id": "990", "body": "answer Q-1: The configuration team owns it", "author": {"account_id": "human"}},
+            {"id": "991", "body": "/coord plan Incorporate the answer", "author": {"account_id": "human"}},
+        ])
+        revised = planner.current_request("RHCLOUD-101", "991", "RHCLOUD-100")
+        assert revised["answers"][0]["comment_id"] == "990"
+        assert revised["prior_questions"][0]["id"] == "Q-1"
+        revised_context = builder.build_context(
+            revised, root=tmp_path / "prepared-context", load_jira_document=load_jira_document,
+        )
+        revised_path = Path(revised_context["manifest"])
+        planner.publish_repository_review(revised_path, review_path)
+        revised_path.with_name("plan.v2.yaml").write_text(json.dumps({**plan, "plan_version": 2}))
+
+        def post_failure(_tool, _args):
+            raise RuntimeError("Jira unavailable during publication")
+
+        monkeypatch.setattr(planner, "call", post_failure)
+        with pytest.raises(RuntimeError, match="Jira unavailable during publication"):
+            planner.publish(revised_path)
+        assert planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]["status"] == "prepared"
+        retried = planner.current_request("RHCLOUD-101", "991", "RHCLOUD-100")
+        assert retried["answers"] == revised["answers"]
+        assert retried["prior_questions"] == revised["prior_questions"]
+        assert retried["request_id"] == revised["request_id"]
+        monkeypatch.setattr(planner, "call", post)
+        assert planner.publish(revised_path)["status"] == "published"
 
 
 def test_legacy_build_to_publish_context_gap(planner, coordinator, jira, monkeypatch, tmp_path):

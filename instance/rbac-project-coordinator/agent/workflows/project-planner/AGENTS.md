@@ -44,9 +44,11 @@ read.
    Use the script from the same config as preflight. If live inputs changed
    during drafting, rebuild context and publish a fresh repository mapping
    before regenerating the plan. The new mapping replaces only unfinished
-   state and carries its own receipt. If a newer user command superseded this
-   request or the technical plan already has a receipt, report that result
-   and follow the published plan or the newer command. A `context_missing`
+   state and carries its own receipt. Retrying a prepared plan carries the
+   same questions and Jira answers forward. A technical plan receipt belongs
+   to the input revision in its publication marker, so a late receipt from a
+   superseded draft cannot complete the refreshed attempt. If a newer user
+   command superseded the request, follow that command. A `context_missing`
    status describes the inputs; it does not cancel planning. Always continue
    with a draft, using blocking questions to identify missing inputs.
 2. Before drafting the plan, ask the `project-planner` subagent to review the

@@ -34,6 +34,7 @@
       ]
     },
     "status": { "enum": ["mapping", "prepared", "published"] },
+    "publication_input": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "plan_version": { "type": "integer", "minimum": 1 },
     "input_snapshot_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "ticket_snapshot": {

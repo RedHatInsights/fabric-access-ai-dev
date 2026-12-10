@@ -101,7 +101,7 @@ def validate_state(value: object, control_key: str, parent_key: str | None = Non
     if snapshot_keys != implementation_keys:
         raise TaskDocumentError("Planner validation manifest and ticket snapshot cover different Jira tickets")
     if value["status"] == "mapping":
-        if value["plan"] is not None or value["repository_review"] is not None:
+        if value["plan"] is not None or value["repository_review"] is not None or "publication_input" in value:
             raise TaskDocumentError("Repository-mapping state cannot contain a plan")
         pending = _validate_repository_review(value["pending_repository_review"])
         if (
@@ -128,7 +128,8 @@ def validate_state(value: object, control_key: str, parent_key: str | None = Non
         else:
             review = _validate_repository_review(review_record, published=True)
             if (
-                review["request_comment_id"] != value["request_comment_id"]
+                value.get("publication_input", review["request_id"]) != review["request_id"]
+                or review["request_comment_id"] != value["request_comment_id"]
                 or review["plan_version"] != value["plan_version"]
                 or review["ticket_snapshot_hash"] != value["input_snapshot_hash"]
                 or review["validation_manifest"] != manifest
@@ -300,6 +301,7 @@ def store_state(control_key: str, state: object, *, restart_from: dict | None = 
                     and value["status"] == "published"
                     and previous["request_comment_id"] == value["request_comment_id"]
                     and previous["plan"] == value["plan"]
+                    and previous.get("publication_input") == value.get("publication_input")
                     and previous["input_snapshot_hash"] == value["input_snapshot_hash"]
                     and previous["repository_review"] == value["repository_review"]
                     and previous["previous_repository_review"] == value["previous_repository_review"]

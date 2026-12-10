@@ -81,6 +81,7 @@ PLANNER_COMMAND = re.compile(r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?:[ \t]+(.+))
 PLANNER_ANSWER = re.compile(r"(?:PLANNER:[ \t]*)?answer[ \t]+(Q-[1-9][0-9]*):[ \t]*(.+)", re.IGNORECASE)
 PLANNER_HEADING = "PLANNER: Planner update - Technical plan"
 PLANNER_RECEIPT = "Planner request comment:"
+PLANNER_PUBLICATION_INPUT = "Planner publication input:"
 COORD_STATES = frozenset(
     {
         "dev-bot-coordinator:needs-plan",
@@ -468,6 +469,14 @@ def planner_receipt(comment: dict) -> str | None:
     ):
         return None
     marker = re.fullmatch(rf"{re.escape(PLANNER_RECEIPT)} ([1-9][0-9]*)", lines[-1].strip())
+    return marker[1] if marker else None
+
+
+def planner_receipt_input(comment: dict) -> str | None:
+    lines = [line.strip() for line in comment_body(comment).splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    marker = re.fullmatch(rf"{re.escape(PLANNER_PUBLICATION_INPUT)} ([0-9a-f]{{64}})", lines[-2])
     return marker[1] if marker else None
 
 
