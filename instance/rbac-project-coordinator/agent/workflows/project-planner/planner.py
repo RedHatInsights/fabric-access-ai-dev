@@ -44,6 +44,7 @@ from coordinator_helpers import (  # noqa: E402
     team_id,
     value,
 )
+from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
 from plan_contract import load_plan, render_approval_sections, validate_plan  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
 from repository_review import render_review, render_team_suggestions, validate_review  # noqa: E402
@@ -791,7 +792,28 @@ def publish(manifest_path: Path) -> dict:
             "- The coordinator applies approved changes and dispatches unblocked agent tickets.\n"
         )
     elif not plan_data.get("questions"):
-        body += "- No Jira changes are proposed; provide project scope and request `/coord plan` again.\n"
+        if plan_data.get("tickets"):
+            body += "- Post `approve all` to apply the plan and start eligible implementation work.\n"
+        else:
+            body += "- Provide project scope and request `/coord plan` again.\n"
+    if plan_data.get("tickets"):
+        catalog = bot_registry()
+        implementations = alternative_agents(catalog, "implementation", plan_data["tickets"])
+        reviewers = alternative_agents(catalog, "review", plan_data["tickets"])
+        default_implementation = DEFAULT_AGENTS["implementation"]
+        default_review = DEFAULT_AGENTS["review"]
+        body += f"- **Implementation** defaults to `{default_implementation}`. Choose one agent for the plan."
+        if implementations:
+            commands = ", ".join(f"`implementation: {name}`" for name in implementations)
+            body += f" Add {commands} below your approval to choose an alternative."
+        body += f"\n- **Review** defaults to `{default_review}`."
+        if reviewers:
+            commands = ", ".join(f"`review: {name}`" for name in reviewers)
+            body += (
+                f" Add {commands} below your approval to choose another reviewer, "
+                f"or use `review: {default_review}, {reviewers[0]}` to run both on the same PR."
+            )
+        body += "\n"
     body += "\n"
     body += f"\n{COMMAND_HELP_FOOTER}\n\n{PLANNER_RECEIPT} {comment_id}"
     # Store the validated plan before publishing its readable Jira summary.

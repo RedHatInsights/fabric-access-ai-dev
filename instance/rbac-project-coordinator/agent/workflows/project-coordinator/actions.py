@@ -66,6 +66,7 @@ from coordinator_agent_routes import (  # noqa: E402
     agent_selection_marker,
     approval_choices,
     comment_route,
+    stage_agents,
     stored_agent_choices,
 )
 
@@ -96,7 +97,7 @@ COMMAND_HELP_FOOTER = """---
 - `/coord triage all` or `/coord triage RHCLOUD-123,RHCLOUD-456` — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
 - Add `using fullsend-triage` to a triage request to send eligible tickets to Fullsend.
 - `approve all` or `approve D1,D2` — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
-- For insights-rbac, select Fullsend by adding any of `triage: fullsend-triage`, `implementation: fullsend-implementation`, or `review: fullsend-review` on separate lines below the approval.
+- Add `implementation: <agent>` and `review: <agent[,agent]>` on separate lines below the approval to use the agents offered in the plan. Choose one implementation agent. You can choose multiple reviewers.
 - `/coord create plan`, `/coord create phase:01`, or `/coord create P-1,P-2` — create tickets from an applicable Coordinator proposal.
 - `/coord complete` — after verification, move the parent and control ticket to Release Pending."""
 
@@ -806,8 +807,9 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     code_review = status_name(child).strip().casefold() == "code review"
     released = implementation_label in child_labels
     choices = stored_agent_choices(control) or {}
-    review_agent = choices.get("review", DEFAULT_AGENTS["review"])
-    use_comment_review = review_agent != DEFAULT_AGENTS["review"]
+    default_reviewer = DEFAULT_AGENTS["review"]
+    reviewers = stage_agents("review", choices.get("review", default_reviewer))
+    comment_reviewers = [agent for agent in reviewers if agent != default_reviewer]
 
     allowed_repos = {label[5:] for label in labels(control) if is_plan_repo_label(label)}
     selected_repos = {label[5:] for label in child_labels if is_plan_repo_label(label)}
@@ -820,6 +822,7 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     labeled: list[dict] = []
     already_labeled: list[dict] = []
     reviews_requested: list[dict] = []
+    review_failures: list[dict] = []
     title_marker = re.compile(rf"(?<![A-Za-z0-9])\[{re.escape(ticket_key)}\](?![A-Za-z0-9])", re.IGNORECASE)
     bot_login = os.environ.get("GH_USER_NAME", "").strip().casefold()
     for repo_name in sorted(selected_repos or allowed_repos):
@@ -845,27 +848,28 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
             if not title_marker.search(str(pr.get("title") or "")):
                 continue
             desired = {followup_label} if followup_label else set()
-            # Preserve the existing review route for tickets released to the
-            # implementation bot. For other tickets, use the GitHub PR author
-            # so assigning the follow-up label does not change authorship.
-            review_command = None
-            if use_comment_review and code_review:
-                review_command, _ = comment_route(bot_registry(), "review", review_agent, repo_name)
-            elif released and not use_comment_review:
-                desired.add(review_label_for(repo_name))
-            elif code_review:
-                author = pr.get("author")
-                login = author.get("login") if isinstance(author, dict) else None
-                if isinstance(login, str) and login:
-                    if not bot_login:
-                        bot_login = run_gh(["api", "user", "--jq", ".login"]).strip().casefold()
+            if default_reviewer in reviewers:
+                if released or (code_review and "review" in choices):
+                    desired.add(review_label_for(repo_name))
+                elif code_review:
+                    author = pr.get("author")
+                    login = author.get("login") if isinstance(author, dict) else None
+                    if isinstance(login, str) and login:
                         if not bot_login:
-                            raise RuntimeError("Could not identify the GitHub bot account")
-                    if login.casefold() != bot_login:
-                        desired.add(review_label_for(repo_name))
+                            bot_login = run_gh(["api", "user", "--jq", ".login"]).strip().casefold()
+                            if not bot_login:
+                                raise RuntimeError("Could not identify the GitHub bot account")
+                        if login.casefold() != bot_login:
+                            desired.add(review_label_for(repo_name))
             entry = {"repo": upstream, "number": pr["number"], "url": f"https://github.com/{upstream}/pull/{pr['number']}"}
-            if review_command and dispatch_github_comment(upstream, pr["number"], review_command):
-                reviews_requested.append({**entry, "agent": review_agent, "command": review_command})
+            if code_review:
+                for agent in comment_reviewers:
+                    try:
+                        review_command, _ = comment_route(bot_registry(), "review", agent, repo_name)
+                        if dispatch_github_comment(upstream, pr["number"], review_command):
+                            reviews_requested.append({**entry, "agent": agent, "command": review_command})
+                    except (OSError, RuntimeError, ValueError) as error:
+                        review_failures.append({**entry, "agent": agent, "error": str(error)})
             if not desired:
                 continue
             current = pr.get("labels") or []
@@ -896,6 +900,7 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
         "labeled": labeled,
         "already_labeled": already_labeled,
         "reviews_requested": reviews_requested,
+        "review_failures": review_failures,
     }
 
 
@@ -1156,19 +1161,20 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     choices = approval_choices(control, comment_id, planner_plan["comment_id"], APPROVAL_RE, coordinator_request_line)
     catalog = bot_registry()
     removed = {ticket["id"] for ticket in planner_plan.get("tickets", []) if ticket.get("action") == "remove_from_epic"}
-    for stage, agent in choices.items():
-        if agent == DEFAULT_AGENTS[stage]:
-            continue
-        comment_route(catalog, stage, agent)
-        if stage == "triage":
-            continue
-        for key, assignment in planner_plan["assignments"].items():
-            if key in removed or (stage == "implementation" and assignment.get("lane") != "agent"):
+    for stage, choice in choices.items():
+        for agent in stage_agents(stage, choice):
+            if agent == DEFAULT_AGENTS[stage]:
                 continue
-            repository = assignment.get("repository")
-            if not repository or repository not in repo_names:
-                raise ValueError(f"{key} needs a configured repository before selecting a {stage} agent")
-            comment_route(catalog, stage, agent, repository)
+            comment_route(catalog, stage, agent)
+            if stage == "triage":
+                continue
+            for key, assignment in planner_plan["assignments"].items():
+                if key in removed or (stage == "implementation" and assignment.get("lane") != "agent"):
+                    continue
+                repository = assignment.get("repository")
+                if not repository or repository not in repo_names:
+                    raise ValueError(f"{key} needs a configured repository before selecting a {stage} agent")
+                comment_route(catalog, stage, agent, repository)
     if "dev-bot-coordinator:active" in labels(control):
         current_hash = ticket_plan_digest(ticket_plan_snapshot(children, team_field_id, implementation_label))
         applied_marker = f"Coordinator plan applied: {planner_plan['plan_digest']} {current_hash}"

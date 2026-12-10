@@ -20,6 +20,18 @@ ROUTE_MARKER = "Coordinator agent selection:"
 APPLYING_HEADING = "COORDINATOR: Coordinator update - Applying approved plan"
 
 
+def stage_agents(stage: str, value: str) -> list[str]:
+    """Single choice for triage and implementation, a list for review."""
+    agents = [name.strip().lower() for name in value.split(",")]
+    if (stage != "review" and len(agents) != 1
+            or len(agents) != len(set(agents))
+            or any(not AGENT_NAME_RE.fullmatch(name) for name in agents)):
+        if stage == "review":
+            raise ValueError("Select distinct catalog reviewers separated by commas")
+        raise ValueError(f"Select one catalog agent for {stage}")
+    return sorted(agents)
+
+
 def approval_choices(control, approval_id, plan_comment_id, approval_re, request_line) -> dict[str, str]:
     """Accumulate stage choices from the same human approvals as the diff."""
     choices: dict[str, str] = {}
@@ -36,10 +48,10 @@ def approval_choices(control, approval_id, plan_comment_id, approval_re, request
                 stage, name = stage.strip().lower(), name.strip().lower()
                 if not sep or stage not in DEFAULT_AGENTS:
                     continue
-                if stage in seen or not AGENT_NAME_RE.fullmatch(name):
-                    raise ValueError(f"Select one catalog agent for {stage}")
+                if stage in seen:
+                    raise ValueError(f"Use one {stage} line per approval")
                 seen.add(stage)
-                choices[stage] = name
+                choices[stage] = ",".join(stage_agents(stage, name))
         if ident == approval_id:
             break
     return choices
@@ -84,6 +96,29 @@ def comment_route(catalog: dict, stage: str, agent_name: str, repository: str | 
     return command, sorted(trigger_labels)
 
 
+def alternative_agents(catalog: dict, stage: str, tickets: list[dict]) -> list[str]:
+    """Offer catalog agents that can handle every applicable ticket in this plan."""
+    repositories = {
+        ticket["routing"].get("repository")
+        for ticket in tickets
+        if ticket.get("action") != "remove_from_epic"
+        and (stage != "implementation" or ticket["routing"].get("lane") == "agent")
+    }
+    if not repositories or None in repositories:
+        return []
+    alternatives = []
+    for name in sorted(catalog["agents"]):
+        if name == DEFAULT_AGENTS[stage] or not AGENT_NAME_RE.fullmatch(name):
+            continue
+        try:
+            for repository in sorted(repositories):
+                comment_route(catalog, stage, name, repository)
+        except ValueError:
+            continue
+        alternatives.append(name)
+    return alternatives
+
+
 def agent_selection_marker(plan_digest: str, choices: dict[str, str]) -> str:
     options = json.dumps(choices, sort_keys=True, separators=(",", ":"))
     return f"{ROUTE_MARKER} {plan_digest} {options}"
@@ -117,8 +152,8 @@ def stored_agent_choices(control: dict, plan_digest: str | None = None) -> dict[
                 continue
             choices = json.loads(payload)
             if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(choices, dict)
-                    or any(stage not in DEFAULT_AGENTS or not isinstance(agent, str)
-                           or not AGENT_NAME_RE.fullmatch(agent) for stage, agent in choices.items())):
+                    or any(stage not in DEFAULT_AGENTS or not isinstance(value, str)
+                           for stage, value in choices.items())):
                 raise ValueError("Saved Coordinator agent selection is invalid")
-            return choices
+            return {stage: ",".join(stage_agents(stage, value)) for stage, value in choices.items()}
     return None

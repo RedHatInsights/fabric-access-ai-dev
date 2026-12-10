@@ -429,7 +429,8 @@ def test_setup_approval_requires_latest_user_feedback_to_be_in_proposal(jira_sto
     assert writes == []
 
 
-def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phases(jira_store, monkeypatch):
+@pytest.mark.parametrize("both_reviewers", [False, True])
+def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phases(jira_store, monkeypatch, both_reviewers):
     store, writes = jira_store
     control, first = store["RHCLOUD-101"], store["RHCLOUD-102"]
     config_labels = [CONFIG[0], "dev-bot-coordinator:needs-plan"]
@@ -441,12 +442,19 @@ def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phas
         first["key"]: {"phase": "phase:01", "repository": "insights-rbac"},
         later["key"]: {"phase": "phase:02", "repository": "insights-rbac"},
     })
-    command = "approve all\ntriage: fullsend-triage\nimplementation: fullsend-implementation\nreview: fullsend-review"
-    entries.append({"id": "600", "author": {"account_id": "reviewer"}, "body": command})
+    reviewer = "rbac-config-review, fullsend-review" if both_reviewers else "fullsend-review"
+    command = f"approve all\ntriage: fullsend-triage\nimplementation: fullsend-implementation\nreview: {reviewer}"
+    approval = {"id": "600", "author": {"account_id": "reviewer"},
+                "body": command.replace("implementation: fullsend-implementation", "implementation: rbac-config, fullsend-implementation")}
+    entries.append(approval)
     monkeypatch.setattr(actions, "load_project_repos", lambda: {
         "insights-rbac": {"upstream": "https://github.com/project-kessel/insights-rbac.git"},
     })
     request = {"control_key": control["key"], "request_comment_id": "600"}
+    with pytest.raises(ValueError, match="Select one catalog agent for implementation"):
+        actions.approve_setup(request, CONFIG)
+    assert writes == []
+    approval["body"] = command
     result = actions.approve_setup(request, CONFIG)
     assert result["handed_off"] == [first["key"]]
     assert result["agents"]["implementation"] == "fullsend-implementation"
@@ -467,10 +475,17 @@ def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phas
 
     first["fields"]["status"] = {"name": "Code Review"}
     review_comments = []
+    pr_labels = [{"name": "dev-bot"}]
 
     def gh(args):
         if args[:2] == ["pr", "list"]:
-            return json.dumps([{"number": 17, "title": "[RHCLOUD-102] Fix", "labels": [{"name": "dev-bot"}]}])
+            return json.dumps([{"number": 17, "title": "[RHCLOUD-102] Fix", "labels": pr_labels}])
+        if args[:2] == ["pr", "edit"]:
+            assert args[2] == "17"
+            pr_labels.extend({"name": label} for label in args[-1].split(","))
+            return ""
+        if args[:2] == ["pr", "view"]:
+            return json.dumps({"labels": pr_labels})
         if args[0] == "api":
             return json.dumps([review_comments])
         assert args[:2] == ["pr", "comment"]
@@ -479,8 +494,14 @@ def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phas
 
     monkeypatch.setattr(actions, "run_gh", gh)
     review_request = {"control_key": control["key"], "ticket_key": first["key"]}
-    assert actions.label_review_prs(review_request, CONFIG)["reviews_requested"][0]["command"] == "/fs-review"
-    assert actions.label_review_prs(review_request, CONFIG)["reviews_requested"] == []
+    reviewed = actions.label_review_prs(review_request, CONFIG)
+    assert reviewed["reviews_requested"][0]["command"] == "/fs-review"
+    assert reviewed["reviews_requested"][0]["number"] == 17
+    assert reviewed["review_failures"] == []
+    assert ({"name": "dev-bot-review"} in pr_labels) is both_reviewers
+    retry = actions.label_review_prs(review_request, CONFIG)
+    assert retry["reviews_requested"] == []
+    assert retry["labeled"] == []
     assert review_comments == [{"body": "/fs-review"}]
 
     first["fields"]["status"] = {"name": "Done"}
