@@ -454,6 +454,12 @@ def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phas
     assert "repo:project-kessel/insights-rbac" in coordinator.labels(first)
     assert result["plan_snapshot"][first["key"]]["repo_labels"] == ["repo:insights-rbac"]
 
+    approved_receipt = next(item["body"] for item in entries if "Coordinator agent selection:" in item["body"])
+    entries.append({"id": "602", "author": {"account_id": "jira-bot"}, "body": (
+        approved_receipt.replace("Applying approved plan", "Status update #2")
+        .replace("fullsend-review", "rbac-config-review")
+    )})
+
     entries.append({"id": "601", "author": {"account_id": "reviewer"}, "body": "/coord triage RHCLOUD-102"})
     triage = {**request, "request_comment_id": "601"}
     assert actions.triage_tickets(triage, CONFIG)["queued"] == [{"key": first["key"], "triggered": True}]

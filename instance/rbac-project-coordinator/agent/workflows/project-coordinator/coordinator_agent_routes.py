@@ -5,12 +5,19 @@ from __future__ import annotations
 import json
 import re
 
-from coordinator_helpers import comment_body, comments, is_bot_authored, is_coordination_feedback
+from coordinator_helpers import (
+    PLAN_APPLICATION_PREFIX,
+    comment_body,
+    comments,
+    is_bot_authored,
+    is_coordination_feedback,
+)
 
 DEFAULT_AGENTS = {"triage": "coordinator", "implementation": "rbac-config", "review": "rbac-config-review"}
 ROUTE_ROLES = {"triage": "triage", "implementation": "implementation", "review": "reviewer"}
 AGENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 ROUTE_MARKER = "Coordinator agent selection:"
+APPLYING_HEADING = "COORDINATOR: Coordinator update - Applying approved plan"
 
 
 def approval_choices(control, approval_id, plan_comment_id, approval_re, request_line) -> dict[str, str]:
@@ -84,12 +91,29 @@ def agent_selection_marker(plan_digest: str, choices: dict[str, str]) -> str:
 
 def stored_agent_choices(control: dict, plan_digest: str | None = None) -> dict[str, str] | None:
     """Find the latest selection recorded by the authenticated Coordinator."""
-    for item in reversed(comments(control)):
-        for line in comment_body(item).splitlines():
-            if not line.startswith(ROUTE_MARKER + " ") or not is_bot_authored(item):
+    items = comments(control)
+    applicable: set[str] = {plan_digest} if plan_digest is not None else set()
+    if plan_digest is None:
+        for item in items:
+            lines = comment_body(item).strip().splitlines()
+            if not lines or lines[0] != "COORDINATOR: Coordinator update - Applied approved plan":
+                continue
+            for line in lines[1:]:
+                match = re.fullmatch(r"Coordinator plan applied: ([0-9a-f]{64}) [0-9a-f]{64}", line)
+                if match and is_bot_authored(item):
+                    applicable.add(match[1])
+    for item in reversed(items):
+        lines = comment_body(item).strip().splitlines()
+        if not lines or lines[0] != APPLYING_HEADING:
+            continue
+        for line in lines[1:]:
+            if not line.startswith(ROUTE_MARKER + " "):
                 continue
             digest, _, payload = line.removeprefix(ROUTE_MARKER + " ").partition(" ")
-            if plan_digest is not None and digest != plan_digest:
+            if digest not in applicable:
+                continue
+            if not any(re.fullmatch(rf"{re.escape(PLAN_APPLICATION_PREFIX)} [1-9][0-9]* {re.escape(digest)}", marker)
+                       for marker in lines[1:]) or not is_bot_authored(item):
                 continue
             choices = json.loads(payload)
             if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(choices, dict)

@@ -61,6 +61,7 @@ from coordinator_helpers import (  # noqa: E402
     value,
 )
 from coordinator_agent_routes import (  # noqa: E402
+    APPLYING_HEADING,
     DEFAULT_AGENTS,
     agent_selection_marker,
     approval_choices,
@@ -1180,7 +1181,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         marker = plan_application_marker(str(planner_plan["comment_id"]), planner_plan["plan_digest"])
         call_write("jira_add_comment", {
             "issue_key": key_of(control),
-            "comment": "COORDINATOR: Coordinator update - Applying approved plan\n\n"
+            "comment": f"{APPLYING_HEADING}\n\n"
             + agent_selection_marker(planner_plan["plan_digest"], choices) + "\n" + marker,
         })
     if direct_plan_approval:
