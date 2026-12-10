@@ -303,6 +303,10 @@ def labels(issue: dict) -> list[str]:
     return list(value(issue, "labels") or [])
 
 
+def is_plan_repo_label(label: str) -> bool:
+    return label.startswith("repo:") and "/" not in label
+
+
 def implementation_children(siblings: list[dict], control: dict, field_id: str, control_label: str) -> list[dict]:
     """Return every direct Epic child except control tickets.
 
@@ -587,7 +591,7 @@ def summarize_child(
             value(issue, "statuscategorychangedate") or value(issue, "updated") or ""
         ),
         "phase_labels": sorted(label for label in issue_labels if PHASE_RE.fullmatch(label)),
-        "repo_labels": sorted(label for label in issue_labels if label.startswith("repo:")),
+        "repo_labels": sorted(label for label in issue_labels if is_plan_repo_label(label)),
         "implementation_labeled": False,  # filled by build_snapshot
         "blockers": sorted(blockers),
         "assignee": is_assigned(assignee),
@@ -624,7 +628,7 @@ def ticket_plan_snapshot(
             "team_id": team_id(issue, team_field_id),
             "assignee": assignee_identity(value(issue, "assignee")),
             "phase_labels": sorted(label for label in issue_labels if PHASE_RE.fullmatch(label)),
-            "repo_labels": sorted(label for label in issue_labels if label.startswith("repo:")),
+            "repo_labels": sorted(label for label in issue_labels if is_plan_repo_label(label)),
             "planning_labels": sorted(
                 label for label in issue_labels
                 if not PHASE_RE.fullmatch(label)
@@ -960,7 +964,7 @@ def evaluate(
     if implementation_label in control_labels:
         gaps.append("Control ticket has the implementation bot label")
 
-    allowed_repos = {label[5:] for label in control_labels if label.startswith("repo:")}
+    allowed_repos = {label[5:] for label in control_labels if is_plan_repo_label(label)}
     if not allowed_repos:
         gaps.append("Control ticket needs one or more allowed repo: labels")
     unknown = allowed_repos - repo_names

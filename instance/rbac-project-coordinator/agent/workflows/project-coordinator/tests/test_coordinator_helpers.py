@@ -429,6 +429,65 @@ def test_setup_approval_requires_latest_user_feedback_to_be_in_proposal(jira_sto
     assert writes == []
 
 
+def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phases(jira_store, monkeypatch):
+    store, writes = jira_store
+    control, first = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    config_labels = [CONFIG[0], "dev-bot-coordinator:needs-plan"]
+    control["fields"]["labels"] = config_labels
+    first["fields"]["labels"] = []
+    later = store["RHCLOUD-103"] = issue("RHCLOUD-103", links=[blocked_by(first["key"])])
+    entries = control["fields"]["comment"]["comments"] = []
+    add_planner_comment(control, [first, later], {
+        first["key"]: {"phase": "phase:01", "repository": "insights-rbac"},
+        later["key"]: {"phase": "phase:02", "repository": "insights-rbac"},
+    })
+    command = "approve all\ntriage: fullsend-triage\nimplementation: fullsend-implementation\nreview: fullsend-review"
+    entries.append({"id": "600", "author": {"account_id": "reviewer"}, "body": command})
+    monkeypatch.setattr(actions, "load_project_repos", lambda: {
+        "insights-rbac": {"upstream": "https://github.com/project-kessel/insights-rbac.git"},
+    })
+    request = {"control_key": control["key"], "request_comment_id": "600"}
+    result = actions.approve_setup(request, CONFIG)
+    assert result["handed_off"] == [first["key"]]
+    assert result["agents"]["implementation"] == "fullsend-implementation"
+    assert CONFIG[2] not in coordinator.labels(first)
+    assert "repo:project-kessel/insights-rbac" in coordinator.labels(first)
+    assert result["plan_snapshot"][first["key"]]["repo_labels"] == ["repo:insights-rbac"]
+
+    entries.append({"id": "601", "author": {"account_id": "reviewer"}, "body": "/coord triage RHCLOUD-102"})
+    triage = {**request, "request_comment_id": "601"}
+    assert actions.triage_tickets(triage, CONFIG)["queued"] == [{"key": first["key"], "triggered": True}]
+    assert actions.triage_tickets(triage, CONFIG)["queued"] == [{"key": first["key"], "triggered": False}]
+
+    first["fields"]["status"] = {"name": "Code Review"}
+    review_comments = []
+
+    def gh(args):
+        if args[:2] == ["pr", "list"]:
+            return json.dumps([{"number": 17, "title": "[RHCLOUD-102] Fix", "labels": [{"name": "dev-bot"}]}])
+        if args[0] == "api":
+            return json.dumps([review_comments])
+        assert args[:2] == ["pr", "comment"]
+        review_comments.append({"body": args[-1]})
+        return ""
+
+    monkeypatch.setattr(actions, "run_gh", gh)
+    review_request = {"control_key": control["key"], "ticket_key": first["key"]}
+    assert actions.label_review_prs(review_request, CONFIG)["reviews_requested"][0]["command"] == "/fs-review"
+    assert actions.label_review_prs(review_request, CONFIG)["reviews_requested"] == []
+    assert review_comments == [{"body": "/fs-review"}]
+
+    first["fields"]["status"] = {"name": "Done"}
+    handoff_request = {"control_key": control["key"], "ticket_key": later["key"],
+                       "repos": ["insights-rbac"], "approved_plan_snapshot_hash": result["approved_plan_snapshot_hash"]}
+    assert actions.handoff(handoff_request, CONFIG)["triggered"] is True
+    assert actions.handoff(handoff_request, CONFIG)["triggered"] is False
+    assert [(args["issue_key"], args["comment"]) for name, args in writes
+            if name == "jira_add_comment" and args["comment"].startswith("/fs-")] == [
+        (first["key"], "/fs-code"), (first["key"], "/fs-triage"), (later["key"], "/fs-code"),
+    ]
+
+
 def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_store, monkeypatch):
     store, writes = jira_store
     control, ticket = store["RHCLOUD-101"], store["RHCLOUD-102"]

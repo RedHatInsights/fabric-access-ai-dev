@@ -94,6 +94,9 @@ guess or update labels. Ask for clarification in a coordinator-ticket comment.
 
 ## Implementation PR review label
 
+For Jira tickets marked `dev-bot-agent-ready`, the Coordinator owns PR review
+routing and applies the agent selected at plan approval.
+
 After an implementation ticket has one or more open GitHub pull requests, find
 the reviewer agent for the repository and team in the agent catalog and add its
 `trigger.github.labels` to each linked open PR. Resolve

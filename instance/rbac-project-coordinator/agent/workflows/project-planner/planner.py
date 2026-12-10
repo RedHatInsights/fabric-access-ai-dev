@@ -27,6 +27,7 @@ from coordinator_helpers import (  # noqa: E402
     comment_body,
     comments,
     is_bot_authored,
+    is_plan_repo_label,
     key_of,
     labels,
     load_project_repos,
@@ -173,7 +174,7 @@ def issue_context(issue: dict, team_field_id: str | None = None, suggested_team:
         ],
         "repo_labels": sorted({
             label for label in labels(issue)
-            if isinstance(label, str) and label.startswith("repo:")
+            if isinstance(label, str) and is_plan_repo_label(label)
         }),
         "labels": sorted(label for label in labels(issue) if isinstance(label, str)),
         "status": status_name(issue),
@@ -393,7 +394,7 @@ def repository_label_hints(manifest: dict) -> set[str]:
     """Collect repository labels attached to the control, parent, or child tickets."""
     hints = {
         label for label in manifest.get("repository_label_hints", [])
-        if isinstance(label, str) and label.startswith("repo:")
+        if isinstance(label, str) and is_plan_repo_label(label)
     }
     sources = [manifest.get("control"), manifest.get("parent")]
     sources.extend(manifest.get("implementation_tickets") or [])
@@ -401,7 +402,7 @@ def repository_label_hints(manifest: dict) -> set[str]:
         if isinstance(source, dict):
             hints.update(
                 label for label in source.get("repo_labels", [])
-                if isinstance(label, str) and label.startswith("repo:")
+                if isinstance(label, str) and is_plan_repo_label(label)
             )
     return hints
 
