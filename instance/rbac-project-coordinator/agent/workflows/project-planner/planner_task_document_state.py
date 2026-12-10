@@ -260,13 +260,15 @@ def read_state(control_key: str, parent_key: str | None = None) -> dict | None:
         cleanup()
 
 
-def store_state(control_key: str, state: object) -> dict:
+def store_state(control_key: str, state: object, *, restart_from: dict | None = None) -> dict:
     value = validate_state(state, control_key)
     memory_call, cleanup = resolve_memory_tools()
     try:
         _task, documents = _memory_task(memory_call, control_key)
         current_meta = next((item for item in documents if item.get("name") == DOC_NAME), None)
         if current_meta is None:
+            if restart_from is not None:
+                raise TaskDocumentError("Planner draft disappeared during refresh")
             saved = memory_call("task_document_create", {
                 "external_key": control_key,
                 "name": DOC_NAME,
@@ -282,6 +284,12 @@ def store_state(control_key: str, state: object) -> dict:
             if not isinstance(current, dict) or not isinstance(current.get("data"), dict):
                 raise TaskDocumentError("Existing Coordinator task document cannot be read safely")
             previous = validate_state(current["data"], control_key)
+            if restart_from is not None and (
+                current.get("id") != restart_from.get("id")
+                or current.get("revision") != restart_from.get("revision")
+                or previous != restart_from.get("data")
+            ):
+                raise TaskDocumentError("Planner draft changed during refresh; rebuild the context again")
             if value["plan_version"] < previous["plan_version"]:
                 raise TaskDocumentError("Planner task document plan_version cannot move backwards")
             if value["plan_version"] > previous["plan_version"] + 1:
@@ -326,7 +334,26 @@ def store_state(control_key: str, state: object) -> dict:
                     and value["previous_repository_review"] == previous["previous_repository_review"]
                     and value["pending_repository_review"] is None
                 )
-                if not (allowed_publish or pending_added or pending_receipt or initial_mapping_complete):
+                old_review = previous.get("pending_repository_review")
+                if previous["status"] == "prepared":
+                    old_review = previous.get("repository_review")
+                new_review = value.get("pending_repository_review")
+                restarted = (
+                    restart_from is not None
+                    and isinstance(old_review, dict) and isinstance(new_review, dict)
+                    and new_review["request_id"] != old_review["request_id"]
+                    and new_review["plan_version"] == old_review["plan_version"]
+                    and new_review["comment_id"] is None
+                    and value["parent_key"] == previous["parent_key"]
+                    and (
+                        (previous["status"] in {"mapping", "prepared"} and value["status"] == "mapping"
+                         and value["previous_repository_review"] == previous["previous_repository_review"])
+                        or (previous["status"] == value["status"] == "published"
+                            and {key: item for key, item in previous.items() if key != "pending_repository_review"}
+                            == {key: item for key, item in value.items() if key != "pending_repository_review"})
+                    )
+                )
+                if not (allowed_publish or pending_added or pending_receipt or initial_mapping_complete or restarted):
                     raise TaskDocumentError("Planner state cannot change within an existing plan version")
             elif value["plan_version"] == previous["plan_version"] + 1:
                 pending = previous.get("pending_repository_review")

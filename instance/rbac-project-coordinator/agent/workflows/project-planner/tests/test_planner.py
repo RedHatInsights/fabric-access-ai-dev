@@ -362,6 +362,26 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     manifest["parent"] = {"key": "RHCLOUD-100"}
     manifest_path.write_text(json.dumps(manifest))
 
+    if repository_form == "configured":
+        old_mapping_id = mapping["comment_id"]
+        store["RHCLOUD-101"]["fields"]["description"] = "Updated project assessment and rollout contract"
+        with pytest.raises(RuntimeError, match="planner inputs changed"):
+            planner.publish(manifest_path)
+        refreshed = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+        assert refreshed["request_id"] != request["request_id"]
+        assert refreshed["plan_version"] == request["plan_version"]
+        built = builder.build_context(
+            refreshed, root=tmp_path / "refreshed-context", load_jira_document=load_jira_document,
+        )
+        manifest_path = Path(built["manifest"])
+        manifest_path.with_name("plan.v1.yaml").write_text(json.dumps(plan))
+        refreshed_mapping = planner.publish_repository_review(manifest_path, review_path)
+        assert refreshed_mapping["comment_id"] != old_mapping_id
+        assert f"Repository review input: {refreshed['request_id']}" in posted[0]["comment"]
+        assert planner.publish_repository_review(manifest_path, review_path) == refreshed_mapping
+        assert len(posted) == 1
+        posted.clear()
+
     result = planner.publish(manifest_path)
     assert result["status"] == "published"
     assert posted[0]["issue_key"] == "RHCLOUD-101"
@@ -370,6 +390,27 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     saved = planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]
     assert saved["status"] == "published"
     assert saved["plan"] == plan
+    if repository_form == "configured":
+        store["RHCLOUD-101"]["fields"]["comment"]["comments"].append({
+            "id": "999", "body": "/coord plan Check rollout", "author": {"account_id": "human"},
+        })
+        pending_request = planner.current_request("RHCLOUD-101", "999", "RHCLOUD-100")
+        pending_context = builder.build_context(
+            pending_request, root=tmp_path / "pending-context", load_jira_document=load_jira_document,
+        )
+        previous_mapping = planner.publish_repository_review(Path(pending_context["manifest"]), review_path)
+        store["RHCLOUD-101"]["fields"]["description"] += " and monitoring"
+        latest_request = planner.current_request("RHCLOUD-101", "999", "RHCLOUD-100")
+        latest_context = builder.build_context(
+            latest_request, root=tmp_path / "latest-context", load_jira_document=load_jira_document,
+        )
+        latest_mapping = planner.publish_repository_review(Path(latest_context["manifest"]), review_path)
+        assert latest_mapping["comment_id"] != previous_mapping["comment_id"]
+        after = planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]
+        pending = after.pop("pending_repository_review")
+        assert pending["request_id"] == latest_request["request_id"]
+        assert pending["plan_version"] == 2
+        assert after == {key: value for key, value in saved.items() if key != "pending_repository_review"}
     if repository is None:
         assert "Questions (blocking)" in posted[0]["comment"]
         invalid = {**saved, "plan": {**plan, "questions": []}}
