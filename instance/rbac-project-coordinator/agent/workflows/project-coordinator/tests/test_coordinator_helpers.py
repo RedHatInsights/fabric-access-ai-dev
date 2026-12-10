@@ -492,10 +492,75 @@ def test_review_label_is_added_to_matching_open_prs_only(jira_store, monkeypatch
 
     monkeypatch.setattr(actions, "run_gh", run_gh)
     result = actions.label_review_prs({"control_key": "RHCLOUD-101", "ticket_key": "RHCLOUD-102"}, CONFIG)
-    assert result["review_label"] == "dev-bot-review"
     assert [item["number"] for item in result["labeled"]] == [7]
+    assert result["labeled"][0]["added_labels"] == ["dev-bot-review"]
     assert [item["number"] for item in result["already_labeled"]] == [9]
     assert any(call[:2] == ["pr", "edit"] for call in gh_calls)
+
+
+def test_code_review_routes_human_and_bot_prs_from_a_child_without_repo_labels(jira_store, monkeypatch):
+    store, writes = jira_store
+    child = store["RHCLOUD-102"]
+    child["fields"]["status"] = {"name": "Code Review"}
+    child["fields"][TEAM_FIELD] = {"id": "another-team"}
+    monkeypatch.delenv("GH_USER_NAME", raising=False)
+    monkeypatch.setattr(actions, "load_project_repos", lambda: {
+        "rbac-config": {"upstream": "https://github.com/project-kessel/rbac-config.git"},
+    })
+    prs = {7: ("alice", ["docs"]), 8: ("PLATEX-REHOR-BOT", []), 9: ("bob", ["dev-bot"])}
+    edits = []
+
+    def run_gh(args):
+        if args[:2] == ["api", "user"]:
+            return "platex-rehor-bot\n"
+        if args[:2] == ["pr", "list"]:
+            return json.dumps([
+                {"number": number, "title": "[RHCLOUD-102] Work", "author": {"login": author},
+                 "labels": [{"name": label} for label in labels]}
+                for number, (author, labels) in prs.items()
+            ])
+        number = int(args[2])
+        if args[:2] == ["pr", "edit"]:
+            edits.append((number, args[-1]))
+            prs[number][1].extend(args[-1].split(","))
+            return ""
+        assert args[:2] == ["pr", "view"]
+        return json.dumps({"labels": [{"name": label} for label in prs[number][1]]})
+
+    monkeypatch.setattr(actions, "run_gh", run_gh)
+    request = {"control_key": "RHCLOUD-101", "ticket_key": "RHCLOUD-102"}
+    result = actions.label_review_prs(request, CONFIG)
+    assert edits == [(7, "dev-bot,dev-bot-review"), (8, "dev-bot"), (9, "dev-bot-review")]
+    assert [item["number"] for item in result["labeled"]] == [7, 8, 9]
+    assert "docs" in prs[7][1]
+    assert actions.label_review_prs(request, CONFIG)["labeled"] == []
+    child["fields"]["status"] = {"name": "In Progress"}
+    prs[7][1].clear()
+    assert actions.label_review_prs(request, CONFIG)["labeled"] == []
+    assert len(edits) == 3
+    assert writes == []
+
+
+def test_triage_selects_all_or_named_direct_work_tickets(jira_store):
+    store, writes = jira_store
+    store["RHCLOUD-103"] = issue("RHCLOUD-103", team="another-team", description="Clarify the API")
+    store["RHCLOUD-104"] = issue("RHCLOUD-104", labels=[CONFIG[0]])
+    store["RHCLOUD-105"] = issue("RHCLOUD-105", parent="RHCLOUD-103")
+    comments = store["RHCLOUD-101"]["fields"]["comment"]["comments"]
+    comment = {"id": "600", "author": {"account_id": "reviewer"}, "body": "/coord triage all"}
+    comments.append(comment)
+    request = {"control_key": "RHCLOUD-101", "request_comment_id": "600"}
+    result = actions.triage_tickets(request, CONFIG)
+    assert [ticket["key"] for ticket in result["tickets"]] == ["RHCLOUD-102", "RHCLOUD-103"]
+    assert result["tickets"][1]["description"] == "Clarify the API"
+    comment["body"] = "/coord triage rhcloud-103, RHCLOUD-102"
+    assert [ticket["key"] for ticket in actions.triage_tickets(request, CONFIG)["tickets"]] == [
+        "RHCLOUD-103", "RHCLOUD-102",
+    ]
+    comment["body"] = "/coord triage RHCLOUD-105"
+    with pytest.raises(ValueError, match="outside the Epic"):
+        actions.triage_tickets(request, CONFIG)
+    assert writes == []
 
 
 def test_subtask_inherits_parent_team_and_refuses_mismatch(jira_store):

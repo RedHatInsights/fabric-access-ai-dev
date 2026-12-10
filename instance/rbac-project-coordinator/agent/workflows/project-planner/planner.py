@@ -770,6 +770,17 @@ def publish(manifest_path: Path) -> dict:
     if warnings:
         body += "**Context gaps**\n\n" + "".join(f"- {warning}\n" for warning in warnings) + "\n"
     body += "### Possible next steps\n"
+    existing_keys = sorted({ticket["key"] for ticket in manifest.get("implementation_tickets", [])})
+    if existing_keys:
+        question_keys = sorted(set(existing_keys) & {
+            key for question in (plan_data.get("questions") or []) for key in question.get("ticket_ids", [])
+        })
+        selection = ",".join(question_keys[:3] or existing_keys[:1])
+        offer = "Start with tickets that have blocking questions" if question_keys else "Check a specific ticket"
+        body += (
+            f"- {offer} with `/coord triage {selection}`. "
+            "Use `/coord triage all` to check every direct Epic child.\n"
+        )
     if plan_data.get("questions"):
         body += "- Answer blocking questions with `answer Q-1: <answer>`, then request `/coord plan` to publish the revised plan.\n"
     if plan_data.get("diff"):

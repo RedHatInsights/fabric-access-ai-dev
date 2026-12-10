@@ -366,6 +366,10 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     assert result["status"] == "published"
     assert posted[0]["issue_key"] == "RHCLOUD-101"
     assert "Technical plan for RHCLOUD-100" in posted[0]["comment"]
+    next_steps = posted[0]["comment"].split("### Possible next steps", 1)[1].split("**Actions:**", 1)[0]
+    assert "`/coord triage all`" in next_steps
+    assert "`/coord triage RHCLOUD-102`" in next_steps
+    assert ("Start with tickets that have blocking questions" in next_steps) is (repository is None)
     assert f"{coordinator.PLANNER_RECEIPT} 504" in posted[0]["comment"]
     saved = planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]
     assert saved["status"] == "published"
