@@ -12,9 +12,11 @@ the human-approved plan.
 
 Preserve every existing Jira Team assignment. If a child has no Team, recommend
 the control ticket's Team in the repository review and plan comments; never
-write the Team field during planning. Tickets without the control Team, whether
-unassigned or assigned to another Team, must stay human-routed until ownership
-is aligned.
+write the Team field during planning. A ticket on another Team can use that
+Team's implementation agent when its repository and Team match a route in
+`delegated_implementations`. Set `routing.agent` to the configured agent on that
+ticket and keep its Team. Other cross-Team tickets and tickets without a Team
+stay human-routed.
 
 The validated plan and repository mappings are stored on the control ticket's
 Bot Memory task as the `planner-plan-v1` JSON task document. Jira comments are
@@ -157,9 +159,9 @@ recursively into one-PR tickets.
    to be complete; verification says how the coordinator or reviewer proves
    those conditions. These are part of the ticket's Jira update after approval.
 6. Route a ticket to a human when it already has a person assigned, needs a
-   design decision, needs cross-team coordination, or requires access the
-   agent lacks. Route other ready work to an agent from the manifest's
-   `agent_routes`. Use its configured repository, team and trigger. Human-owned
+   design decision, or requires access the agent lacks. Route other ready work
+   to an agent from the manifest's `agent_routes`. Use its configured repository,
+   team and trigger. Human-owned
    work needs a routing reason; an unknown repository may stay unset only when
    a linked blocking question explains the gap.
 7. Build one acyclic dependency graph across existing and proposed work in

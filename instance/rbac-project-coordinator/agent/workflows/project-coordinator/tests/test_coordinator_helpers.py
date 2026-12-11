@@ -126,6 +126,7 @@ def add_planner_comment(control: dict, children: list[dict], assignments: dict, 
         ticket["routing"] = {
             "lane": assignment.get("lane", "agent"),
             "repository": assignment.get("repository"),
+            **({"agent": assignment["agent"]} if "agent" in assignment else {}),
         }
         plan_tickets.append(ticket)
     PLANNER_STATES[control["key"]] = {
@@ -295,6 +296,60 @@ def approved_handoff(store):
         "control_key": "RHCLOUD-101", "ticket_key": "RHCLOUD-102", "repos": ["rbac-config"],
         "approved_plan_snapshot_hash": snapshot,
     }
+
+
+def test_approved_framework_handoff_keeps_team_and_waits_for_access_dependency(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.delenv("AGENTS_CONFIG_PATH", raising=False)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, access = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["labels"] = [CONFIG[0], "dev-bot-coordinator:needs-plan"]
+    control["fields"]["comment"]["comments"] = []
+    access["fields"]["labels"] = []
+    route = coordinator.delegated_implementations()["insights-chrome"]
+    chrome = issue("RHCLOUD-103", team=route["team_id"], links=[blocked_by(access["key"])])
+    store[chrome["key"]] = chrome
+    add_planner_comment(control, [access, chrome], {
+        access["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+        chrome["key"]: {"phase": "phase:02", "repository": "insights-chrome", "agent": "framework-config"},
+    })
+    control["fields"]["comment"]["comments"].append({
+        "id": "501", "author": {"account_id": "reviewer"}, "body": "approve all",
+    })
+    result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+    assert result["handed_off"] == [access["key"]]
+    assert result["handoff_failures"] == []
+    assert "hcc-ai-bot" not in coordinator.labels(chrome)
+
+    access["fields"]["status"] = {"name": "Done"}
+    request = {
+        "control_key": control["key"], "ticket_key": chrome["key"], "repos": ["insights-chrome"],
+        "approved_plan_snapshot_hash": result["approved_plan_snapshot_hash"],
+    }
+    catalog = actions.bot_registry()
+    with monkeypatch.context() as pending:
+        catalog["agents"]["framework-config"]["trigger"]["jira"]["labels"] = ["unapproved-label"]
+        pending.setattr(actions, "bot_registry", lambda: catalog)
+        write_count = len(writes)
+        with pytest.raises(ValueError, match="does not match the live catalog"):
+            actions.handoff(request, CONFIG)
+        assert len(writes) == write_count
+    outcome = actions.handoff(request, CONFIG)
+    assert outcome["agent"] == "framework-config"
+    assert outcome["released_labels"] == ["hcc-ai-bot", "repo:insights-chrome"]
+    assert CONFIG[2] not in coordinator.labels(chrome)
+    assert coordinator.team_id(chrome, TEAM_FIELD) == route["team_id"]
+    assert outcome["approved_plan_snapshot_hash"] == result["approved_plan_snapshot_hash"]
+    with pytest.raises(ValueError, match="already released"):
+        actions.handoff(request, CONFIG)
+
+    chrome["fields"]["status"] = {"name": "Code Review"}
+    gh_calls = []
+    monkeypatch.setattr(actions, "run_gh", lambda args: gh_calls.append(args))
+    result = actions.label_review_prs(request, CONFIG)
+    assert result["labeled"] == []
+    assert result["reviews_requested"] == []
+    assert gh_calls == []
 
 
 def test_handoff_rechecks_team(jira_store):

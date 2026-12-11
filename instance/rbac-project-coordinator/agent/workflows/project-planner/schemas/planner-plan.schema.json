@@ -110,6 +110,19 @@
           }
         },
         "available_repositories": { "type": "array", "items": { "$ref": "#/$defs/text" }, "uniqueItems": true },
+        "delegated_implementations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["agent", "team_id", "label"],
+            "additionalProperties": false,
+            "properties": {
+              "agent": { "$ref": "#/$defs/text" },
+              "team_id": { "$ref": "#/$defs/text" },
+              "label": { "$ref": "#/$defs/text" }
+            }
+          }
+        },
         "context_available": { "type": "boolean" },
         "answers": { "type": "array", "items": { "type": "object" } },
         "prior_questions": { "type": "array", "items": { "type": "object" } }
@@ -186,6 +199,7 @@
           "properties": {
             "lane": { "enum": ["agent", "human"] },
             "repository": { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] },
+            "agent": { "$ref": "#/$defs/text" },
             "reason": { "$ref": "#/$defs/text" }
           },
           "if": { "properties": { "lane": { "const": "agent" } } },

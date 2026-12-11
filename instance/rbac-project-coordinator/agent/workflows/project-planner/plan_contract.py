@@ -215,7 +215,17 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
         existing_ticket = next((item for item in manifest.get("implementation_tickets", []) if item.get("key") == ticket_id), None)
         if existing_ticket and routing.get("lane") == "agent" and existing_ticket.get("assignee"):
             errors.append(f"{ticket_id} is assigned to a human and cannot be routed to an agent")
-        if existing_ticket and "team_id" in existing_ticket and routing.get("lane") == "agent":
+        delegation = (
+            manifest.get("delegated_implementations", {}).get(repository)
+            if isinstance(repository, str) else None
+        )
+        if routing.get("lane") == "agent" and (delegation or routing.get("agent")):
+            if (
+                not delegation or not existing_ticket or existing_ticket.get("team_id") != delegation["team_id"]
+                or routing.get("agent") != delegation["agent"]
+            ):
+                errors.append(f"{ticket_id} requires its Jira Team's configured delegation for {repository}")
+        elif existing_ticket and "team_id" in existing_ticket and routing.get("lane") == "agent":
             team = manifest.get("team") if isinstance(manifest.get("team"), dict) else {}
             control_team_id = str(
                 manifest.get("control_team_id")
@@ -527,6 +537,7 @@ def compatibility_assignments(plan: dict, current_keys: set[str]) -> dict[str, d
             "phase": f"phase:{phase(key):02d}",
             "repository": routing.get("repository") or "",
             "lane": routing.get("lane"),
+            **({"agent": routing["agent"]} if routing.get("lane") == "agent" and routing.get("agent") else {}),
         }
     return assignments
 
@@ -568,6 +579,15 @@ def render_approval_sections(plan: dict) -> str:
             lines.append(f"- [ ] **{item.get('id')}** `{item.get('operation')}` `{item.get('ticket_id')}` — {item.get('summary')}")
     else:
         lines.append("- No Jira changes proposed.")
+    delegated = [
+        (ticket["id"], ticket["routing"]["repository"], ticket["routing"]["agent"])
+        for ticket in plan.get("tickets", [])
+        if ticket.get("action") != "remove_from_epic"
+        and ticket["routing"].get("lane") == "agent" and ticket["routing"].get("agent")
+    ]
+    if delegated:
+        lines += ["", "## Owning-team implementation", ""]
+        lines.extend(f"- `{key}` · `{repository}` · `{agent}`" for key, repository, agent in delegated)
     lines += ["", f"Project goal: {plan.get('project_goal')}", "", "Technical design:", str(plan.get('technical_design') or ""), "", "Assumptions:"]
     assumptions = plan.get("assumptions") or []
     lines.extend(f"- {item}" for item in assumptions) if assumptions else lines.append("- None")

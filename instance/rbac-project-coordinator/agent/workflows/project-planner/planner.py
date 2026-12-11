@@ -17,7 +17,8 @@ sys.path.insert(0, str(Path.cwd() / ".claude" / "skills"))
 sys.path.insert(0, str(Path.cwd() / "presets" / "shared" / "preflight"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project-coordinator"))
 from actions import (  # noqa: E402
-    COMMAND_HELP_FOOTER, bot_registry, coordinator_repositories, coordinator_trigger_label, implementation_bot,
+    COMMAND_HELP_FOOTER, bot_registry, coordinator_repositories, coordinator_trigger_label,
+    delegated_handoff_labels, implementation_bot,
 )
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_helpers import (  # noqa: E402
@@ -28,6 +29,7 @@ from coordinator_helpers import (  # noqa: E402
     bot_team_config,
     comment_body,
     comments,
+    delegated_implementations,
     is_bot_authored,
     is_plan_repo_label,
     key_of,
@@ -104,6 +106,7 @@ def operational_planning_labels(implementation_label: str | None = None) -> set[
 def stable_planner_inputs(data: dict, implementation_label: str | None = None) -> dict:
     """Drop only workflow-owned labels, retaining user labels as planning context."""
     ignored_labels = operational_planning_labels(implementation_label)
+    ignored_labels.update(route["label"] for route in data.get("delegated_implementations", {}).values())
 
     def planning_labels(raw):
         if not isinstance(raw, list):
@@ -427,14 +430,31 @@ def current_request(
             "docs": profile.get("docs") or [],
         }
     implementation = implementation_bot()
-    agent_name = next(name for name, agent in bot_registry()["agents"].items() if agent == implementation)
-    available = sorted(set(load_project_repos()) & coordinator_repositories()
-                       & {repo["name"] for repo in implementation["repositories"]})
+    catalog = bot_registry()
+    agent_name = next(name for name, agent in catalog["agents"].items() if agent == implementation)
+    native_repositories = set(load_project_repos()) & coordinator_repositories() & {
+        repo["name"] for repo in implementation["repositories"]
+    }
+    child_teams = {ticket["team_id"] for ticket in implementation_tickets if ticket.get("team_id")}
+    delegated = {}
+    warnings = []
+    for repository, route in delegated_implementations().items():
+        if route["team_id"] not in child_teams:
+            continue
+        try:
+            delegated_handoff_labels(repository, route, catalog)
+        except ValueError as error:
+            warnings.append(str(error))
+        else:
+            delegated[repository] = route
     agent_routes = {
         name: {"agent": agent_name, "config_path": implementation["config_path"],
                "trigger": implementation["trigger"]}
-        for name in available
+        for name in sorted(native_repositories)
     }
+    for name, route in delegated.items():
+        agent = catalog["agents"][route["agent"]]
+        agent_routes[name] = {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]}
     data = {
         "control_key": control_key,
         "comment_id": comment_id,
@@ -444,18 +464,19 @@ def current_request(
         "implementation_tickets": implementation_tickets,
         "ticket_snapshot": ticket_snapshot,
         "ticket_snapshot_hash": ticket_snapshot_hash,
-        "available_repositories": available,
+        "available_repositories": sorted(native_repositories | delegated.keys()),
         "repository_context": repository_context,
         "previous_repository_review": previous_review,
         "team": team,
         "agent_routes": agent_routes,
+        **({"delegated_implementations": delegated} if delegated else {}),
         "focus": focus,
         "prior_questions": prior_questions,
         "answers": [answers[key] for key in sorted(answers)],
         "docs_base": docs_base,
         "docs_glob": os.getenv("BOT_PLANNER_DOCS_GLOB", "").strip() or "*.md",
         "docs_allowed_repositories": sorted(docs_repos),
-        "warnings": [],
+        "warnings": warnings,
     }
     request_id = planner_request_id(data, implementation["trigger"]["jira"]["labels"][0])
     return {**data, "request_id": request_id}
@@ -511,6 +532,8 @@ def planner_validation_manifest(manifest: dict) -> dict:
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),
         "available_repositories": manifest.get("available_repositories", []),
+        **({"delegated_implementations": manifest["delegated_implementations"]}
+           if manifest.get("delegated_implementations") else {}),
         "context_available": manifest.get("context_available", True),
         "answers": manifest.get("answers", []),
         "prior_questions": manifest.get("prior_questions", []),
@@ -852,7 +875,7 @@ def publish(manifest_path: Path) -> dict:
         reviewers = alternative_agents(catalog, "review", plan_data["tickets"])
         default_implementation = DEFAULT_AGENTS["implementation"]
         default_review = DEFAULT_AGENTS["review"]
-        body += f"- **Implementation** defaults to `{default_implementation}`. Choose one agent for the plan."
+        body += f"- **Implementation** defaults to `{default_implementation}` for the control Team's tickets."
         if implementations:
             commands = ", ".join(f"`implementation: {name}`" for name in implementations)
             body += f" Add {commands} below your approval to choose an alternative."

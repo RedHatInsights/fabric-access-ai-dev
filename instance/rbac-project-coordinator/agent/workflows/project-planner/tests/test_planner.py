@@ -831,3 +831,44 @@ def test_cli_build_rejects_wrong_argument_shapes(planner, jira, monkeypatch, cap
     with pytest.raises(SystemExit):
         planner.main()
     assert "parent changed after preflight" in capsys.readouterr().err
+
+
+def test_planner_validates_the_framework_route_for_the_existing_jira_team(planner, jira, monkeypatch):
+    store, _ = jira
+    monkeypatch.delenv("AGENTS_CONFIG_PATH", raising=False)
+    chrome = store["RHCLOUD-102"]
+    chrome["fields"][TEAM_FIELD] = {"id": "ae9633ff-0523-49b5-b99b-16342fc5a327"}
+    chrome["fields"]["labels"] = ["repo:insights-chrome"]
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert request["agent_routes"]["insights-chrome"]["agent"] == "framework-config"
+    route = {"lane": "agent", "repository": "insights-chrome", "agent": "framework-config"}
+    plan = {
+        "schema_version": 1, "plan_version": 1, "epic_key": "RHCLOUD-100",
+        "input_snapshot_hash": request["ticket_snapshot_hash"],
+        "project_goal": "Publish Chrome guidance", "technical_design": "Write a short document",
+        "criteria": [{"id": "AC-1", "text": "Publish the document", "origin": "explicit", "status": "covered"}],
+        "tickets": [{
+            "id": chrome["key"], "action": "keep", "summary": "Publish the document",
+            "description": "Describe the Chrome contract", "criterion_ids": ["AC-1"],
+            "definition_of_done": ["The contract is documented."], "verification": ["Read the document."],
+            "touched_modules": ["docs"], "dependencies": [], "routing": route,
+            "readiness": {
+                "clear_goal": True, "verifiable_done": True, "one_pr_scope": True,
+                "touched_modules_known": True, "dependencies_known": True,
+            },
+        }],
+        "questions": [], "diff": [],
+    }
+    assert planner.validate_plan(plan, planner.planner_validation_manifest(request)) == []
+    manifest = planner.planner_validation_manifest(request)
+    manifest["implementation_tickets"][0]["team_id"] = TEAM_ID
+    assert planner.validate_plan(plan, manifest) == [
+        "RHCLOUD-102 requires its Jira Team's configured delegation for insights-chrome",
+    ]
+    route["agent"] = "rbac-config"
+    assert planner.validate_plan(plan, planner.planner_validation_manifest(request)) == [
+        "RHCLOUD-102 requires its Jira Team's configured delegation for insights-chrome",
+    ]
+    chrome["fields"][TEAM_FIELD] = {"id": TEAM_ID}
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert "insights-chrome" not in request["agent_routes"]

@@ -420,6 +420,8 @@ def build_context(
         "previous_repository_review": request.get("previous_repository_review"),
         "team": request["team"],
         "agent_routes": request["agent_routes"],
+        **({"delegated_implementations": request["delegated_implementations"]}
+           if request.get("delegated_implementations") else {}),
         "focus": request["focus"],
         "prior_questions": request.get("prior_questions", []),
         "answers": request.get("answers", []),

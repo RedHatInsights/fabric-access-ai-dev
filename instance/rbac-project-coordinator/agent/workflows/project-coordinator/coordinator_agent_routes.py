@@ -102,7 +102,9 @@ def alternative_agents(catalog: dict, stage: str, tickets: list[dict]) -> list[s
         ticket["routing"].get("repository")
         for ticket in tickets
         if ticket.get("action") != "remove_from_epic"
-        and (stage != "implementation" or ticket["routing"].get("lane") == "agent")
+        and (stage != "implementation" or (
+            ticket["routing"].get("lane") == "agent" and not ticket["routing"].get("agent")
+        ))
     }
     if not repositories or None in repositories:
         return []
