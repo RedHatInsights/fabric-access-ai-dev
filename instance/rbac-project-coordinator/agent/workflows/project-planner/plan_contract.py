@@ -336,10 +336,9 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
         if isinstance(item, dict) and QUESTION_ID_RE.fullmatch(str(item.get("id") or ""))
     }
     prior_question_ids = set(prior_questions_by_id)
-    carried_resolutions = {
-        str(item.get("question_id")): item
-        for item in manifest.get("carried_question_resolutions", [])
-        if isinstance(item, dict) and item.get("question_id")
+    carried = {
+        record["resolution"]["question_id"]: record
+        for record in manifest.get("carried_question_resolutions", [])
     }
     resolutions = plan.get("question_resolutions", [])
     if not isinstance(resolutions, list):
@@ -355,14 +354,17 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
         question_id = str(resolution.get("question_id") or "")
         answer_comment_id = str(resolution.get("answer_comment_id") or "")
         answer = answers.get(question_id)
+        previous = carried.get(question_id)
+        if previous and answer is None:
+            answer = previous["answer"]
+            if resolution != previous["resolution"]:
+                errors.append(f"{question_id} must preserve its previously cited human resolution")
         if not QUESTION_ID_RE.fullmatch(question_id) or question_id in resolved_questions:
             errors.append(f"resolved question ID is invalid or duplicated: {question_id or '<empty>'}")
         if not answer or str(answer.get("comment_id") or "") != answer_comment_id:
             errors.append(f"{question_id or 'question resolution'} does not cite the current human answer")
         if question_id not in prior_question_ids:
             errors.append(f"{question_id or 'question resolution'} is not present in the prior plan")
-        if question_id in carried_resolutions and resolution != carried_resolutions[question_id]:
-            errors.append(f"{question_id} must preserve its previously cited human resolution")
         if not str(resolution.get("summary") or "").strip():
             errors.append(f"{question_id or 'question resolution'} needs a decision summary")
         decision = resolution.get("decision")
@@ -387,8 +389,15 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
     for question_id in prior_question_ids:
         if question_id not in question_ids and question_id not in resolved_questions:
             errors.append(f"prior blocking question {question_id} must remain open or cite its human resolution")
-    for question_id in sorted(carried_resolutions.keys() - resolved_questions):
-        errors.append(f"{question_id} must carry forward its previously cited human resolution")
+    for question_id, record in carried.items():
+        if question_id in answers:
+            continue
+        criterion_id = record["resolution"].get("criterion_id")
+        if criterion_id and criterion_id not in criterion_ids:
+            if question_id not in question_ids:
+                errors.append(f"{question_id} must reopen because its prior criterion {criterion_id} is absent")
+        elif question_id not in resolved_questions:
+            errors.append(f"{question_id} must carry forward its previously cited human resolution")
 
     for criterion in criteria:
         if not isinstance(criterion, dict):

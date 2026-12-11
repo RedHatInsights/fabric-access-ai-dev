@@ -243,6 +243,25 @@ def recover_prepared_publication(
             "recovered": True, "task_document_revision": saved["revision"]}
 
 
+def carry_resolutions(plan: dict, inputs: dict, prior_questions: list[dict]) -> list[dict]:
+    """Keep the original evidence outside the current request's answer window."""
+    questions = {item["id"]: item for item in inputs.get("prior_questions", [])}
+    evidence = {
+        (item["question_id"], str(item["comment_id"])): item
+        for item in [
+            *(record["answer"] for record in inputs.get("carried_question_resolutions", [])),
+            *inputs.get("answers", []),
+        ]
+    }
+    carried = []
+    for resolution in plan.get("question_resolutions", []):
+        question_id = resolution["question_id"]
+        answer = evidence[(question_id, str(resolution["answer_comment_id"]))]
+        prior_questions.append(questions[question_id])
+        carried.append({"resolution": resolution, "answer": answer})
+    return carried
+
+
 def current_request(
     control_key: str,
     comment_id: str,
@@ -320,9 +339,9 @@ def current_request(
             if prior_review:
                 previous_review = repository_review_payload(prior_review)
             saved_inputs = state["validation_manifest"]
-            carried_resolutions = saved_inputs.get("carried_question_resolutions", [])
             prior_questions = saved_inputs.get("prior_questions", [])
             answers = {answer["question_id"]: answer for answer in saved_inputs.get("answers", [])}
+            carried_resolutions = saved_inputs.get("carried_question_resolutions", [])
             if state["request_comment_id"] != comment_id:
                 previous_plan_index = next((
                     index for index, item in enumerate(items[:command_index])
@@ -359,6 +378,7 @@ def current_request(
     if previous_plan_index is not None:
         recorded_answers = {}
         earlier_question_ids = set()
+        previously_closed_ids: set[str] = set()
         if previous_plan:
             prior_questions = [
                 item for item in previous_plan.get("questions", [])
@@ -373,8 +393,15 @@ def current_request(
             earlier_question_ids = {
                 str(item["id"]) for item in earlier_inputs.get("prior_questions", []) if item.get("id")
             }
+            carried_resolutions = carry_resolutions(previous_plan, earlier_inputs, prior_questions)
+            previously_closed_ids = {
+                record["resolution"]["question_id"]
+                for record in [*carried_resolutions, *earlier_inputs.get("carried_question_resolutions", [])]
+            }
         prior_question_ids = {item["id"] for item in prior_questions}
-        missed_question_ids = (prior_question_ids & earlier_question_ids) - recorded_answers.keys()
+        missed_question_ids = (
+            (prior_question_ids & earlier_question_ids) - recorded_answers.keys() - previously_closed_ids
+        )
         recorded_comment_ids = set(recorded_answers.values())
         for index, answer_comment in enumerate(items[:command_index]):
             answer_id = str(answer_comment.get("id") or "")
@@ -392,6 +419,9 @@ def current_request(
             for answer in parsed:
                 if answer["question_id"] in question_ids:
                     answers[answer["question_id"]] = {**answer, "comment_id": answer_id}
+    carried_resolutions = [
+        record for record in carried_resolutions if record["resolution"]["question_id"] not in answers
+    ]
     parent_issue = get_issue(parent, fields="summary,description,labels,priority,issuetype,issuelinks")
     parent_context = issue_context(parent_issue, team_field_id)
     control_context = issue_context(control, team_field_id)
@@ -425,19 +455,6 @@ def current_request(
         ticket_snapshot_hash = ticket_plan_digest(ticket_snapshot)
     if previous_review and previous_review.get("ticket_snapshot_hash") != ticket_snapshot_hash:
         previous_review = None
-    if previous_plan:
-        carried_resolutions = previous_plan.get("question_resolutions", [])
-    if carried_resolutions:
-        resolved_ids = {resolution["question_id"] for resolution in carried_resolutions}
-        previous_inputs = saved_state["validation_manifest"]
-        if previous_plan:
-            prior_questions.extend(
-                item for item in previous_inputs["prior_questions"] if item["id"] in resolved_ids
-            )
-        # Preserve the cited evidence from the validated plan for closed questions.
-        answers.update({
-            item["question_id"]: item for item in previous_inputs["answers"] if item["question_id"] in resolved_ids
-        })
     repo_catalog = json.loads((REVIEW_AGENT / "project-repos.json").read_text(encoding="utf-8"))
     context = yaml.safe_load((REVIEW_AGENT / "review-context.yaml").read_text(encoding="utf-8"))
     profiles = context.get("repositories") if isinstance(context, dict) else None

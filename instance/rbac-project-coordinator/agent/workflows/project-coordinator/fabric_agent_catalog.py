@@ -87,14 +87,16 @@ def _gitlab_content(value: str) -> bytes:
         return _git(directory, "cat-file", "blob", obj)
 
 
-def load_catalog(default: Path) -> dict:
-    """Use the override when set, otherwise read the bundled catalog."""
+def load_catalog() -> dict:
+    """Read the catalog named by AGENTS_CONFIG_PATH."""
     configured = os.environ.get("AGENTS_CONFIG_PATH", "").strip()
+    if not configured:
+        raise CatalogError("AGENTS_CONFIG_PATH is required")
     try:
-        content = _gitlab_content(configured) if "://" in configured else Path(configured or default).read_bytes()
+        content = _gitlab_content(configured) if "://" in configured else Path(configured).read_bytes()
         data = yaml.safe_load(content)
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise CatalogError("Catalog is unavailable or invalid") from exc
+        raise CatalogError("Cannot read the catalog configured by AGENTS_CONFIG_PATH") from exc
     if not isinstance(data, dict):
         raise CatalogError("Catalog must be a mapping")
     return data

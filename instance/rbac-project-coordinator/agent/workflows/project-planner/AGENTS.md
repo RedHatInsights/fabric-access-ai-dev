@@ -11,9 +11,11 @@ produces a versioned, validated plan DAG; the coordinator consumes and applies
 the human-approved plan.
 
 Preserve confirmed repository and Jira Team assignments. A child on another
-Team can use that Team's implementation agent when its confirmed repository and
-Team match a route in `delegated_implementations`. Set `routing.agent` to the
-configured agent. Keep cross-Team work with no supported trigger in the human lane.
+Team can use that Team's implementation agent when its repository and Team match
+a route in `delegated_implementations`. Set `routing.agent` to that agent. Keep
+cross-Team work with no supported trigger in the human lane. For profiles
+without placement, recommend the control ticket's Team for an unplaced child
+and keep that ticket human-routed until Jira records a Team.
 
 The validated plan and repository mappings are stored on the control ticket's
 Bot Memory task as the `planner-plan-v1` JSON task document. Jira comments are
@@ -219,10 +221,12 @@ inferred after confirmation. Mark a criterion dropped only when the cited
 answer explicitly drops it. The validator also checks coverage after planned
 removals, repository-scoped module conflicts, typed file and directory
 overlaps, and question resolutions against Jira answer comments.
-Copy each entry from `carried_question_resolutions` into the revised plan's
-`question_resolutions`. Keep the original decision, criterion ID, and answer
-comment ID. The manifest includes the earlier evidence so agreed scope
-reductions survive a replan.
+Each `carried_question_resolutions` record contains a previously published
+resolution and its original answer. Copy the `resolution` unchanged while its
+criterion is still present. If the criterion is absent, reopen the same
+question ID without the obsolete criterion link. A fresh answer after the
+published plan appears in `answers` and replaces the carried decision. Use it
+to reconsider the question or leave it open when more information is needed.
 The deterministic validator rejects unknown ticket/dependency references,
 cycles, missing done criteria or routing, uncovered criteria, agent routing to
 a human-assigned ticket, and unordered tickets that touch the same module or

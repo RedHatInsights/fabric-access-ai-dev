@@ -877,7 +877,8 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     if control_label in child_labels:
         raise ValueError("Control ticket cannot be an implementation ticket")
     code_review = status_name(child).strip().casefold() == "code review"
-    route = delegated_implementation(child, team_field_id, delegated_implementations())
+    delegations = delegated_implementations()
+    route = delegated_implementation(child, team_field_id, delegations)
     released = implementation_label in child_labels or route.get("label") in child_labels
     choices = stored_agent_choices(control) or {}
     default_reviewer = DEFAULT_AGENTS["review"]
@@ -904,6 +905,9 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     title_marker = re.compile(rf"(?<![A-Za-z0-9])\[{re.escape(ticket_key)}\](?![A-Za-z0-9])", re.IGNORECASE)
     bot_login = os.environ.get("GH_USER_NAME", "").strip().casefold()
     for repo_name in sorted(selected_repos or allowed_repos):
+        delegated_route = delegations.get(repo_name)
+        if delegated_route and delegated_route["team_id"] == team_id(child, team_field_id):
+            continue
         try:
             repo_config = project_repos.get(repo_name)
             if not isinstance(repo_config, dict):

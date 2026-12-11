@@ -67,19 +67,17 @@ repositories:
     format: standard
 ```
 
-The coordinator's implementation-bot routing is maintained in
-`instance/rbac-project-coordinator/agent/shared-agents.yaml`, separately from this
-review context. It maps the implementation bot to its supported repositories
-and each repository's Jira labels; it does not affect review-bot queue
-selection.
+The coordinator reads implementation-bot routing from the shared catalog
+configured by `AGENTS_CONFIG_PATH`. It maps the implementation bot to its
+supported repositories and each repository's Jira labels.
 
-Jira follow-up issues use the team that owns the target repository in
-`shared-agents.yaml`: Console - Access for `insights-rbac`, Console - Kessel for
+Jira follow-up issues use the team that owns the target repository in the
+configured catalog. This is Console - Access for `insights-rbac`, Console - Kessel for
 `inventory-api`, and Console - Framework for `insights-chrome`. The catalog
 defines each team's Jira project, Team ID, field, and labels. The Chrome
 component ID remains deployment supplied. Set `AGENTS_CONFIG_PATH` to an
-absolute local file path or a GitLab `/-/blob/` or `/-/raw/` file URL
-to override the bundled catalog. GitLab access uses the authenticated Git
+absolute local file path or a GitLab `/-/blob/` or `/-/raw/` file URL.
+GitLab access uses the authenticated Git
 transport; URL-encode slashes in branch names.
 
 The per-repository settings in this file are:
@@ -110,8 +108,7 @@ The per-repository settings in this file are:
   configure `component_id_env`; when
   present, the Jira creator sets that component on new issues. The Team name,
   Team ID, Team field ID, project, and labels come from the repository's owning
-  team in the top-level `teams` mapping in
-  `instance/rbac-project-coordinator/agent/shared-agents.yaml`. A missing or
+  team in the top-level `teams` mapping of the configured catalog. A missing or
   ambiguous owning team blocks creation. No global creation toggle is used. A verified member
   can ask in natural language for a Jira ticket for an out-of-scope change or
   finding. A verifier-confirmed cross-repo finding with exactly one configured

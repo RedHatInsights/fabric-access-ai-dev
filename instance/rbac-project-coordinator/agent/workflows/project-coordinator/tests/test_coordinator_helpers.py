@@ -300,7 +300,6 @@ def approved_handoff(store):
 
 def test_approved_framework_handoff_keeps_team_and_waits_for_access_dependency(jira_store, monkeypatch):
     store, writes = jira_store
-    monkeypatch.delenv("AGENTS_CONFIG_PATH", raising=False)
     monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
     control, access = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"]["labels"] = [CONFIG[0], "dev-bot-coordinator:needs-plan"]
@@ -342,6 +341,14 @@ def test_approved_framework_handoff_keeps_team_and_waits_for_access_dependency(j
     assert outcome["approved_plan_snapshot_hash"] == result["approved_plan_snapshot_hash"]
     with pytest.raises(ValueError, match="already released"):
         actions.handoff(request, CONFIG)
+
+    chrome["fields"]["status"] = {"name": "Code Review"}
+    gh_calls = []
+    monkeypatch.setattr(actions, "run_gh", lambda args: gh_calls.append(args))
+    result = actions.label_review_prs(request, CONFIG)
+    assert result["labeled"] == []
+    assert result["reviews_requested"] == []
+    assert gh_calls == []
 
 
 def test_handoff_rechecks_team(jira_store):
@@ -925,10 +932,9 @@ def test_bot_team_settings_come_from_catalog(monkeypatch):
 
 @pytest.mark.parametrize("refs", [[], ["missing"], ["first", "second"]])
 def test_coordinator_rejects_missing_or_ambiguous_team_references(monkeypatch, tmp_path, refs):
-    catalog = tmp_path / "shared-agents.yaml"
+    catalog = tmp_path / "catalog.yaml"
     catalog.write_text(json.dumps({"teams": {}, "agents": {"rbac-project-coordinator": {"teams": refs}}}))
-    monkeypatch.setattr(coordinator, "BOT_CATALOG_PATH", catalog)
-    monkeypatch.delenv("AGENTS_CONFIG_PATH", raising=False)
+    monkeypatch.setenv("AGENTS_CONFIG_PATH", str(catalog))
     with pytest.raises(ValueError, match="team"):
         coordinator.bot_team_config("rbac-project-coordinator")
 
@@ -1065,7 +1071,6 @@ def test_jira_identity_failure_surfaces_cause_without_leaking_secrets(monkeypatc
 def test_placement_confirms_every_child_without_control_team_or_repo(jira_store, monkeypatch, manual):
     store, writes = jira_store
     monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
-    monkeypatch.delenv("AGENTS_CONFIG_PATH", raising=False)
     monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
     control, access = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"].pop(TEAM_FIELD)
