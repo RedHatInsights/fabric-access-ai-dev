@@ -689,6 +689,87 @@ def test_triage_selects_all_or_named_direct_work_tickets(jira_store):
     assert writes == []
 
 
+def test_list_tickets_posts_the_live_epic_table_once(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    control = store["RHCLOUD-101"]
+    first = store["RHCLOUD-102"]
+    first["fields"]["description"] = (
+        "Document the v2 contract | rollout.\n\n"
+        "h3. Acceptance criteria: Specify error responses.\n"
+        "- Include one example.\n"
+        "Background\n"
+        "Check the draft locally."
+    )
+    first["names"] = {"customfield_11111": "Acceptance Criteria"}
+    first["fields"]["customfield_11111"] = {
+        "type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Cover authorization."}]},
+        ],
+    }
+    store["RHCLOUD-103"] = issue(
+        "RHCLOUD-103", team="another-team", status="Closed", description="", summary="Framework docs",
+    )
+    store["RHCLOUD-104"] = issue("RHCLOUD-104", labels=[CONFIG[0]])
+    store["RHCLOUD-105"] = issue("RHCLOUD-105", parent="RHCLOUD-103")
+    control["fields"]["comment"]["comments"].append({
+        "id": "600", "author": {"account_id": "reviewer"}, "body": "COORDINATOR: /coord tickets",
+    })
+    request = {"action": "list", "control_key": control["key"], "request_comment_id": "600"}
+
+    assert not actions.is_plan_feedback(control["fields"]["comment"]["comments"][-1])
+    assert actions.dispatch(request)["commented"] is True
+    assert actions.dispatch(request)["commented"] is False
+    [(tool, payload)] = writes
+    assert tool == "jira_add_comment"
+    assert payload["issue_key"] == control["key"]
+    body = payload["comment"]
+    assert "| Ticket | Short description | Acceptance criteria |" in body
+    assert (
+        r"| RHCLOUD-102 | Document the v2 contract \| rollout. | "
+        "Cover authorization. • Specify error responses. • Include one example. |" in body
+    )
+    assert "| RHCLOUD-103 | Framework docs | Not specified |" in body
+    assert "Check the draft locally." not in body
+    assert "RHCLOUD-104" not in body and "RHCLOUD-105" not in body
+
+
+def test_list_agents_counts_only_the_active_catalog_repositories(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    monkeypatch.setattr(actions, "search_all", lambda *_args: pytest.fail("Agents needs no child search"))
+    monkeypatch.setattr(actions, "bot_registry", lambda: {"agents": {
+        "reviewer": {"repositories": [{"name": "notifications"}, {"name": "rbac"}, {"name": "rbac"}]},
+        "coordinator": {},
+    }})
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"]["comments"].append({
+        "id": "600", "author": {"account_id": "reviewer"}, "body": "/coord agents",
+    })
+
+    assert actions.dispatch({
+        "action": "list", "control_key": control["key"], "request_comment_id": "600",
+    })["commented"] is True
+    table = [line for line in writes[0][1]["comment"].splitlines() if line.startswith("|")]
+    assert table == ["| Agent | Repositories |", "| --- | ---: |", "| coordinator | 0 |", "| reviewer | 2 |"]
+
+
+def test_freeform_coord_question_remains_coordinator_feedback(jira_store):
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    comment = {
+        "id": "600", "author": {"account_id": "reviewer"},
+        "body": "COORDINATOR: /coord ask Plan for phase 02 looks stale. Why?",
+    }
+    control["fields"]["comment"]["comments"].append(comment)
+    assert coordinator.is_coordination_feedback(comment)
+    assert coordinator.planner_focus(comment) is None
+    assert not actions.is_plan_feedback(comment)
+    with pytest.raises(ValueError, match="explicit /coord tickets or /coord agents"):
+        actions.list_control({"control_key": control["key"], "request_comment_id": "600"}, CONFIG)
+    assert writes == []
+
+
 def test_subtask_inherits_parent_team_and_refuses_mismatch(jira_store):
     store, _ = jira_store
     parent = store["RHCLOUD-100"]
@@ -931,3 +1012,36 @@ def test_jira_identity_failure_surfaces_cause_without_leaking_secrets(monkeypatc
         assert isinstance(raised.value.__cause__, Forbidden)
     finally:
         coordinator.authenticated_jira_bot_id.cache_clear()
+
+
+def test_information_tables_handle_empty_lists_and_media_only_descriptions():
+    assert actions.ticket_table([]) == "The Epic has no direct work tickets."
+    assert actions.agent_table({}) == "The shared catalog has no agents."
+    media = {"type": "doc", "version": 1, "content": [
+        {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": "file-id"}}]},
+    ]}
+    rows = actions.ticket_table([
+        issue("RHCLOUD-10", summary="Use the screenshot", description=media),
+        issue("RHCLOUD-2", description="Fix the default"),
+    ]).splitlines()
+    assert rows[2].startswith("| RHCLOUD-2 |")
+    assert rows[3] == "| RHCLOUD-10 | Use the screenshot | Not specified |"
+
+
+def test_large_ticket_table_preserves_rows_and_fits_jira_footer(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"]["comments"].append({
+        "id": "600", "author": {"account_id": "reviewer"}, "body": "/coord tickets",
+    })
+    for number in range(200, 240):
+        store[f"RHCLOUD-{number}"] = issue(
+            f"RHCLOUD-{number}", description="Implement the change.\nAcceptance criteria:\n" + "Pipe | 📋 " * 500,
+        )
+    actions.dispatch({"action": "list", "control_key": control["key"], "request_comment_id": "600"})
+    body = writes[0][1]["comment"]
+    assert len(body.encode("utf-16-le")) // 2 <= 32_767
+    assert "more tickets omitted" in body
+    assert "… |" in body
+    assert "Coordinator action: list-tickets-600" in body

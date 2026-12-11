@@ -184,9 +184,12 @@ uses `BOT_JIRA_PROJECT` / `FABRIC_JIRA_PROJECT`.
    The coordinator transitions the Epic and control ticket to Release Pending.
    It does not close either issue automatically.
 
-Ask plain language questions on the control ticket, for example
-`What’s blocking phase 01?` or `What can you do?`. The Coordinator replies with
-an explanation and available commands. Use `/coord status` for a fresh status.
+Post these commands on the control ticket.
+
+- `/coord status` requests a fresh project status.
+- `/coord tickets` lists direct Epic work tickets with a short description and acceptance criteria. Large tables show how many rows were omitted.
+- `/coord agents` shows the agent names and repository counts from the active shared catalog.
+- `/coord ask <question>` asks a project question, for example `/coord ask What’s blocking phase 01?`. The Coordinator uses the current project context to answer. Plain-language questions also work.
 
 Definition of Ready means the ticket has a clear goal and boundaries,
 observable done criteria, about one PR of work, known touched modules, and

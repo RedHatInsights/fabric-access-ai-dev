@@ -70,6 +70,7 @@ from coordinator_agent_routes import (  # noqa: E402
     stage_agents,
     stored_agent_choices,
 )
+from coordinator_tables import agent_table, ticket_table  # noqa: E402
 
 STATES = COORD_STATES
 ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
@@ -89,12 +90,17 @@ TRIAGE_SELECTOR_RE = re.compile(
     r"(?:[ \t]+using[ \t]+([a-z0-9][a-z0-9-]*))?",
     re.IGNORECASE,
 )
+ASK_RE = re.compile(r"/coord[ \t]+ask[ \t]+.+", re.IGNORECASE)
+LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
 COMMAND_HELP_FOOTER = """---
 **Actions:**
 - `/coord plan` — draft or refresh the plan from the parent description and every direct Epic child, regardless of Jira Team; repository context adds detail. For tickets without a Team, recommend the control ticket's Team without changing Jira. Missing context becomes blocking questions, not a stop. Add an optional focus after the command.
 - `answer Q-1: <answer>` — answer multiple Planner questions in one comment, one labeled answer per line. Then run `/coord plan`.
 - `/coord status` — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
+- `/coord tickets` — list direct Epic work tickets with a short description and acceptance criteria.
+- `/coord agents` — list the agents in the shared catalog and how many repositories each supports.
+- `/coord ask <question>` — ask about this Epic, its tickets, plan, blockers, or next steps.
 - `/coord triage all` or `/coord triage RHCLOUD-123,RHCLOUD-456` — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
 - Add `using fullsend-triage` to a triage request to send eligible tickets to Fullsend.
 - `approve all` or `approve D1,D2` — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
@@ -475,7 +481,7 @@ def is_plan_feedback(comment: dict) -> bool:
         return False
     body = comment_body(comment)
     first = coordinator_request_line(body)
-    if TRIAGE_SELECTOR_RE.fullmatch(first):
+    if any(pattern.fullmatch(first) for pattern in (TRIAGE_SELECTOR_RE, LIST_RE, ASK_RE)):
         return False
     return body.lstrip().casefold().startswith(COORDINATOR_ROLE_PREFIX.casefold()) or any(
         pattern.fullmatch(first) for pattern in (APPROVAL_RE, CREATE_SELECTOR_RE, COMPLETE_RE)
@@ -969,6 +975,36 @@ def request_comment(
     ):
         raise ValueError(f"User comment does not contain {requirement}")
     return item
+
+
+def list_control(request: dict, config: tuple[str, str, str]) -> dict:
+    """Post a fresh ticket or agent table for a human request."""
+    control = checked_control(request["control_key"], config, require_parent=False)
+    comment_id = str(request.get("request_comment_id") or "")
+    if not re.fullmatch(r"[1-9]\d*", comment_id):
+        raise ValueError("A valid request_comment_id is required")
+    command = request_comment(
+        control, comment_id, LIST_RE, requirement="an explicit /coord tickets or /coord agents request",
+        single_line=True,
+    )
+    selected = LIST_RE.fullmatch(coordinator_request_line(comment_body(command)))[1].lower()
+    if selected == "agents":
+        body = agent_table(bot_registry()["agents"])
+        next_step = "Use the agent options in the published plan to see which agents can work on this Epic."
+    else:
+        parent = parent_key(control)
+        if not ISSUE_KEY_RE.fullmatch(parent):
+            raise ValueError("Control ticket needs a valid parent issue to list tickets")
+        siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
+        body = ticket_table(implementation_children(siblings, control, config[1], config[0]))
+        next_step = "Use `/coord triage all` to check the tickets for missing details and unclear acceptance criteria."
+    return comment_control({
+        "control_key": key_of(control),
+        "action_id": f"list-{selected}-{comment_id}",
+        "comment_type": "Epic tickets" if selected == "tickets" else "Agent catalog",
+        "body": body,
+        "next_steps": [next_step],
+    }, config)
 
 
 def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
@@ -1923,6 +1959,8 @@ def dispatch(request: dict) -> dict:
         return handoff(request, config)
     if action == "label-review-prs":
         return label_review_prs(request, config)
+    if action == "list":
+        return list_control(request, config)
     if action == "triage-tickets":
         return triage_tickets(request, config)
     if action == "sync-needs-info":
