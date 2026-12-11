@@ -10,6 +10,7 @@ import subprocess
 from html import escape as html_escape
 from pathlib import Path
 
+from publication_artifacts import ArtifactError, load_json
 from public_comment_safety import ensure_public_content
 from review_ledger import append_to_body
 
@@ -47,13 +48,13 @@ def api(endpoint: str, method: str = "GET", payload: dict | None = None,
 def load_comment_links(path: Path | None) -> dict[str, str]:
     if path is None:
         return {}
-    links = json.loads(path.read_text())
+    links = load_json(path, "finding comment links")
     if not isinstance(links, dict) or any(
         not isinstance(ident, str) or not re.fullmatch(r"F[1-9]\d*", ident)
         or not isinstance(url, str) or not url.startswith("https://github.com/")
         for ident, url in links.items()
     ):
-        raise ValueError("Finding comment links must map finding IDs to GitHub URLs")
+        raise ArtifactError("Finding comment links must map finding IDs to GitHub URLs")
     return links
 
 

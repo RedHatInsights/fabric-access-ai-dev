@@ -383,6 +383,13 @@ def test_full_review_bundle_rejects_stale_risk():
     ("verify", "missing", "requires an existing review task document"),
     ("verify", "path", "must be inside the cycle directory"),
     ("verify", "size", "exceeds the recovery size limit"),
+    ("verify", "publication_json", "Could not read prepared publication JSON"),
+    ("verify", "pending_json", "Could not read pending publication state JSON"),
+    ("verify", "bad_count", "needs a non-negative update_count"),
+    ("verify", "bad_operation", "operation must be review or verify"),
+    ("verify", "mismatched_scope", "does not match the dispatched revision and operation"),
+    ("verify", "links_json", "Could not read finding comment links JSON"),
+    ("verify", "links_shape", "Finding comment links must map finding IDs to GitHub URLs"),
     ("verify", "transient", "could not list review task documents"),
 ])
 def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, capsys, operation, fault, error):
@@ -411,22 +418,34 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
         return path
 
     publication = write("publication.json", {"body": body(count=count)})
+    if fault == "publication_json":
+        publication.write_text("{")
     if fault == "path":
         publication = publication.rename(tmp_path / publication.name)
     if fault == "size":
         monkeypatch.setattr(pending_publication, "MAX_ARTIFACT_BYTES", 1)
     state_file = write("pending-state.json", {
-        "repo": REPO, "pr": PR, "operation": operation, "head_sha": HEAD, "base_sha": BASE,
-        "update_count": count,
+        "repo": REPO, "pr": PR, "operation": [] if fault == "bad_operation" else operation,
+        "head_sha": OLD if fault == "mismatched_scope" else HEAD, "base_sha": BASE,
+        "update_count": -1 if fault == "bad_count" else count,
         "publication_json_path": str(publication),
         "ledger_path": str(write("ledger.json", findings)),
         "inline_comments_path": str(write("inline-comments.json", [])),
         "risk_assessment_path": str(write("risk-assessment.json", risk)),
     })
-    monkeypatch.setattr(sys, "argv", [
+    if fault == "pending_json":
+        state_file.write_text("{")
+    argv = [
         "persist_pending_publication.py", "--task-key", TASK, "--publication", str(publication),
-        "--pending-state", str(state_file),
-    ])
+        "--pending-state", str(state_file), "--head-sha", HEAD, "--base-sha", BASE,
+        "--operation", operation,
+    ]
+    if fault in {"links_json", "links_shape"}:
+        links = write("comment-links.json", {"F1": 123})
+        if fault == "links_json":
+            links.write_text("{")
+        argv.extend(["--comment-links", str(links)])
+    monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit) as exc:
         pending_publication.main()
     assert exc.value.code == 1
@@ -447,22 +466,91 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     assert document["revision"] == 1
 
 
-def test_publication_failure_reports_why_no_blocker_was_recorded(runner, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("malformed", [False, True], ids=["legacy", "dispatched"])
+def test_publication_failure_reports_why_no_blocker_was_recorded(
+    runner, tmp_path, monkeypatch, capsys, malformed,
+):
     task, _, _, _, _, _ = runner
     task["metadata"].update(pending_publication=None, active_head_sha=OLD, active_base_sha=BASE)
     state_file = tmp_path / "pending-state.json"
-    state_file.write_text(json.dumps({
+    state_file.write_text("{" if malformed else json.dumps({
         "repo": REPO, "pr": PR, "operation": "verify", "head_sha": HEAD, "base_sha": BASE,
         "publication_json_path": "wrong.json",
     }))
-    monkeypatch.setattr(sys, "argv", [
+    argv = [
         "persist_pending_publication.py", "--task-key", TASK, "--publication", "publication.json",
         "--pending-state", str(state_file),
-    ])
+    ]
+    if malformed:
+        argv.extend(["--head-sha", HEAD, "--base-sha", BASE, "--operation", "verify"])
+    monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit):
         pending_publication.main()
     assert "the task is no longer working on this revision" in capsys.readouterr().err
     assert "publication_blocker" not in task["metadata"]
+
+
+@pytest.mark.parametrize("repair", [False, True], ids=["repeat", "successful-save"])
+def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, repair):
+    task, document, _, _, calls, _ = runner
+    task["metadata"].update(
+        pending_publication=None, active_head_sha=HEAD, active_base_sha=BASE,
+        pending_verification={"command_ids": [23]},
+    )
+    terminal = [FINDINGS[0], {**FINDINGS[0], "id": "F2"}]
+    document["data"]["findings"] = terminal
+
+    def write(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value))
+        return path
+
+    ledger = write("ledger.json", [working_finding(), terminal[1]])
+    state = write("pending-state.json", {
+        "repo": REPO, "pr": PR, "operation": "verify", "head_sha": HEAD, "base_sha": BASE,
+        "update_count": 2, "ledger_path": str(ledger),
+        "publication_json_path": str(write("publication.json", {"body": body()})),
+        "inline_comments_path": str(write("inline-comments.json", [])),
+        "risk_assessment_path": str(write("risk-assessment.json", risk_assessment())),
+    })
+    monkeypatch.setattr(sys, "argv", [
+        "persist_pending_publication.py", "--task-key", TASK,
+        "--publication", str(tmp_path / "publication.json"), "--pending-state", str(state),
+    ])
+    counter = pending_publication.TERMINAL_EDIT_KEY
+    with pytest.raises(SystemExit) as failure:
+        pending_publication.main()
+    assert failure.value.code == 1
+    assert "terminal finding edit 1/2" in capsys.readouterr().err
+    assert task["metadata"][counter]["attempts"] == 1
+    assert task["metadata"].get("publication_blocker") is None
+
+    if repair:
+        write("ledger.json", terminal)
+        pending_publication.main()
+        assert json.loads(capsys.readouterr().out)["persisted"] is True
+        assert task["metadata"][counter] is None
+        return
+
+    write("ledger.json", [terminal[0], {**working_finding(), "id": "F2"}])
+    with pytest.raises(SystemExit):
+        pending_publication.main()
+    assert "terminal finding edit 1/2" in capsys.readouterr().err
+    assert task["metadata"][counter]["fingerprint"]["finding_id"] == "F2"
+    assert task["metadata"].get("publication_blocker") is None
+
+    with pytest.raises(SystemExit):
+        pending_publication.main()
+    stderr = capsys.readouterr().err
+    assert "Terminal finding F2 changed unexpectedly" in stderr
+    assert "2 matching failures" in stderr
+    assert "Use a new /review-bot re-review request" in stderr
+    blocker = task["metadata"]["publication_blocker"]
+    assert blocker["reason"] == "validation"
+    assert (blocker["head_sha"], blocker["base_sha"], blocker["operation"]) == (HEAD, BASE, "verify")
+    assert task["metadata"][counter] is None
+    assert "task_document_update" not in [tool for tool, _ in calls]
+    assert task["metadata"]["pending_publication"] is None
 
 
 @pytest.mark.parametrize("operation", ["review", "verify"])
