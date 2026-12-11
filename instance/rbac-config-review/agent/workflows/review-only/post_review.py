@@ -172,29 +172,6 @@ def publish(repo: str, pr: int, head: str, base: str, publication: Path,
     return {"review_id": result["id"], "review_url": result.get("html_url"), "action": action}
 
 
-def prepare_publication(repo: str, pr: int, head: str, base: str,
-                        publication: Path, ledger_path: Path,
-                        comment_links: Path | None = None) -> dict:
-    """Validate the visible body against the ledger without embedding state."""
-    data = json.loads(publication.read_text())
-    body = data.get("body") if isinstance(data, dict) else None
-    if not isinstance(body, str):
-        raise ValueError("Publication body is missing")
-    # Keep placeholders in the first prepared body: inline comments have not
-    # been posted yet, so their URLs are not available until the later refresh.
-    if comment_links is not None:
-        body = resolve_finding_links(body, load_comment_links(comment_links))
-    ledger = json.loads(ledger_path.read_text())
-    review_numbers = re.findall(r"(?m)^## Review ([1-9]\d*)$", body)
-    if len(review_numbers) != 1:
-        raise ValueError("Publication must contain exactly one review number")
-    data["body"] = append_to_body(
-        body, repo, pr, head, base, int(review_numbers[0]) - 1, ledger
-    )
-    publication.write_text(json.dumps(data, indent=2) + "\n")
-    return {"prepared": True, "ledger_entries": len(ledger), "publication": str(publication)}
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
@@ -207,18 +184,8 @@ def main() -> None:
                         help="Finding comment URLs created or found by post_inline_comments.py")
     parser.add_argument("--ledger", type=Path, required=True,
                         help="Validated task-document ledger used to check the visible status body")
-    parser.add_argument("--prepare-only", action="store_true",
-                        help="Prepare the human-readable publication without posting to GitHub")
     args = parser.parse_args()
     try:
-        if args.prepare_only:
-            if not args.ledger:
-                parser.error("--prepare-only requires --ledger")
-            print(json.dumps(prepare_publication(
-                args.repo, args.pr, args.head_sha, args.base_sha, args.publication, args.ledger,
-                args.comment_links,
-            )))
-            return
         print(json.dumps(publish(args.repo, args.pr, args.head_sha, args.base_sha,
                                  args.publication, args.review_id, args.comment_links, args.ledger)))
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
