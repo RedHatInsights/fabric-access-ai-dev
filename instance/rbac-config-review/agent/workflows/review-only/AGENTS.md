@@ -339,10 +339,20 @@ organization member on an existing, unpaused review task.
    before publication is saved can record a revision-scoped `publication_blocker`.
    Preserve the error. When the helper confirms a blocker was recorded, tell
    the operator that a fresh `/review-bot re-review` can restart the same
-   revision through the normal approval flow. Publish the status
-   review in place using its existing `review_id`. Only after GitHub confirms
-   that update, resolve inline threads for entries whose ledger status is
-   `addressed` or whose `rejected` status records an explicit human decision:
+   revision through the normal approval flow. If an unexpected terminal
+   finding edit occurs twice on the same revision, the helper records the
+   same blocker. Publish the status review in place using its existing ID:
+
+   ```
+   python3 "<review-workflow-dir>/post_review.py" --repo <owner>/<repo> \
+     --pr <number> --head-sha <head_sha> --base-sha <base_sha> \
+     --publication <publication.json> --ledger <verified-ledger.json> \
+     --comment-links <comment-links.json> --review-id <review_id>
+   ```
+
+   Only after GitHub confirms that update, resolve inline threads for entries
+   whose ledger status is `addressed` or whose `rejected` status records an
+   explicit human decision:
 
    ```
    python3 "<review-workflow-dir>/resolve_review_threads.py" \
