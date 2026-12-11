@@ -98,6 +98,8 @@ answer Q-2: Start the rollout with canaries.
 ```
 
 Post `/coord plan` as a separate comment to incorporate the answers.
+If a plan already considered an answer and left the question open, post a
+new answer comment for that question before requesting another plan.
 
 Once questions are resolved, approve the full diff or selected lines on the
 control ticket:

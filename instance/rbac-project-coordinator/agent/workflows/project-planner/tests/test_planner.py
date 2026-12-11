@@ -564,7 +564,8 @@ def test_planner_collects_and_validates_batched_answers(
     comments = store[control_key]["fields"]["comment"]["comments"]
     comments.extend([
         {"id": "506", "author": human, "body": (
-            "answer Q-2: Keep docs brief.\nanswer Q-3: Document the contract.\nQ-7: Not yet asked."
+            "answer Q-2: Keep docs brief.\nanswer Q-3: Document the contract.\n"
+            "Q-6: We might do it soon.\nQ-7: Not yet asked."
         )},
         {"id": "508", "author": human, "body": "answer Q-4: Uncited answer from before the prior plan.\nQ-6: Also uncited."},
         {"id": "509", "author": human, "body": "/coord plan"},
@@ -587,7 +588,9 @@ def test_planner_collects_and_validates_batched_answers(
         {"id": "513", "author": human, "body": "Thanks.\nQ-5: This is not an answer command."},
     ])
     if corrected:
-        comments.append({"id": "514", "author": human, "body": "answer Q-4: Start in development."})
+        comments.append({"id": "514", "author": human, "body": (
+            "answer Q-4: Start in development.\nQ-6: Start the rollout Friday."
+        )})
     comments.append({"id": "515", "author": human, "body": "/coord plan"})
     monkeypatch.setattr(planner, "read_state", lambda *_args: {"data": {
         "status": "published", "plan_version": 2, "request_comment_id": "509",
@@ -595,7 +598,10 @@ def test_planner_collects_and_validates_batched_answers(
         "plan": {"questions": [{"id": f"Q-{n}"} for n in (3, 4, 5, 6, 7)]},
         "validation_manifest": {
             "prior_questions": [{"id": f"Q-{n}"} for n in (2, 3, 4, 5, 6)],
-            "answers": [{"question_id": "Q-2", "comment_id": "506", "answer": "Keep docs brief."}],
+            "answers": [
+                {"question_id": "Q-2", "comment_id": "506", "answer": "Keep docs brief."},
+                {"question_id": "Q-6", "comment_id": "506", "answer": "We might do it soon."},
+            ],
         },
     }})
 
@@ -609,6 +615,9 @@ def test_planner_collects_and_validates_batched_answers(
         expected_answers[1] = {
             "question_id": "Q-4", "answer": "Start in development.", "comment_id": "514",
         }
+        expected_answers.append({
+            "question_id": "Q-6", "answer": "Start the rollout Friday.", "comment_id": "514",
+        })
     assert request["answers"] == expected_answers
 
     draft = {
@@ -620,7 +629,7 @@ def test_planner_collects_and_validates_batched_answers(
         "technical_design": "Confirm scope before planning execution",
         "criteria": [], "tickets": [], "diff": [], "assumptions": [],
         "questions": [
-            {"id": "Q-6", "question": "When is the rollout?", "ticket_ids": []},
+            *([] if corrected else [{"id": "Q-6", "question": "When is the rollout?", "ticket_ids": []}]),
             {"id": "Q-7", "question": "Who owns the rollout?", "ticket_ids": []},
         ],
         "question_resolutions": [
@@ -636,6 +645,34 @@ def test_planner_collects_and_validates_batched_answers(
     if corrected:
         draft["question_resolutions"][1]["answer_comment_id"] = "511"
         assert planner.validate_plan(draft, manifest) == ["Q-4 does not cite the current human answer"]
+        return
+
+    stale_citation = {
+        **draft,
+        "questions": [item for item in draft["questions"] if item["id"] != "Q-6"],
+        "question_resolutions": [
+            *draft["question_resolutions"],
+            {"question_id": "Q-6", "answer_comment_id": "506", "decision": "confirmed",
+             "summary": "We might do it soon."},
+        ],
+    }
+    assert planner.validate_plan(stale_citation, manifest) == ["Q-6 does not cite the current human answer"]
+
+    # Citing the recovered Q-3 sibling in the next manifest must not replay Q-6.
+    comments.extend([
+        {"id": "516", "author": bot, "body": (
+            f"{coordinator.PLANNER_HEADING} for {parent_key}\n\n{coordinator.PLANNER_RECEIPT} 515"
+        )},
+        {"id": "517", "author": human, "body": "/coord plan"},
+    ])
+    monkeypatch.setattr(planner, "read_state", lambda *_args: {"data": {
+        "status": "published", "plan_version": request["plan_version"], "request_comment_id": "515",
+        "published_comment_id": "516", "repository_review": None, "plan": draft,
+        "validation_manifest": planner.planner_validation_manifest(manifest),
+    }})
+    following = planner.current_request(control_key, "517", parent_key)
+    assert [question["id"] for question in following["prior_questions"]] == ["Q-6", "Q-7"]
+    assert following["answers"] == []
 
 
 def test_legacy_build_to_publish_context_gap(planner, coordinator, jira, monkeypatch, tmp_path):

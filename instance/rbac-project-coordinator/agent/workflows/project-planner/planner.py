@@ -351,32 +351,39 @@ def current_request(
         # confirmed that this is a new task or an explicit re-initialization.
         plan_version = 1
     if previous_plan_index is not None:
-        recorded_answer_ids = set()
+        recorded_answers = {}
         earlier_question_ids = set()
         if previous_plan:
             prior_questions = [
                 item for item in previous_plan.get("questions", [])
                 if isinstance(item, dict) and re.fullmatch(r"Q-[1-9][0-9]*", str(item.get("id") or ""))
             ]
-            # Re-read cited comments to recover answers the previous plan missed.
             earlier_inputs = saved_state.get("validation_manifest", {})
-            recorded_answer_ids = {
-                str(item["comment_id"]) for item in earlier_inputs.get("answers", [])
-                if item.get("comment_id")
+            recorded_answers = {
+                str(item["question_id"]): str(item["comment_id"])
+                for item in earlier_inputs.get("answers", [])
+                if item.get("question_id") and item.get("comment_id")
             }
             earlier_question_ids = {
                 str(item["id"]) for item in earlier_inputs.get("prior_questions", []) if item.get("id")
             }
         prior_question_ids = {item["id"] for item in prior_questions}
-        carry_forward_question_ids = prior_question_ids & earlier_question_ids
+        missed_question_ids = (prior_question_ids & earlier_question_ids) - recorded_answers.keys()
+        recorded_comment_ids = set(recorded_answers.values())
         for index, answer_comment in enumerate(items[:command_index]):
             answer_id = str(answer_comment.get("id") or "")
+            before_receipt = index <= previous_plan_index
+            if before_receipt and answer_id not in recorded_comment_ids:
+                continue
+            parsed = planner_question_answers(answer_comment)
             question_ids = prior_question_ids
-            if index <= previous_plan_index:
-                if answer_id not in recorded_answer_ids:
+            if before_receipt:
+                # The legacy parser read the first answer only. A recovered
+                # sibling cannot serve as evidence of a legacy parse next time.
+                if not parsed or recorded_answers.get(parsed[0]["question_id"]) != answer_id:
                     continue
-                question_ids = carry_forward_question_ids
-            for answer in planner_question_answers(answer_comment):
+                question_ids = missed_question_ids
+            for answer in parsed:
                 if answer["question_id"] in question_ids:
                     answers[answer["question_id"]] = {**answer, "comment_id": answer_id}
     parent_issue = get_issue(parent, fields="summary,description,labels,priority,issuetype,issuelinks")
