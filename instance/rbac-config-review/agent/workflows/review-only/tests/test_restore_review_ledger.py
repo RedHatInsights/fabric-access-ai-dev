@@ -383,12 +383,13 @@ def test_full_review_bundle_rejects_stale_risk():
     ("verify", "missing", "requires an existing review task document"),
     ("verify", "path", "must be inside the cycle directory"),
     ("verify", "size", "exceeds the recovery size limit"),
-    ("verify", "publication_json", "Could not read prepared publication JSON"),
-    ("verify", "pending_json", "Could not read pending publication state JSON"),
+    ("verify", "missing_publication", "Could not read prepared publication JSON: FileNotFoundError: No such file"),
+    ("verify", "publication_json", "Could not read prepared publication JSON: JSONDecodeError: Expecting property name"),
+    ("verify", "pending_json", "Could not read pending publication state JSON: JSONDecodeError: Expecting property name"),
     ("verify", "bad_count", "needs a non-negative update_count"),
     ("verify", "bad_operation", "operation must be review or verify"),
     ("verify", "mismatched_scope", "does not match the dispatched revision and operation"),
-    ("verify", "links_json", "Could not read finding comment links JSON"),
+    ("verify", "links_json", "Could not read finding comment links JSON: JSONDecodeError: Expecting property name"),
     ("verify", "links_shape", "Finding comment links must map finding IDs to GitHub URLs"),
     ("verify", "transient", "could not list review task documents"),
 ])
@@ -418,6 +419,8 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
         return path
 
     publication = write("publication.json", {"body": body(count=count)})
+    if fault == "missing_publication":
+        publication.unlink()
     if fault == "publication_json":
         publication.write_text("{")
     if fault == "path":
@@ -451,6 +454,8 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     assert exc.value.code == 1
     stderr = capsys.readouterr().err
     assert error in stderr
+    if fault == "missing_publication":
+        assert publication.name not in stderr
     assert task["metadata"]["pending_publication"] is None
     if fault == "transient":
         assert "publication_blocker" not in task["metadata"]
