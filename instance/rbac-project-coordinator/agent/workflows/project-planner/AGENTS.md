@@ -117,9 +117,13 @@ read.
    fails, do not publish it; report the validator errors for human resolution.
    The publish command repeats validation and rechecks Jira freshness.
 
-The Coordinator confirms the Team and repository on each direct Epic child
-before this workflow runs. Preserve each confirmed child repository in the
-repository review and technical plan. Keep the child's Team when selecting an
+The Coordinator confirms the Team and repository on open children that
+need repository work before this workflow runs. Completed children and Jira
+children labeled `dev-bot-human-only` can use a null repository in the
+repository review and human routing in the plan without a repository
+question. Keep completed work in the coverage matrix and preserve the live
+Jira ticket. Preserve each confirmed child repository in the repository
+review and technical plan. Keep the child's Team when selecting an
 agent. Treat any new proposed ticket's repository as a recommendation for a
 later placement step. If placement was changed during drafting, ask the user
 to verify the live assignments with `/coord placement check`.

@@ -8,6 +8,8 @@ from pathlib import PurePosixPath
 
 import yaml
 
+from coordinator_helpers import is_complete, requires_placement
+
 PLAN_ID_RE = re.compile(r"(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)\Z")
 JIRA_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
 PROPOSAL_ID_RE = re.compile(r"P-[1-9][0-9]*\Z")
@@ -188,6 +190,10 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
             routing = {}
         if routing.get("lane") == "human" and not str(routing.get("reason") or "").strip():
             errors.append(f"{ticket_id} human routing needs a reason")
+        existing_ticket = next((item for item in manifest.get("implementation_tickets", []) if item.get("key") == ticket_id), None)
+        exempt = bool(existing_ticket and manifest.get("placement_required") and not requires_placement(existing_ticket))
+        if exempt and not is_complete(existing_ticket) and routing.get("lane") != "human":
+            errors.append(f"{ticket_id} is marked human-only and must stay human-routed")
         question_blocked_human = (
             ticket_id in question_ticket_ids and routing.get("lane") == "human"
         )
@@ -199,21 +205,23 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
             readiness.get(check) is not True
             for check in readiness_checks
             if not (ticket.get("action") == "split" and check == "one_pr_scope")
+            and not (exempt and check in {"one_pr_scope", "touched_modules_known"})
         ) and not question_blocked_human:
             errors.append(f"{ticket_id} fails Definition of Ready; refine it or split it before publication")
         resources_by_ticket[ticket_id] = touched_resources(
-            ticket, errors, allow_unknown=question_blocked_human,
+            ticket, errors, allow_unknown=question_blocked_human or exempt,
         )
         if action == "split" and routing.get("lane") != "human":
             errors.append(f"{ticket_id} is a split parent and must remain human-owned until its child work is complete")
         repository = routing.get("repository")
-        if repository is None and question_blocked_human:
+        if repository is None and (question_blocked_human or (exempt and routing.get("lane") == "human")):
             pass
         elif (not isinstance(repository, str)
                 or repository not in set(manifest.get("available_repositories", []))):
             errors.append(f"{ticket_id} routing needs a configured repository")
-        existing_ticket = next((item for item in manifest.get("implementation_tickets", []) if item.get("key") == ticket_id), None)
-        if existing_ticket and manifest.get("placement_required") and existing_ticket.get("repo_labels") != [f"repo:{repository}"]:
+        if existing_ticket and manifest.get("placement_required") and (
+            not exempt or repository is not None
+        ) and existing_ticket.get("repo_labels") != [f"repo:{repository}"]:
             errors.append(f"{ticket_id} routing must preserve its confirmed Jira repository placement")
         if existing_ticket and routing.get("lane") == "agent" and existing_ticket.get("assignee"):
             errors.append(f"{ticket_id} is assigned to a human and cannot be routed to an agent")

@@ -94,6 +94,7 @@ OWN_COMMENT_PREFIX = "Coordinator update"
 COORDINATOR_ROLE_PREFIX = "COORDINATOR:"
 AGENT_READY_LABEL = "dev-bot-agent-ready"
 HUMAN_READY_LABEL = "dev-bot-human-ready"
+HUMAN_ONLY_LABEL = "dev-bot-human-only"
 NEEDS_INFO_LABEL = "dev-bot-needs-info"
 PAGE_SIZE = 50
 PLAN_TICKET_LABEL_PREFIX = "plan-ticket:"
@@ -360,6 +361,10 @@ def status_name(issue: dict) -> str:
 
 def is_complete(issue: dict) -> bool:
     return status_name(issue).lower() in COMPLETE_STATUSES
+
+
+def requires_placement(issue: dict) -> bool:
+    return not is_complete(issue) and HUMAN_ONLY_LABEL not in labels(issue)
 
 
 def comments(issue: dict) -> list[dict]:
@@ -931,8 +936,10 @@ def current_planner_plan(
                 live_text = (live.get("summary"), live.get("description"))
                 if live_text not in allowed_text or any(source.get(field) != live.get(field) for field in stable_fields):
                     valid = False
-                if placement_required:
-                    issue = original_by_key[key]
+                issue = original_by_key[key]
+                if placement_required and HUMAN_ONLY_LABEL in labels(issue) and (assignment or {}).get("lane") != "human":
+                    valid = False
+                if placement_required and requires_placement(issue):
                     expected_repo = (assignment or {}).get("repository")
                     if {label[5:] for label in labels(issue) if is_plan_repo_label(label)} != {expected_repo}:
                         valid = False
@@ -953,7 +960,11 @@ def current_planner_plan(
             for plan_id, assignment in assignments.items():
                 if (not isinstance(assignment, dict)
                         or not PHASE_RE.fullmatch(str(assignment.get("phase") or ""))
-                        or assignment.get("repository") not in repository_names
+                        or (assignment.get("repository") not in repository_names and not (
+                            placement_required and assignment.get("lane") == "human"
+                            and assignment.get("repository") == "" and plan_id in original_by_key
+                            and not requires_placement(original_by_key[plan_id])
+                        ))
                         or assignment.get("lane", "agent") not in {"agent", "human"}):
                     valid = False
                     break
@@ -1020,9 +1031,9 @@ def evaluate(
     if implementation_label in control_labels:
         gaps.append("Control ticket has the implementation bot label")
 
-    repo_issues = children if placement_team_id is not None else [control]
+    repo_issues = [issue for issue in children if requires_placement(issue)] if placement_team_id is not None else [control]
     allowed_repos = {label[5:] for issue in repo_issues for label in labels(issue) if is_plan_repo_label(label)}
-    if not allowed_repos:
+    if not allowed_repos and (placement_team_id is None or repo_issues):
         gaps.append("Control ticket needs one or more allowed repo: labels")
     unknown = allowed_repos - repo_names
     if unknown:
@@ -1040,6 +1051,8 @@ def evaluate(
     by_key = {ticket["key"]: ticket for ticket in tickets}
     phases: dict[str, list[dict]] = defaultdict(list)
     for ticket in tickets:
+        if placement_team_id is not None and ticket["status"].lower() in COMPLETE_STATUSES:
+            continue
         phase_labels = ticket["phase_labels"]
         if not phase_labels:
             gaps.append(f"{ticket['key']} has no phase label")
@@ -1048,7 +1061,9 @@ def evaluate(
         if len(phase_labels) == 1:
             phases[phase_labels[0]].append(ticket)
 
-    if not phases.get("phase:01"):
+    if not phases.get("phase:01") and (
+        placement_team_id is None or not any(ticket["status"].lower() in COMPLETE_STATUSES for ticket in tickets)
+    ):
         gaps.append("No direct Epic child has phase:01")
     blockers_by_key = {ticket["key"]: set(ticket["blockers"]) for ticket in tickets}
     if cyclic_dependencies(blockers_by_key):

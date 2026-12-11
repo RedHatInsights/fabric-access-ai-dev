@@ -45,7 +45,7 @@ def _validate_repository_review(record: object, *, published: bool = False) -> d
     if not isinstance(record["request_id"], str) or not re.fullmatch(r"[0-9a-f]{64}", record["request_id"]):
         raise TaskDocumentError("Planner repository review request ID is invalid")
 
-    from repository_review import validate_review
+    from repository_review import unresolved_tickets, validate_review
 
     review = {"tickets": record["tickets"]}
     errors = validate_review(review, {
@@ -56,10 +56,7 @@ def _validate_repository_review(record: object, *, published: bool = False) -> d
     if errors:
         raise TaskDocumentError("Planner repository review failed semantic validation: " + "; ".join(errors[:8]))
     hints = set(record["repository_label_hints"])
-    unresolved = sorted({
-        item["ticket_id"] for item in record["tickets"]
-        if item["repository"] is None or f"repo:{item['repository']}" not in hints
-    })
+    unresolved = unresolved_tickets(record["tickets"], manifest, hints)
     if record["needs_info"] != unresolved:
         raise TaskDocumentError("Planner repository review needs_info does not match its mappings and labels")
     return record

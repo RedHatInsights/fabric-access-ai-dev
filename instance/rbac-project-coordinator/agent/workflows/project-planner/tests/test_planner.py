@@ -36,7 +36,9 @@ def planner(monkeypatch):
     monkeypatch.syspath_prepend(str(PLANNER_DIR))
     loaded_before = set(sys.modules)
     try:
-        yield importlib.import_module("planner")
+        module = importlib.import_module("planner")
+        monkeypatch.setattr(module.placement, "enabled", lambda: False)
+        yield module
     finally:
         for name, module in list(sys.modules.items()):
             source = getattr(module, "__file__", None)
@@ -248,11 +250,32 @@ def test_planner_rejects_control_team_different_from_catalog(planner, jira, monk
     with pytest.raises(ValueError, match="differs from the bot catalog"):
         planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
 
-@pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted"])
+@pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted", "human-only", "closed"])
 def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tmp_path, repository_form):
     store, _ = jira
     repository = "insights-rbac" if repository_form == "fullsend" else "rbac-config"
     store["RHCLOUD-100"]["fields"]["labels"] = [f"repo:{repository}"]
+    exempt = repository_form in {"human-only", "closed"}
+    if exempt:
+        monkeypatch.setattr(planner.placement, "enabled", lambda: True)
+        control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+        child["fields"][TEAM_FIELD] = None
+        if repository_form == "closed":
+            child["fields"]["status"]["name"] = "Closed"
+        else:
+            child["fields"]["labels"].append("dev-bot-human-only")
+        items = control["fields"]["comment"]["comments"]
+        items.extend([
+            {"id": "505", "author": {"account_id": "jira-bot"},
+             "body": "Coordinator action: placement-proposal-504"},
+            {"id": "506", "author": {"account_id": "human"}, "body": "/coord placement check"},
+            {"id": "507", "author": {"account_id": "jira-bot"},
+             "body": "Coordinator action: placement-ready-504-506"},
+        ])
+        planner.placement.save(control, {
+            "control": control["key"], "parent": "RHCLOUD-100", "request": "504",
+            "command": "506", "accepted": True, "before": {}, "rows": {},
+        }, None)
     monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
     builder = importlib.import_module("build_planner_context")
     monkeypatch.setattr(builder, "update_related_repo", lambda url, destination: "deadbeef")
@@ -290,6 +313,12 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         }],
         "questions": [], "assumptions": [], "diff": [],
     }
+    if exempt:
+        repository = None
+        ticket = plan["tickets"][0]
+        ticket["routing"] = {"lane": "human", "reason": "No repository needed"}
+        ticket.pop("touched_modules")
+        ticket["readiness"]["touched_modules_known"] = False
     if repository_form in {"null", "omitted"}:
         repository = None
         ticket = plan["tickets"][0]
@@ -318,7 +347,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
 
     monkeypatch.setattr(planner, "call", post)
     mapping = planner.publish_repository_review(manifest_path, review_path)
-    assert mapping["status"] == ("ready" if repository else "needs_input")
+    assert mapping["status"] == ("ready" if repository or exempt else "needs_input")
     posted.clear()
 
     store["RHCLOUD-102"]["fields"]["labels"].append("repo:project-kessel/insights-rbac")
@@ -348,7 +377,8 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     manifest["request_id"] = request["request_id"]
 
     # So is a live Jira change after the plan was drafted.
-    store["RHCLOUD-103"] = make_issue("RHCLOUD-103", parent="RHCLOUD-100", labels=["phase:01"])
+    labels = ["dev-bot-human-only"] if exempt else ["phase:01"]
+    store["RHCLOUD-103"] = make_issue("RHCLOUD-103", parent="RHCLOUD-100", labels=labels)
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(RuntimeError, match="planner inputs changed"):
         planner.publish(manifest_path)
@@ -421,7 +451,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     next_steps = posted[0]["comment"].split("### Possible next steps", 1)[1].split("**Actions:**", 1)[0]
     assert "`/coord triage all`" in next_steps
     assert "`/coord triage RHCLOUD-102`" in next_steps
-    assert ("Start with tickets that have blocking questions" in next_steps) is (repository is None)
+    assert ("Start with tickets that have blocking questions" in next_steps) is (repository is None and not exempt)
     assert "**Implementation** defaults to `rbac-config`" in next_steps
     assert "**Review** defaults to `rbac-config-review`" in next_steps
     assert ("`implementation: fullsend-implementation`" in next_steps) is (repository_form == "fullsend")
@@ -451,7 +481,9 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         assert pending["request_id"] == latest_request["request_id"]
         assert pending["plan_version"] == 2
         assert after == {key: value for key, value in saved.items() if key != "pending_repository_review"}
-    if repository is None:
+    if exempt:
+        assert saved["repository_review"]["needs_info"] == []
+    if repository is None and not exempt:
         assert "Questions (blocking)" in posted[0]["comment"]
         invalid = {**saved, "plan": {**plan, "questions": []}}
         state = importlib.import_module("planner_task_document_state")
@@ -1007,7 +1039,7 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
 
 def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):
     store, _ = jira
-    monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
+    monkeypatch.setattr(planner.placement, "enabled", lambda: True)
     control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"].pop(TEAM_FIELD)
     child["fields"]["labels"] = ["repo:rbac-config"]
@@ -1017,7 +1049,7 @@ def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira
         "before": {child["key"]: {"team": TEAM_ID, "repos": []}},
         "rows": {child["key"]: {"team": TEAM_ID, "repos": ["rbac-config"]}},
     }
-    monkeypatch.setattr(planner.placement, "read", lambda *_args: {"data": data})
+    planner.placement.save(control, data, None)
     replies = []
     monkeypatch.setattr(planner, "comment_control", lambda request, _: replies.append(request))
     items = control["fields"]["comment"]["comments"]

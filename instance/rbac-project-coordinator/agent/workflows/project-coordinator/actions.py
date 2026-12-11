@@ -58,6 +58,7 @@ from coordinator_helpers import (  # noqa: E402
     planner_ticket_snapshot,
     search_all,
     is_complete,
+    requires_placement,
     status_name,
     team_id,
     ticket_plan_digest,
@@ -726,9 +727,10 @@ def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
     )
     # Only existing direct Epic children can carry this Jira label. P-N
     # proposals remain in the question package until clarification is resolved.
-    needs_info = question_targets & {key_of(child) for child in children}
+    open_children = [child for child in children if not is_complete(child)]
+    needs_info = question_targets & {key_of(child) for child in open_children}
     updated = []
-    for child in children:
+    for child in open_children:
         ticket_key = key_of(child)
         existing = set(labels(child))
         next_labels = set(existing)
@@ -1259,6 +1261,8 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     parent = parent_key(control)
     siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
     children = implementation_children(siblings, control, team_field_id, control_label)
+    if has_active_team_control(siblings, control, team_field_id, control_label):
+        raise ValueError("Parent has multiple active Coordinator control tickets")
     planner_plan = current_planner_plan(control, children, team_field_id, repo_names)
     if not planner_plan["current"]:
         raise ValueError("No current PLANNER technical plan covers the current Jira tickets")
@@ -1309,7 +1313,9 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             if stage == "triage":
                 continue
             for key, assignment in planner_plan["assignments"].items():
-                if key in removed or (stage == "implementation" and (
+                if key in removed or is_complete(children_by_key.get(key, {})) or (
+                    assignment.get("lane") == "human" and not assignment.get("repository")
+                ) or (stage == "implementation" and (
                     assignment.get("lane") != "agent" or assignment.get("agent")
                 )):
                     continue
@@ -1370,12 +1376,14 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
                 source = (planner_plan.get("input_ticket_snapshot") or {}).get(proposal_id)
                 if not isinstance(source, dict):
                     raise ValueError(f"Planner refinement {proposal_id} has no original ticket snapshot")
-                checked_child(control, proposal_id, team_field_id)
-                update_planned_ticket(proposal_id, planned, source)
+                child = checked_child(control, proposal_id, team_field_id)
+                if not is_complete(child):
+                    update_planned_ticket(proposal_id, planned, source)
             elif action == "remove_from_epic":
                 if proposal_id in {key_of(child) for child in children}:
-                    checked_child(control, proposal_id, team_field_id)
-                    remove_ticket_from_epic(proposal_id, parent)
+                    child = checked_child(control, proposal_id, team_field_id)
+                    if not is_complete(child):
+                        remove_ticket_from_epic(proposal_id, parent)
         control = get_issue(key_of(control))
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
         children = implementation_children(siblings, control, team_field_id, control_label)
@@ -1420,8 +1428,6 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     if not phase_by_ticket or "phase:01" not in assignments:
         raise ValueError("Setup proposal must assign at least one phase:01 ticket")
     parent = parent_key(control)
-    if has_active_team_control(siblings, control, team_field_id, control_label):
-        raise ValueError("Parent has multiple same-Team control tickets")
     child_keys = {key_of(item) for item in children}
     if set(phase_by_ticket) != child_keys:
         missing = child_keys - set(phase_by_ticket)
@@ -1453,7 +1459,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     else:
         if not isinstance(ticket_repositories, dict) or set(ticket_repositories) != child_keys:
             raise ValueError("Setup proposal must assign a configured repository to every implementation ticket")
-        if any(not isinstance(repo, str) or repo not in repo_names for repo in ticket_repositories.values()):
+        if any(not isinstance(repo, str) or (repo and repo not in repo_names) for repo in ticket_repositories.values()):
             raise ValueError("Setup proposal contains an unconfigured ticket repository")
         repo_by_ticket = dict(ticket_repositories)
     expected_phases = {
@@ -1493,6 +1499,8 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     phase_updates: dict[str, list[str]] = {}
     for ticket_key, phase in phase_by_ticket.items():
         child = fresh_children[ticket_key]
+        if is_complete(child):
+            continue
         existing = labels(child)
         existing_phases = {label for label in existing if PHASE_RE.fullmatch(label)}
         existing_repositories = {label[5:] for label in existing if is_plan_repo_label(label)}
@@ -1505,7 +1513,9 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             bot_team_config("rbac-project-coordinator")["jira_team_id"]
             if placement.enabled() else team_id(control, team_field_id)
         )
-        if placement.enabled() and existing_repositories != {selected_repository}:
+        if placement.enabled() and not requires_placement(child) and lane != "human":
+            raise ValueError(f"{ticket_key} is marked human-only. Run /coord plan again.")
+        if placement.enabled() and requires_placement(child) and existing_repositories != {selected_repository}:
             raise ValueError(f"{ticket_key} repository differs from confirmed placement. Run /coord plan again.")
         route = approved_delegation(child, planner_plan["assignments"][ticket_key], team_field_id, delegations)
         if lane == "agent" and child_team_id != control_team_id and not route:
@@ -1514,7 +1524,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             )
         if lane == "agent" and is_assigned(value(child, "assignee")):
             raise ValueError(f"{ticket_key} is assigned to a person and must stay in the human lane")
-        if existing_phases - {phase} or existing_repositories - {selected_repository}:
+        if existing_phases - {phase} or (selected_repository and existing_repositories - {selected_repository}):
             status = value(child, "status") or {}
             status = str(status.get("name", "") if isinstance(status, dict) else status).lower()
             if implementation_label in existing or status not in START_STATUSES:
@@ -1530,7 +1540,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             updated.append(f"repo:{selected_repository}")
         phase_updates[ticket_key] = updated
 
-    selected_repositories = sorted(set(repo_by_ticket.values()))
+    selected_repositories = sorted({repository for repository in repo_by_ticket.values() if repository})
     updated_control_labels = [label for label in current_control_labels if not is_plan_repo_label(label)]
     updated_control_labels.extend(f"repo:{repo}" for repo in selected_repositories)
     control_repo_labels_added = sorted(
@@ -1548,7 +1558,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     dependency_links_created: list[dict[str, str]] = []
     current_keys = {key_of(item) for item in fresh_children.values()}
     for blocked_key, assignment in planner_plan["assignments"].items():
-        if blocked_key not in current_keys:
+        if blocked_key not in current_keys or is_complete(fresh_children[blocked_key]):
             continue
         for blocker_key in assignment.get("dependencies", []):
             if blocker_key not in current_keys:
@@ -1567,8 +1577,9 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             continue
         plan_id = str(planned_ticket.get("id") or "")
         ticket_key = plan_ticket_to_issue.get(plan_id, plan_id)
-        if ticket_key in current_keys and write_definition_of_done(ticket_key, planner_plan.get("plan_version"), planned_ticket):
-            definitions_written.append(ticket_key)
+        if ticket_key in current_keys and not is_complete(fresh_children[ticket_key]):
+            if write_definition_of_done(ticket_key, planner_plan.get("plan_version"), planned_ticket):
+                definitions_written.append(ticket_key)
     refreshed_control = get_issue(key_of(control))
     assessed_children, assessment = fresh_assessment(refreshed_control, config)
     children_by_key = {key_of(child): child for child in assessed_children}

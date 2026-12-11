@@ -286,6 +286,7 @@ def test_new_request_carries_previous_mapping_from_jira(modules, monkeypatch):
     monkeypatch.setattr(planner, "get_issue", lambda key, **_kwargs: store[key])
     monkeypatch.setattr(planner, "search_all", lambda *_args: [control, child, unassigned])
     monkeypatch.setattr(planner, "read_state", lambda *_args: previous_state)
+    monkeypatch.setattr(planner.placement, "enabled", lambda: False)
     request = planner.current_request("RHCLOUD-101", "601", "RHCLOUD-100")
     assert request["previous_repository_review"] == previous
     assert request["focus"] == "RHCLOUD-102=rbac-config"

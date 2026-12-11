@@ -92,8 +92,12 @@ with that object plus `"action": "placement"`. Preserve the supplied
 The action posts the placement table or the result itself. Do not call the
 Planner, apply plan changes, or post a duplicate status in this cycle.
 
-1. For each direct Epic child, the Coordinator proposes a Jira Team and
-   one short `repo:<name>` label using the shared catalog. Existing child
+1. For each open direct Epic child that needs repository work, the Coordinator
+   proposes a Jira Team and one short `repo:<name>` label using the shared
+   catalog. Completed children and children labeled `dev-bot-human-only`
+   stay in the plan inventory without requiring placement. Use that label
+   for work such as design or coordination that a person can do without a
+   repository. Existing child
    placement and ticket details are the primary evidence. Epic and control
    labels are optional hints. The table shows the current Jira values next
    to the proposal. Change an existing Team directly in Jira before running
@@ -101,6 +105,9 @@ Planner, apply plan changes, or post a duplicate status in this cycle.
 2. `/coord placement approve` applies the proposal. If a row is unclear or
    a suggestion is wrong, edit the child Teams or labels in Jira and post
    `/coord placement check`. The Coordinator lists any remaining gaps.
+   After a failed approval, review the reported ticket and any earlier
+   writes before posting a new placement check. After a failed proposal,
+   use `/coord plan` to request a fresh proposal.
 3. When every child passes, wait for the next scheduled scan to hand off the
    original `/coord plan` command, including its optional focus.
 4. Placement is the source for Team and repository ownership. Planner
