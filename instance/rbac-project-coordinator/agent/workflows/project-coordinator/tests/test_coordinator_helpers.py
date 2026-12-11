@@ -25,6 +25,11 @@ CONFIG = ("dev-bot-coordinator", TEAM_FIELD, "hcc-ai-platform-accessmanagement")
 PLANNER_STATES = {}
 
 
+@pytest.fixture(autouse=True)
+def legacy_placement_mode(monkeypatch):
+    monkeypatch.setattr(actions.placement, "enabled", lambda: False)
+
+
 def test_sandbox_coordinator_identity_comes_from_dispatcher_input(tmp_path, monkeypatch):
     input_file = tmp_path / "rehor-input.json"
     input_file.write_text(json.dumps({
@@ -1068,9 +1073,9 @@ def test_jira_identity_failure_surfaces_cause_without_leaking_secrets(monkeypatc
 
 
 @pytest.mark.parametrize("manual", [False, True])
-def test_placement_confirms_every_child_without_control_team_or_repo(jira_store, monkeypatch, manual):
+def test_placement_confirms_every_child_without_control_team_or_repo(jira_store, bot_memory, monkeypatch, manual):
     store, writes = jira_store
-    monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
     control, access = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"].pop(TEAM_FIELD)
@@ -1084,17 +1089,12 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     store["RHCLOUD-100"]["fields"]["labels"] = ["repo:rbac-config"]
     finished = issue("RHCLOUD-104", status="Closed", labels=[CONFIG[0]])
     store[finished["key"]] = finished
+    closed = issue("RHCLOUD-106", team="ux", status="Closed", labels=[])
+    human = issue("RHCLOUD-107", team="", labels=[coordinator.HUMAN_ONLY_LABEL])
+    store.update({item["key"]: item for item in (closed, human)})
     items = control["fields"]["comment"]["comments"]
     items[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
-    saved = {}
-
-    def save(control, data, previous):
-        assert previous == (saved or None)
-        actions.placement.validate(data, control["key"], "RHCLOUD-100")
-        saved["data"] = data
-
-    monkeypatch.setattr(actions.placement, "save", save)
-    monkeypatch.setattr(actions.placement, "read", lambda *_args: saved or None)
+    assert actions.placement.read(control["key"], "RHCLOUD-100") is None
     request = {"control_key": control["key"], "plan_comment_id": "500"}
     assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
     assert "Current Jira Team | Current repository | Proposed Jira Team" in items[-1]["body"]
@@ -1103,7 +1103,10 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         in items[-1]["body"]
     )
     assert items[-1]["body"].splitlines()[-1] == "Coordinator action: placement-proposal-500"
-    assert "RHCLOUD-104" not in items[-1]["body"]
+    assert all(key not in items[-1]["body"] for key in ("RHCLOUD-104", "RHCLOUD-106", "RHCLOUD-107"))
+    initial = actions.placement.read(control["key"], "RHCLOUD-100")
+    assert initial["revision"] == 1
+    assert set(initial["data"]["rows"]) == {access["key"], framework["key"]}
     assert "/coord placement approve" in items[-1]["body"]
     assert "/coord placement check" in items[-1]["body"]
     assert [name for name, _ in writes] == ["jira_add_comment"]
@@ -1125,7 +1128,9 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         assert command("1100", "/coord placement check")["tickets"] == ["RHCLOUD-102", "RHCLOUD-103"]
         assert not any(name == "jira_update_issue" for name, _ in writes)
         # A proposal written by the earlier version must not overwrite ownership.
-        saved["data"]["rows"][framework["key"]] = {"team": TEAM_ID, "repos": ["rbac-config"]}
+        mismatched = initial["data"]
+        mismatched["rows"][framework["key"]] = {"team": TEAM_ID, "repos": ["rbac-config"]}
+        actions.placement.save(control, mismatched, initial)
         assert command("1101", "/coord placement approve")["tickets"] == [framework["key"]]
         assert items[-1]["body"].splitlines()[-1] == "Coordinator action: placement-result-500-1101"
         assert not any(name == "jira_update_issue" for name, _ in writes)
@@ -1152,9 +1157,11 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         )
         assert json.loads(framework_update["fields"]) == {"labels": ["repo:insights-chrome", "track-progress"]}
     assert actions.placement.require_accepted(
-        control, "500", [access, framework], TEAM_FIELD,
+        control, "500", [access, framework, closed, human], TEAM_FIELD,
         actions.placement.catalog_pairs(actions.bot_registry(), actions.load_project_repos(), TEAM_FIELD, "RHCLOUD"),
     )["command"] == command_id
+    assert actions.placement.read(control["key"], "RHCLOUD-100")["revision"] == (3 if manual else 2)
+    assert not {closed["key"], human["key"]}.intersection(args.get("issue_key") for _, args in writes)
     write_count = len(writes)
     assert actions.placement.run(
         actions, {**request, "request_comment_id": command_id}, CONFIG,
@@ -1193,3 +1200,59 @@ def test_large_ticket_table_preserves_rows_and_fits_jira_footer(jira_store, monk
     assert "more tickets omitted" in body
     assert "… |" in body
     assert "Coordinator action: list-tickets-600" in body
+
+
+@pytest.mark.parametrize(
+    ("failure", "result_text"),
+    [
+        ("duplicate", "multiple active Coordinator control tickets"),
+        ("create", "Bot Memory could not save the proposed placement"),
+        ("read", "Bot Memory could not read the saved placement"),
+        ("jira", "Jira did not confirm the placement write for RHCLOUD-102"),
+        ("update", "Bot Memory could not save the verified placement"),
+    ],
+)
+def test_placement_failures_have_one_jira_receipt(jira_store, bot_memory, monkeypatch, failure, result_text):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    control = store["RHCLOUD-101"]
+    child = store["RHCLOUD-102"]
+    child["fields"]["labels"] = []
+    store["RHCLOUD-100"]["fields"]["labels"] = ["repo:rbac-config"]
+    items = control["fields"]["comment"]["comments"]
+    items[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    request = {"control_key": control["key"], "plan_comment_id": "500"}
+    if failure in {"read", "jira", "update"}:
+        assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
+        items.append({"id": "601", "author": {"account_id": "reviewer"}, "body": "/coord placement approve"})
+        request["request_comment_id"] = "601"
+    if failure == "duplicate":
+        competing = issue("RHCLOUD-103", labels=[CONFIG[0]])
+        store[competing["key"]] = competing
+
+    memory_call = bot_memory.memory_call
+    failed_tool = {"create": "task_document_create", "read": "task_document_get", "update": "task_document_update"}.get(failure)
+
+    def memory_tool(tool, args):
+        if tool == failed_tool:
+            raise RuntimeError("MCP write failed")
+        return memory_call(tool, args)
+
+    monkeypatch.setattr(bot_memory, "memory_call", memory_tool)
+    jira_call = actions.jira_call
+
+    def jira_tool(tool, args):
+        if failure == "jira" and tool == "jira_update_issue":
+            return {"success": False}
+        return jira_call(tool, args)
+
+    monkeypatch.setattr(actions, "jira_call", jira_tool)
+    result = actions.placement.run(actions, request, CONFIG)
+    assert result["status"] in {"placement_incomplete", "placement_failed"}
+    marker = "placement-result-500-601" if "request_comment_id" in request else "placement-proposal-500"
+    assert result_text in items[-1]["body"]
+    assert items[-1]["body"].splitlines()[-1] == f"Coordinator action: {marker}"
+    assert "placement-ready" not in items[-1]["body"]
+    count = len(writes)
+    actions.placement.run(actions, request, CONFIG)
+    assert len(writes) == count
