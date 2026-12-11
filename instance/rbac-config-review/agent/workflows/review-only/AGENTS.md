@@ -34,6 +34,9 @@ with its listed arguments; do not change the working directory to the profile.
   in_progress for a new head/base pair or an authorized re-review request.
   Set `active_head_sha` and `active_base_sha` to the preflight pair and persist
   all supplied authorization fields. Do not claim another instance's task.
+  Clear any superseded `pending_verification` when starting an authorized
+  full review. Leave `publication_blocker` for the persistence helper to clear
+  when the new publication has been saved.
 - Before setting an existing task to `in_progress`, verify its current status
   with `task_get`. If it is `paused`, stop without changing the task or
   starting model work.
@@ -244,8 +247,8 @@ organization member on an existing, unpaused review task.
 
 1. Re-read the task with `task_get` and stop if its status is `paused`. Mark
    the existing task `in_progress`, set `active_head_sha` and `active_base_sha`
-   to the work item's pinned pair, and save `pending_verification` with the
-   command IDs and preflight watermark. Keep the prior `review_id`,
+   to the work item's pinned pair. Save `pending_verification` as an object
+   with `head_sha`, `base_sha`, `command_ids`, and the preflight watermark. Keep the prior `review_id`,
    `update_count`, `last_reviewed_sha`, and `last_reviewed_base_sha`. Build the
    current pinned manifest without selecting or generating dimensions:
 
@@ -266,11 +269,12 @@ organization member on an existing, unpaused review task.
    classify every new or edited comment in a `participant-feedback.json` file;
    include every such `comment_key` once with a disposition, short summary,
    reason, and pinned code refs only for an already-addressed suggestion. Use
-   an empty array when no new or edited comments are present. If preflight supplies
-   `work.risk_assessment`, save that exact assessment in a cycle-local JSON
-   file and pass it to the evidence gate. A risk assessment tied to an older
-   head/base is shown as stale; verification does not call the risk subagent or
-   change risk labels. It does synchronize `dev-bot-review-approved` after the
+   an empty array when no new or edited comments are present. Copy the file
+   from `restore_review_ledger.py`'s `risk_assessment_path` into the cycle
+   directory and pass it to the evidence gate when it contains an assessment.
+   If it contains JSON `null`, omit the evidence flag. Persistence derives
+   staleness from the original assessment SHAs and the verification pair.
+   Verification preserves the assessment and the existing risk labels. It does synchronize `dev-bot-review-approved` after the
    verified ledger is published.
 2. For every unchanged open ledger entry, compare the original claim or suggestion with
    the current pinned code. For `C#` entries, include the source comment's
@@ -321,7 +325,9 @@ organization member on an existing, unpaused review task.
    --prepare-only`.
 4. Save the recovery fields in `pending-state.json`, including `repo`, `pr`,
    current SHAs, `operation="verify"`, `update_count`, publication/ledger/
-   comment-link/manifest paths, and verification command IDs. Persist and
+   inline-comment/comment-link/manifest paths, `verification_command_ids`,
+   and the cycle-local `risk_assessment_path` (or `null` when the prior
+   review has no assessment). Persist and
    verify the exact body without copying it through the model:
 
    ```
@@ -331,7 +337,11 @@ organization member on an existing, unpaused review task.
    ```
 
    The script reads the prepared body, calls Bot Memory `task_update`, then
-   reads the task back and checks the exact body and SHAs. Publish the status
+   reads the task back and checks the exact body and SHAs. A validation failure
+   before publication is saved can record a revision-scoped `publication_blocker`.
+   Preserve the error. When the helper confirms a blocker was recorded, tell
+   the operator that a fresh `/review-bot re-review` can restart the same
+   revision through the normal approval flow. Publish the status
    review in place using its existing `review_id`. Only after GitHub confirms
    that update, resolve inline threads for entries whose ledger status is
    `addressed` or whose `rejected` status records an explicit human decision:
@@ -848,10 +858,10 @@ retryable.
    The script reads `publication.json` and the listed artifacts directly,
    stores their validated JSON and digests with the exact body through Bot
    Memory `task_update`, and verifies the saved bundle and SHAs using
-   `task_get`; do not copy artifact contents through the model. Do not replace this state
-   with `publication_blocker` or stop after `--prepare-only`. If the script
-   returns an actual error, preserve its exact response and leave the task
-   retryable. Leave the task in progress. Re-read the PR head and base
+   `task_get`; do not copy artifact contents through the model. If the script
+   fails, preserve the exact error and leave the task in progress. If the
+   helper recorded a `publication_blocker`, a fresh approved
+   `/review-bot re-review` can restart that revision. Re-read the PR head and base
    SHAs immediately before posting. If either
    changed, save progress and stop; preflight will select the new pair next
    cycle.

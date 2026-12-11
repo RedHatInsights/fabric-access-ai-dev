@@ -93,7 +93,10 @@ def pending_payload(metadata: dict, repo: str, pr: int, head: str, base: str,
             or state["head_sha"] != head or state["base_sha"] != base):
         raise RestoreError("Pending publication ledger does not match its revision or count")
     try:
-        artifacts = validate_bundle(pending.get("publication_artifacts"), repo, pr, head, base)
+        verification = pending["operation"] == "verify"
+        artifacts = validate_bundle(
+            pending.get("publication_artifacts"), repo, pr, head, base, verification=verification,
+        )
         risk_assessment = state["risk_assessment"]
         stored_risk = (
             {key: value for key, value in risk_assessment.items() if key != "stale"}
@@ -106,7 +109,7 @@ def pending_payload(metadata: dict, repo: str, pr: int, head: str, base: str,
         artifact_paths = materialize(
             pending.get("publication_artifacts"), Path("data/review-context/restored-publications")
             / f"{repo.replace('/', '--')}--{pr}--{head[:12]}--{base[:12]}--{uuid4().hex[:8]}",
-            repo, pr, head, base, publication,
+            repo, pr, head, base, publication, verification=verification,
         )
     except ArtifactError as exc:
         raise RestoreError(str(exc)) from exc
@@ -206,12 +209,16 @@ def restore(repo: str, pr: int, head: str, base: str, review_id: int | None,
             "Saved review state is missing from Bot Memory. Existing comment payloads are not imported; "
             "request /review-bot re-review to create a fresh ledger."
         )
-    payload = stored["data"]
+    payload = dict(stored["data"])
     metadata = task_metadata(task_key, review_id)
     if use_pending:
         if review_id is None:
             raise RestoreError("Pending publication requires a tracked review ID")
-        require_pending_review(repo, pr, review_id, head, bot_login())
+        saved = metadata.get("pending_publication")
+        if isinstance(saved, dict) and saved.get("operation") == "verify":
+            tracked_review(repo, pr, review_id, bot_login())
+        else:
+            require_pending_review(repo, pr, review_id, head, bot_login())
         pending = pending_payload(metadata, repo, pr, head, base, payload)
         payload["status_summary"] = pending["status_summary"]
     elif review_id is not None:
