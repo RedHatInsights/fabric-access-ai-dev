@@ -52,11 +52,9 @@ comment on the control ticket so its coordinator can report the correction.
 
 ## Implementation ticket labels
 
-The `dev-bot-coordinator` uses the bot catalog at
-`$HOME/app/instance/rbac-project-coordinator/agent/shared-agents.yaml` in a sandbox,
-or `$HOME/app/data/remote-config/instance/rbac-project-coordinator/agent/shared-agents.yaml`
-in the legacy runner. Select the entry with `role: implementation` and a Jira
-trigger, then match the repository against `repositories[].name`. When
+The `dev-bot-coordinator` reads its shared bot catalog from `AGENTS_CONFIG_PATH`.
+It selects the entry with `role: implementation` and a Jira trigger, then
+matches the repository against `repositories[].name`. When
 `trigger.use_repository_label` is true, the coordinator adds that repository's
 `repositories[].jira[].labels` plus the agent's `trigger.jira.labels` to the
 ticket. A `needs-investigation` ticket may be claimed and investigated before

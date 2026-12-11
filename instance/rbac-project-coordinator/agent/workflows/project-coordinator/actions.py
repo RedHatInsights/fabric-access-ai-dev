@@ -32,6 +32,8 @@ from coordinator_helpers import (  # noqa: E402
     START_STATUSES,
     comments,
     comment_body,
+    delegated_implementation,
+    delegated_implementations,
     evaluate,
     bot_team_config,
     load_bot_catalog,
@@ -104,7 +106,7 @@ COMMAND_HELP_FOOTER = """---
 - `/coord triage all` or `/coord triage RHCLOUD-123,RHCLOUD-456` — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
 - Add `using fullsend-triage` to a triage request to send eligible tickets to Fullsend.
 - `approve all` or `approve D1,D2` — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
-- Add `implementation: <agent>` and `review: <agent[,agent]>` on separate lines below the approval to use the agents offered in the plan. Choose one implementation agent. You can choose multiple reviewers.
+- Add `implementation: <agent>` and `review: <agent[,agent]>` on separate lines below the approval to use the agents offered in the plan. Implementation choices apply to the control Team's tickets. Tickets with an owning-team route use the agent shown in the plan. You can choose multiple reviewers.
 - `/coord create plan`, `/coord create phase:01`, or `/coord create P-1,P-2` — create tickets from an applicable Coordinator proposal.
 - `/coord complete` — after verification, move the parent and control ticket to Release Pending."""
 
@@ -237,10 +239,16 @@ def implementation_bot() -> dict:
     ]
     if len(matches) != 1:
         raise ValueError("Bot catalog must define exactly one label-triggered Jira implementation bot")
-    bot = matches[0]
+    return validate_label_implementation(matches[0])
+
+
+def validate_label_implementation(bot: dict) -> dict:
     trigger = bot.get("trigger")
+    jira = trigger.get("jira") if isinstance(trigger, dict) else None
+    if not isinstance(jira, dict) or "comment" in jira:
+        raise ValueError("Implementation bot must use a Jira label trigger")
     repositories = bot.get("repositories")
-    trigger_labels = trigger["jira"].get("labels")
+    trigger_labels = jira.get("labels")
     if (not isinstance(trigger_labels, list) or len(trigger_labels) != 1
             or not isinstance(trigger_labels[0], str) or not LABEL_RE.fullmatch(trigger_labels[0])):
         raise ValueError("Implementation bot must define exactly one valid Jira trigger label")
@@ -278,6 +286,42 @@ def implementation_bot() -> dict:
         if trigger["use_repository_label"] and f"repo:{name}" not in repo_labels:
             raise ValueError(f"Jira labels for {name} must include repo:{name}")
     return bot
+
+
+def delegated_handoff_labels(repository: str, route: dict, catalog: dict) -> list[str]:
+    """Verify that the approved delegation still matches the live catalog."""
+    agent = catalog["agents"].get(route["agent"])
+    if not isinstance(agent, dict) or agent.get("role") != "implementation":
+        raise ValueError(f"Missing implementation agent {route['agent']} for {repository}")
+    validate_label_implementation(agent)
+    teams = catalog.get("teams") or {}
+    owns_repository = any(
+        team.get("jira_team_id") == route["team_id"]
+        and any(repo.get("name") == repository for repo in team.get("repositories", []))
+        for ref in agent.get("teams") or []
+        if isinstance(team := teams.get(ref), dict)
+    )
+    trigger = agent["trigger"]
+    target = next((repo for repo in agent["repositories"] if repo["name"] == repository), None)
+    if (
+        not owns_repository or not target or not trigger["use_repository_label"]
+        or trigger["jira"]["labels"] != [route["label"]]
+    ):
+        raise ValueError(f"Delegated implementation for {repository} does not match the live catalog")
+    return sorted({route["label"], *(label for item in target["jira"] for label in item["labels"])})
+
+
+def approved_delegation(
+    child: dict, assignment: dict, team_field_id: str, routes: dict[str, dict],
+) -> dict:
+    repository = assignment.get("repository")
+    agent = assignment.get("agent")
+    route = routes.get(repository, {})
+    if assignment.get("lane") != "agent" or (not route and not agent):
+        return {}
+    if not route or agent != route["agent"] or team_id(child, team_field_id) != route["team_id"]:
+        raise ValueError(f"Approved implementation for {repository} does not match the ticket's Jira Team and configured agent")
+    return route
 
 
 def repository_handoff_labels(repo_names: list[str], implementation_label: str) -> list[str]:
@@ -623,6 +667,7 @@ def fresh_assessment(control: dict, config: tuple[str, str, str]) -> tuple[list[
         set(load_project_repos()),
         implementation_label,
         team_field_id,
+        delegated_implementations(),
     )
     if has_active_team_control(siblings, control, team_field_id, control_label):
         assessment["gaps"].append("Parent has multiple same-Team control tickets")
@@ -772,6 +817,8 @@ def handoff(
     planned_assignment = planner_plan["assignments"].get(ticket_key)
     if not planned_assignment:
         raise ValueError(f"{ticket_key} is missing from the current PLANNER assignment map")
+    if planned_assignment.get("lane") != "agent":
+        raise ValueError(f"{ticket_key} is assigned to the human lane")
     if planned_assignment["phase"] not in labels(child):
         raise ValueError("Implementation ticket phase label differs from the current PLANNER plan")
     selected_repos = request.get("repos") or []
@@ -794,9 +841,13 @@ def handoff(
             raise ValueError("Plan inputs changed during handoff validation; refresh the PLANNER plan and request approval")
         child = next(item for item in current_children if key_of(item) == ticket_key)
     choices = stored_agent_choices(control, planner_plan["plan_digest"]) or {}
-    agent = choices.get("implementation", DEFAULT_AGENTS["implementation"])
-    if agent == DEFAULT_AGENTS["implementation"]:
-        handoff_labels = repository_handoff_labels(selected_repos, implementation_label)
+    delegation = approved_delegation(child, planned_assignment, team_field_id, delegated_implementations())
+    agent = delegation.get("agent") or choices.get("implementation", DEFAULT_AGENTS["implementation"])
+    if delegation or agent == DEFAULT_AGENTS["implementation"]:
+        handoff_labels = (
+            delegated_handoff_labels(planned_assignment["repository"], delegation, bot_registry())
+            if delegation else repository_handoff_labels(selected_repos, implementation_label)
+        )
         set_labels(ticket_key, labels(child) + handoff_labels)
         triggered = True
     else:
@@ -829,7 +880,9 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     if control_label in child_labels:
         raise ValueError("Control ticket cannot be an implementation ticket")
     code_review = status_name(child).strip().casefold() == "code review"
-    released = implementation_label in child_labels
+    delegations = delegated_implementations()
+    route = delegated_implementation(child, team_field_id, delegations)
+    released = implementation_label in child_labels or route.get("label") in child_labels
     choices = stored_agent_choices(control) or {}
     default_reviewer = DEFAULT_AGENTS["review"]
     reviewers = stage_agents("review", choices.get("review", default_reviewer))
@@ -851,6 +904,9 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     title_marker = re.compile(rf"(?<![A-Za-z0-9])\[{re.escape(ticket_key)}\](?![A-Za-z0-9])", re.IGNORECASE)
     bot_login = os.environ.get("GH_USER_NAME", "").strip().casefold()
     for repo_name in sorted(selected_repos or allowed_repos):
+        delegated_route = delegations.get(repo_name)
+        if delegated_route and delegated_route["team_id"] == team_id(child, team_field_id):
+            continue
         try:
             repo_config = project_repos.get(repo_name)
             if not isinstance(repo_config, dict):
@@ -1221,6 +1277,12 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         raise ValueError("Setup approval cannot change a complete project plan")
     choices = approval_choices(control, comment_id, planner_plan["comment_id"], APPROVAL_RE, coordinator_request_line)
     catalog = bot_registry()
+    delegations = delegated_implementations()
+    children_by_key = {key_of(child): child for child in children}
+    for key, assignment in planner_plan["assignments"].items():
+        route = approved_delegation(children_by_key.get(key, {}), assignment, team_field_id, delegations)
+        if route:
+            delegated_handoff_labels(assignment["repository"], route, catalog)
     removed = {ticket["id"] for ticket in planner_plan.get("tickets", []) if ticket.get("action") == "remove_from_epic"}
     for stage, choice in choices.items():
         for agent in stage_agents(stage, choice):
@@ -1230,7 +1292,9 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             if stage == "triage":
                 continue
             for key, assignment in planner_plan["assignments"].items():
-                if key in removed or (stage == "implementation" and assignment.get("lane") != "agent"):
+                if key in removed or (stage == "implementation" and (
+                    assignment.get("lane") != "agent" or assignment.get("agent")
+                )):
                     continue
                 repository = assignment.get("repository")
                 if not repository or repository not in repo_names:
@@ -1383,7 +1447,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     }
     if phase_by_ticket != expected_phases or repo_by_ticket != expected_repositories:
         raise ValueError("Setup labels must match the latest PLANNER phase and repository assignments")
-    repository_handoff_labels(sorted(set(repo_by_ticket.values())), implementation_label)
+    repository_handoff_labels(sorted(set(repo_by_ticket.values()) - delegations.keys()), implementation_label)
     if revision_proposal is not None:
         expected_snapshot_hash = revision_proposal.get("ticket_snapshot_hash")
         actual_snapshot = ticket_plan_snapshot(children, team_field_id, implementation_label)
@@ -1416,7 +1480,8 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             raise ValueError(f"{ticket_key} has an invalid approved lane")
         child_team_id = team_id(child, team_field_id)
         control_team_id = team_id(control, team_field_id)
-        if lane == "agent" and child_team_id != control_team_id:
+        route = approved_delegation(child, planner_plan["assignments"][ticket_key], team_field_id, delegations)
+        if lane == "agent" and child_team_id != control_team_id and not route:
             raise ValueError(
                 f"{ticket_key} has no control-Team assignment and must stay in the human lane"
             )

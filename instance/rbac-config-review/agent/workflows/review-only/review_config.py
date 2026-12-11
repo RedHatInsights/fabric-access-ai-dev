@@ -11,7 +11,7 @@ import yaml
 
 AGENT_DIR = Path(__file__).resolve().parents[2]
 CONFIG_PATH = AGENT_DIR / "review-context.yaml"
-BOT_CATALOG_PATH = AGENT_DIR.parent.parent / "rbac-project-coordinator" / "agent" / "shared-agents.yaml"
+CATALOG_LOADER_DIR = AGENT_DIR.parents[1] / "rbac-project-coordinator" / "agent" / "workflows" / "project-coordinator"
 DIMENSIONS_PATH = AGENT_DIR / "skills" / "dimensional-review" / "dimensions.yaml"
 _ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -32,7 +32,7 @@ def environment_variable_name(value: object) -> str | None:
 
 def bot_catalog() -> dict:
     """Load the shared agent and team catalog."""
-    loader_dir = str(BOT_CATALOG_PATH.parent / "workflows" / "project-coordinator")
+    loader_dir = str(CATALOG_LOADER_DIR)
     if loader_dir not in sys.path:
         sys.path.insert(0, loader_dir)
     try:
@@ -40,9 +40,9 @@ def bot_catalog() -> dict:
     except ImportError as exc:
         raise ReviewConfigError("Cannot read bot team catalog") from exc
     try:
-        return load_catalog(BOT_CATALOG_PATH)
+        return load_catalog()
     except CatalogError as exc:
-        raise ReviewConfigError("Cannot read bot team catalog") from exc
+        raise ReviewConfigError(f"Cannot read bot team catalog: {exc}") from exc
 
 
 def team_config(team: object, team_ref: str) -> dict:

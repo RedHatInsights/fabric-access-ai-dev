@@ -3,12 +3,12 @@
 This instance runs the Jira coordinator and the technical planner. Follow
 the routing in `workflows/project-coordinator/AGENTS.md`. Do not implement
 code or open PRs. Use `BOT_INSTANCE_ID` for coordinator memory task isolation.
-Use the `AGENTS_CONFIG_PATH` catalog, or bundled `shared-agents.yaml` when that
-variable is unset, as the source for implementation-bot repository scope and
-Jira handoff labels. `instance/rbac-config-review/agent/review-context.yaml`
+Read the shared catalog from `AGENTS_CONFIG_PATH` for implementation-bot
+repository scope and Jira handoff labels. Report a configuration blocker if the
+catalog path is missing or cannot be read. `instance/rbac-config-review/agent/review-context.yaml`
 contains review guidance only and is not the handoff registry.
 Follow the `teams` reference in the `rbac-project-coordinator` entry to the
-top-level team in `shared-agents.yaml`; read its `name`, `jira_team_id`, and
+top-level team in the configured catalog and read its `name`, `jira_team_id`, and
 `jira_team_field_id`. Require the control
 ticket's Team ID to match the catalog. Include all direct work tickets of its
 parent in coordination and use Team ownership to determine implementation routing.

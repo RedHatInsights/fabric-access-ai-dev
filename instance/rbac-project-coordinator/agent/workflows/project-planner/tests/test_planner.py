@@ -671,7 +671,11 @@ def test_planner_collects_and_validates_batched_answers(
         "validation_manifest": planner.planner_validation_manifest(manifest),
     }})
     following = planner.current_request(control_key, "517", parent_key)
-    assert [question["id"] for question in following["prior_questions"]] == ["Q-6", "Q-7"]
+    carried_ids = {
+        record["resolution"]["question_id"] for record in following["carried_question_resolutions"]
+    }
+    assert carried_ids == {"Q-3", "Q-4", "Q-5"}
+    assert {question["id"] for question in following["prior_questions"]} - carried_ids == {"Q-6", "Q-7"}
     assert following["answers"] == []
 
 
@@ -831,3 +835,171 @@ def test_cli_build_rejects_wrong_argument_shapes(planner, jira, monkeypatch, cap
     with pytest.raises(SystemExit):
         planner.main()
     assert "parent changed after preflight" in capsys.readouterr().err
+
+
+def test_planner_validates_the_framework_route_for_the_existing_jira_team(planner, jira):
+    store, _ = jira
+    chrome = store["RHCLOUD-102"]
+    chrome["fields"][TEAM_FIELD] = {"id": "ae9633ff-0523-49b5-b99b-16342fc5a327"}
+    chrome["fields"]["labels"] = ["repo:insights-chrome"]
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert request["agent_routes"]["insights-chrome"]["agent"] == "framework-config"
+    route = {"lane": "agent", "repository": "insights-chrome", "agent": "framework-config"}
+    plan = {
+        "schema_version": 1, "plan_version": 1, "epic_key": "RHCLOUD-100",
+        "input_snapshot_hash": request["ticket_snapshot_hash"],
+        "project_goal": "Publish Chrome guidance", "technical_design": "Write a short document",
+        "criteria": [{"id": "AC-1", "text": "Publish the document", "origin": "explicit", "status": "covered"}],
+        "tickets": [{
+            "id": chrome["key"], "action": "keep", "summary": "Publish the document",
+            "description": "Describe the Chrome contract", "criterion_ids": ["AC-1"],
+            "definition_of_done": ["The contract is documented."], "verification": ["Read the document."],
+            "touched_modules": ["docs"], "dependencies": [], "routing": route,
+            "readiness": {
+                "clear_goal": True, "verifiable_done": True, "one_pr_scope": True,
+                "touched_modules_known": True, "dependencies_known": True,
+            },
+        }],
+        "questions": [], "diff": [],
+    }
+    assert planner.validate_plan(plan, planner.planner_validation_manifest(request)) == []
+    manifest = planner.planner_validation_manifest(request)
+    manifest["implementation_tickets"][0]["team_id"] = TEAM_ID
+    assert planner.validate_plan(plan, manifest) == [
+        "RHCLOUD-102 requires its Jira Team's configured delegation for insights-chrome",
+    ]
+    route["agent"] = "rbac-config"
+    assert planner.validate_plan(plan, planner.planner_validation_manifest(request)) == [
+        "RHCLOUD-102 requires its Jira Team's configured delegation for insights-chrome",
+    ]
+    chrome["fields"][TEAM_FIELD] = {"id": TEAM_ID}
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert "insights-chrome" not in request["agent_routes"]
+
+
+@pytest.mark.parametrize("change", ["unchanged", "new-answer", "reopen", "removed-criterion"])
+def test_replan_can_preserve_or_reopen_a_published_resolution(
+    planner, coordinator, jira, monkeypatch, tmp_path, change,
+):
+    store, _ = jira
+    control, parent = "RHCLOUD-101", "RHCLOUD-100"
+    del store["RHCLOUD-102"]
+    criterion = {
+        "id": "AC-3", "text": "Publish diagnostics", "origin": "explicit",
+        "status": "dropped", "dropped_by_human": True,
+    }
+    prior_question = {"id": "Q-1", "question": "Should diagnostics ship?", "criterion_id": "AC-3"}
+    open_question = {"id": "Q-2", "question": "Where should the guide live?"}
+    answer = {"question_id": "Q-1", "answer": "Drop diagnostics.", "comment_id": "598"}
+    resolution = {
+        "question_id": "Q-1", "criterion_id": "AC-3", "answer_comment_id": 598,
+        "decision": "dropped", "summary": "Drop diagnostics.",
+    }
+    retained_criterion = {**criterion, "id": "AC-4", "text": "Publish benchmarks"}
+    retained_question = {"id": "Q-3", "question": "Should benchmarks ship?", "criterion_id": "AC-4"}
+    retained_answer = {"question_id": "Q-3", "answer": "Drop benchmarks.", "comment_id": "599"}
+    retained_resolution = {
+        "question_id": "Q-3", "criterion_id": "AC-4", "answer_comment_id": "599",
+        "decision": "dropped", "summary": "Drop benchmarks.",
+    }
+    retained = {"resolution": retained_resolution, "answer": retained_answer}
+    state = {
+        "status": "published", "plan_version": 5, "request_comment_id": "504",
+        "published_comment_id": "600", "repository_review": None,
+        "plan": {"questions": [open_question], "question_resolutions": [resolution, retained_resolution]},
+        "validation_manifest": {
+            "prior_questions": [prior_question, retained_question], "answers": [answer, retained_answer],
+        },
+    }
+    monkeypatch.setattr(planner, "read_state", lambda *_args: {"data": state})
+    comments = store[control]["fields"]["comment"]["comments"]
+    bot = {"account_id": "jira-bot"}
+    human = {"account_id": "human"}
+
+    def receipt(comment_id, request_id):
+        return {"id": comment_id, "author": bot, "body": (
+            f"{coordinator.PLANNER_HEADING} for {parent}\n\n{coordinator.PLANNER_RECEIPT} {request_id}"
+        )}
+
+    comments.extend([
+        {"id": "598", "author": human, "body": "answer Q-1: Drop diagnostics."},
+        {"id": "599", "author": human, "body": "answer Q-3: Drop benchmarks."},
+        receipt("600", "504"),
+    ])
+    reply = {
+        "new-answer": "Drop diagnostics from this rollout only.",
+        "reopen": "Revisit diagnostics. What would it take to keep them?",
+    }.get(change)
+    if reply:
+        comments.append({"id": "601", "author": human, "body": f"answer Q-1: {reply}"})
+    comments.append({"id": "602", "author": human, "body": "/coord plan"})
+
+    builder = importlib.import_module("build_planner_context")
+    monkeypatch.setattr(builder, "read_project_docs", lambda *_args: ([], []))
+    monkeypatch.setattr(builder, "review_sources", lambda *_args: ([], [], []))
+    request = planner.current_request(control, "602", parent)
+    built = builder.build_context(request, tmp_path, load_jira_document=lambda _key: {})
+    manifest = planner.planner_validation_manifest(json.loads(Path(built["manifest"]).read_text()))
+    assert {item["id"] for item in manifest["prior_questions"]} == {"Q-1", "Q-2", "Q-3"}
+    carried = {"resolution": resolution, "answer": answer}
+    if reply:
+        assert manifest["carried_question_resolutions"] == [retained]
+        assert manifest["answers"] == [{"question_id": "Q-1", "answer": reply, "comment_id": "601"}]
+    else:
+        assert manifest["carried_question_resolutions"] == [carried, retained]
+        assert manifest["answers"] == []
+
+    plan = {
+        "schema_version": 1, "plan_version": 6, "epic_key": parent,
+        "input_snapshot_hash": request["ticket_snapshot_hash"],
+        "project_goal": "Agree the rollout", "technical_design": "Review the diagnostics scope",
+        "criteria": [criterion, retained_criterion], "tickets": [], "questions": [open_question],
+        "diff": [], "assumptions": [], "question_resolutions": [resolution, retained_resolution],
+    }
+    if change == "new-answer":
+        assert "Q-1 does not cite the current human answer" in planner.validate_plan(plan, manifest)
+        plan["question_resolutions"] = [
+            {**resolution, "answer_comment_id": "601", "summary": "Drop diagnostics from this rollout only."},
+            retained_resolution,
+        ]
+        assert planner.validate_plan(plan, manifest) == []
+    elif change in {"reopen", "removed-criterion"}:
+        plan["criteria"] = [retained_criterion]
+        if change == "removed-criterion":
+            assert "Q-1 must reopen because its prior criterion AC-3 is absent" in planner.validate_plan(plan, manifest)
+        plan["question_resolutions"] = [retained_resolution]
+        plan["questions"] = [open_question, {"id": "Q-1", "question": "Is diagnostics still in scope?"}]
+        assert planner.validate_plan(plan, manifest) == []
+    else:
+        assert planner.validate_plan(plan, manifest) == []
+        changed = {
+            **plan, "question_resolutions": [{**resolution, "summary": "A different decision."}, retained_resolution],
+        }
+        assert "Q-1 must preserve its previously cited human resolution" in planner.validate_plan(changed, manifest)
+        dropped = {**plan, "question_resolutions": [retained_resolution]}
+        assert "Q-1 must carry forward its previously cited human resolution" in planner.validate_plan(dropped, manifest)
+
+    published = {
+        "schema_version": 1, "task_key": control, "control_key": control, "parent_key": parent,
+        "request_comment_id": "602", "published_comment_id": "603", "status": "published", "plan_version": 6,
+        "input_snapshot_hash": request["ticket_snapshot_hash"], "ticket_snapshot": request["ticket_snapshot"],
+        "validation_manifest": manifest, "plan": plan, "repository_review": None,
+        "previous_repository_review": None, "pending_repository_review": None,
+    }
+    task_documents = importlib.import_module("planner_task_document_state")
+    assert task_documents.validate_state(published, control, parent) == published
+    state.update(published)
+    comments.extend([receipt("603", "602"), {"id": "604", "author": human, "body": "/coord plan"}])
+    following = planner.current_request(control, "604", parent)
+    assert following["answers"] == []
+    if change == "unchanged":
+        assert following["carried_question_resolutions"] == [carried, retained]
+    if change == "new-answer":
+        assert following["carried_question_resolutions"] == [
+            {"resolution": plan["question_resolutions"][0], "answer": manifest["answers"][0]},
+            retained,
+        ]
+    if change in {"reopen", "removed-criterion"}:
+        assert following["carried_question_resolutions"] == [retained]
+        assert any(item == {"id": "Q-1", "question": "Is diagnostics still in scope?"}
+                   for item in following["prior_questions"])

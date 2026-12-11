@@ -110,9 +110,54 @@
           }
         },
         "available_repositories": { "type": "array", "items": { "$ref": "#/$defs/text" }, "uniqueItems": true },
+        "delegated_implementations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["agent", "team_id", "label"],
+            "additionalProperties": false,
+            "properties": {
+              "agent": { "$ref": "#/$defs/text" },
+              "team_id": { "$ref": "#/$defs/text" },
+              "label": { "$ref": "#/$defs/text" }
+            }
+          }
+        },
         "context_available": { "type": "boolean" },
         "answers": { "type": "array", "items": { "type": "object" } },
-        "prior_questions": { "type": "array", "items": { "type": "object" } }
+        "prior_questions": { "type": "array", "items": { "type": "object" } },
+        "carried_question_resolutions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["resolution", "answer"],
+            "additionalProperties": false,
+            "properties": {
+              "resolution": {
+                "type": "object",
+                "required": ["question_id", "answer_comment_id"],
+                "properties": {
+                  "question_id": { "type": "string", "pattern": "^Q-[1-9][0-9]*$" },
+                  "answer_comment_id": {
+                    "anyOf": [
+                      { "type": "string", "pattern": "^[1-9][0-9]*$" },
+                      { "type": "integer", "minimum": 1 }
+                    ]
+                  }
+                }
+              },
+              "answer": {
+                "type": "object",
+                "required": ["question_id", "comment_id", "answer"],
+                "properties": {
+                  "question_id": { "type": "string", "pattern": "^Q-[1-9][0-9]*$" },
+                  "comment_id": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+                  "answer": { "$ref": "#/$defs/text" }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "repositoryTicket": {
@@ -186,6 +231,7 @@
           "properties": {
             "lane": { "enum": ["agent", "human"] },
             "repository": { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] },
+            "agent": { "$ref": "#/$defs/text" },
             "reason": { "$ref": "#/$defs/text" }
           },
           "if": { "properties": { "lane": { "const": "agent" } } },

@@ -380,10 +380,13 @@ def build_context(
     parent = request.get("parent") or {}
     tickets = request.get("implementation_tickets") or []
     answers = request.get("answers") or []
+    carried_resolutions = request.get("carried_question_resolutions") or []
     jira_brief_available = bool(str(parent.get("description") or "").strip())
     jira_tickets_available = bool(tickets)
     answer_context_available = bool(answers)
-    jira_context_available = jira_brief_available or jira_tickets_available or answer_context_available
+    jira_context_available = (
+        jira_brief_available or jira_tickets_available or answer_context_available or bool(carried_resolutions)
+    )
     external_context_available = bool(project_docs or repos or review_docs)
     context_available = jira_context_available or external_context_available
     if not context_available:
@@ -400,6 +403,8 @@ def build_context(
             available.append(f"{len(tickets)} existing direct Epic child ticket(s)")
         if answer_context_available:
             available.append(f"{len(answers)} human answer(s)")
+        if carried_resolutions:
+            available.append("previously confirmed decisions")
         warnings.append(
             "No external repository or project documentation context was loaded. Draft the "
             f"minimum plan supported by {', '.join(available)} and turn unresolved scope or "
@@ -420,9 +425,12 @@ def build_context(
         "previous_repository_review": request.get("previous_repository_review"),
         "team": request["team"],
         "agent_routes": request["agent_routes"],
+        **({"delegated_implementations": request["delegated_implementations"]}
+           if request.get("delegated_implementations") else {}),
         "focus": request["focus"],
         "prior_questions": request.get("prior_questions", []),
         "answers": request.get("answers", []),
+        **({"carried_question_resolutions": carried_resolutions} if carried_resolutions else {}),
         "request_id": request["request_id"],
         "project_documents": project_docs,
         "repo_checkouts": repos,

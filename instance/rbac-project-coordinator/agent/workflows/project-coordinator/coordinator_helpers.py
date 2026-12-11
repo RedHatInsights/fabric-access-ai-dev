@@ -17,15 +17,12 @@ from jira_mcp import jira_call
 from fabric_agent_catalog import CatalogError, load_catalog
 
 
-BOT_CATALOG_PATH = Path(__file__).resolve().parents[2] / "shared-agents.yaml"
-
-
 def load_bot_catalog() -> dict:
-    """Read the configured catalog, or the bundled catalog by default."""
+    """Read the configured shared catalog."""
     try:
-        return load_catalog(BOT_CATALOG_PATH)
+        return load_catalog()
     except CatalogError as error:
-        raise ValueError("Bot catalog is unavailable or invalid") from error
+        raise ValueError(f"Bot catalog is unavailable or invalid: {error}") from error
 
 
 def load_project_repos() -> dict:
@@ -309,6 +306,28 @@ def labels(issue: dict) -> list[str]:
 
 def is_plan_repo_label(label: str) -> bool:
     return label.startswith("repo:") and "/" not in label
+
+
+def delegated_implementations() -> dict[str, dict]:
+    """Read the repositories explicitly delegated to another team's agent."""
+    routes = {}
+    for repository, entry in load_project_repos().items():
+        route = entry.get("delegated_implementation") if isinstance(entry, dict) else None
+        if route is None:
+            continue
+        if not isinstance(route, dict) or any(
+            not isinstance(route.get(field), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", route[field])
+            for field in ("agent", "team_id", "label")
+        ):
+            raise ValueError(f"Invalid delegated implementation route for {repository}")
+        routes[repository] = route
+    return routes
+
+
+def delegated_implementation(issue: dict, team_field_id: str, routes: dict[str, dict]) -> dict:
+    repositories = {label[5:] for label in labels(issue) if is_plan_repo_label(label)}
+    route = routes.get(next(iter(repositories)), {}) if len(repositories) == 1 else {}
+    return route if route.get("team_id") == team_id(issue, team_field_id) else {}
 
 
 def implementation_children(siblings: list[dict], control: dict, field_id: str, control_label: str) -> list[dict]:
@@ -628,10 +647,12 @@ def ticket_plan_snapshot(
     implementation_label: str,
 ) -> dict[str, dict]:
     """Capture direct-child ticket fields that can change the approved plan."""
+    routes = delegated_implementations()
     snapshot = {}
     for issue in sorted(children, key=key_of):
         blockers, related = linked_issues(issue)
         issue_labels = labels(issue)
+        delegated_label = delegated_implementation(issue, team_field_id, routes).get("label")
         priority = value(issue, "priority") or {}
         issue_type = value(issue, "issuetype") or value(issue, "issue_type") or {}
         ticket = {
@@ -650,7 +671,7 @@ def ticket_plan_snapshot(
                 if not PHASE_RE.fullmatch(label)
                 and not label.startswith("repo:")
                 and not label.startswith("dev-bot-coordinator:")
-                and label not in {implementation_label, AGENT_READY_LABEL, HUMAN_READY_LABEL, NEEDS_INFO_LABEL}
+                and label not in {implementation_label, delegated_label, AGENT_READY_LABEL, HUMAN_READY_LABEL, NEEDS_INFO_LABEL}
             ),
             "blockers": sorted(blockers),
             "related": sorted(related),
@@ -968,6 +989,7 @@ def evaluate(
     repo_names: set[str],
     implementation_label: str,
     team_field_id: str | None = None,
+    delegated_routes: dict[str, dict] | None = None,
 ) -> dict:
     """Mechanical plan checks. The agent still judges requirement quality."""
     control_labels = labels(control)
@@ -989,8 +1011,13 @@ def evaluate(
 
     control_team_id = team_id(control, team_field_id) if team_field_id else ""
     tickets = [summarize_child(issue, team_field_id, control_team_id) for issue in children]
+    delegated_by_key = {
+        key_of(issue): delegated_implementation(issue, team_field_id, delegated_routes or {})
+        for issue in children if team_field_id
+    }
     for ticket, issue in zip(tickets, children):
-        ticket["implementation_labeled"] = implementation_label in labels(issue)
+        release_labels = {implementation_label, delegated_by_key.get(ticket["key"], {}).get("label")}
+        ticket["implementation_labeled"] = bool(release_labels.intersection(labels(issue)))
     by_key = {ticket["key"]: ticket for ticket in tickets}
     phases: dict[str, list[dict]] = defaultdict(list)
     for ticket in tickets:
@@ -1114,7 +1141,7 @@ def evaluate(
                 blockers.append(f"status {ticket['status']} is not not-started")
             if ticket["assignee"]:
                 blockers.append("ticket is not unassigned")
-            if team_field_id and ticket["team_id"] != control_team_id:
+            if team_field_id and ticket["team_id"] != control_team_id and not delegated_by_key.get(ticket["key"]):
                 if ticket["team_id"]:
                     blockers.append("ticket belongs to another Jira Team and must stay human-routed")
                 else:

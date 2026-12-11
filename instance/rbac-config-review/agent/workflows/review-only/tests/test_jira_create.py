@@ -71,7 +71,7 @@ class FakeJira:
 
 
 def set_env(monkeypatch, env):
-    monkeypatch.setattr(os, "environ", dict(env))
+    monkeypatch.setattr(os, "environ", {"AGENTS_CONFIG_PATH": os.environ["AGENTS_CONFIG_PATH"], **env})
 
 
 def marker_for(repo_key="insights-rbac", pr=42, finding_id="F1",

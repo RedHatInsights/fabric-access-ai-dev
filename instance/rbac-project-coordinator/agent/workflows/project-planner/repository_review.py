@@ -75,7 +75,7 @@ def render_team_suggestions(manifest: dict) -> str:
         ])
     if other_teams:
         lines.extend([
-            "Existing Team assignments are preserved; these tickets stay human-routed:",
+            "Existing Team assignments are preserved for these tickets. Agent handoff requires a configured route for the existing Team and repository.",
             *[f"- `{key}` · existing Team `{other_team_id}`" for key, other_team_id in sorted(other_teams)],
             "",
         ])

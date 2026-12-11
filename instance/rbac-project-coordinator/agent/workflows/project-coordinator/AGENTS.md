@@ -216,6 +216,12 @@ state loss.
    action applies `repo:<name>` and the configured implementation label. Do
    not assign tickets or change sprints. Report a per-ticket status, assignee,
    dependency, repository, or access blocker and continue with other tickets.
+   For a ticket with an approved owning-team route, the action matches the
+   live Jira Team and repository to the route and rechecks the shared catalog.
+   For Chrome this applies `repo:insights-chrome` and `hcc-ai-bot` for
+   `framework-config`. The owning Team handles PR review for its delegated
+   work. The Access Coordinator does not attach its review triggers to
+   Framework-owned Chrome PRs.
    With Fullsend selected for implementation, `handoff` uses the catalog's
    qualified repo label and posts `/fs-code` on the Jira ticket. Use the
    `agent` and `triggered` fields to report each result accurately.

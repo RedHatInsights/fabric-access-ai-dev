@@ -93,11 +93,26 @@ def test_gitlab_url_rejects_unsafe_or_ambiguous_locations(url):
         catalog.gitlab_location(url)
 
 
-def test_unavailable_gitlab_does_not_fall_back_to_bundled_catalog(tmp_path, monkeypatch):
+def test_unavailable_gitlab_catalog_fails_closed(monkeypatch):
     catalog._gitlab_content.cache_clear()
     monkeypatch.setenv("AGENTS_CONFIG_PATH", URL)
     monkeypatch.setattr(catalog, "_git", lambda *_args: (_ for _ in ()).throw(catalog.CatalogError("failed")))
-    bundled = tmp_path / "bundled.yaml"
-    bundled.write_text("agents: {}")
     with pytest.raises(catalog.CatalogError):
-        catalog.load_catalog(bundled)
+        catalog.load_catalog()
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_coordinator_and_review_require_explicit_catalog_path(value, monkeypatch, tmp_path):
+    import coordinator_helpers
+    import review_config
+
+    monkeypatch.chdir(tmp_path)
+    Path("shared-agents.yaml").write_text("agents: {}", encoding="utf-8")
+    if value is None:
+        monkeypatch.delenv("AGENTS_CONFIG_PATH")
+    else:
+        monkeypatch.setenv("AGENTS_CONFIG_PATH", value)
+    with pytest.raises(ValueError, match="AGENTS_CONFIG_PATH is required"):
+        coordinator_helpers.load_bot_catalog()
+    with pytest.raises(review_config.ReviewConfigError, match="AGENTS_CONFIG_PATH is required"):
+        review_config.bot_catalog()
