@@ -213,6 +213,12 @@ inferred after confirmation. Mark a criterion dropped only when the cited
 answer explicitly drops it. The validator also checks coverage after planned
 removals, repository-scoped module conflicts, typed file and directory
 overlaps, and question resolutions against Jira answer comments.
+Each `carried_question_resolutions` record contains a previously published
+resolution and its original answer. Copy the `resolution` unchanged while its
+criterion is still present. If the criterion is absent, reopen the same
+question ID without the obsolete criterion link. A fresh answer after the
+published plan appears in `answers` and replaces the carried decision. Use it
+to reconsider the question or leave it open when more information is needed.
 The deterministic validator rejects unknown ticket/dependency references,
 cycles, missing done criteria or routing, uncovered criteria, agent routing to
 a human-assigned ticket, and unordered tickets that touch the same module or

@@ -242,6 +242,25 @@ def recover_prepared_publication(
             "recovered": True, "task_document_revision": saved["revision"]}
 
 
+def carry_resolutions(plan: dict, inputs: dict, prior_questions: list[dict]) -> list[dict]:
+    """Keep the original evidence outside the current request's answer window."""
+    questions = {item["id"]: item for item in inputs.get("prior_questions", [])}
+    evidence = {
+        (item["question_id"], str(item["comment_id"])): item
+        for item in [
+            *(record["answer"] for record in inputs.get("carried_question_resolutions", [])),
+            *inputs.get("answers", []),
+        ]
+    }
+    carried = []
+    for resolution in plan.get("question_resolutions", []):
+        question_id = resolution["question_id"]
+        answer = evidence[(question_id, str(resolution["answer_comment_id"]))]
+        prior_questions.append(questions[question_id])
+        carried.append({"resolution": resolution, "answer": answer})
+    return carried
+
+
 def current_request(
     control_key: str,
     comment_id: str,
@@ -306,6 +325,7 @@ def current_request(
     previous_review = None
     prior_questions = []
     answers: dict[str, dict] = {}
+    carried_resolutions = []
     if saved_plan is not None:
         state = saved_plan["data"]
         if state["status"] in {"mapping", "prepared"}:
@@ -320,6 +340,7 @@ def current_request(
             saved_inputs = state["validation_manifest"]
             prior_questions = saved_inputs.get("prior_questions", [])
             answers = {answer["question_id"]: answer for answer in saved_inputs.get("answers", [])}
+            carried_resolutions = saved_inputs.get("carried_question_resolutions", [])
             if state["request_comment_id"] != comment_id:
                 previous_plan_index = next((
                     index for index, item in enumerate(items[:command_index])
@@ -356,6 +377,7 @@ def current_request(
     if previous_plan_index is not None:
         recorded_answers = {}
         earlier_question_ids = set()
+        previously_closed_ids: set[str] = set()
         if previous_plan:
             prior_questions = [
                 item for item in previous_plan.get("questions", [])
@@ -370,8 +392,15 @@ def current_request(
             earlier_question_ids = {
                 str(item["id"]) for item in earlier_inputs.get("prior_questions", []) if item.get("id")
             }
+            carried_resolutions = carry_resolutions(previous_plan, earlier_inputs, prior_questions)
+            previously_closed_ids = {
+                record["resolution"]["question_id"]
+                for record in [*carried_resolutions, *earlier_inputs.get("carried_question_resolutions", [])]
+            }
         prior_question_ids = {item["id"] for item in prior_questions}
-        missed_question_ids = (prior_question_ids & earlier_question_ids) - recorded_answers.keys()
+        missed_question_ids = (
+            (prior_question_ids & earlier_question_ids) - recorded_answers.keys() - previously_closed_ids
+        )
         recorded_comment_ids = set(recorded_answers.values())
         for index, answer_comment in enumerate(items[:command_index]):
             answer_id = str(answer_comment.get("id") or "")
@@ -389,6 +418,9 @@ def current_request(
             for answer in parsed:
                 if answer["question_id"] in question_ids:
                     answers[answer["question_id"]] = {**answer, "comment_id": answer_id}
+    carried_resolutions = [
+        record for record in carried_resolutions if record["resolution"]["question_id"] not in answers
+    ]
     parent_issue = get_issue(parent, fields="summary,description,labels,priority,issuetype,issuelinks")
     parent_context = issue_context(parent_issue, team_field_id)
     control_context = issue_context(control, team_field_id)
@@ -473,6 +505,7 @@ def current_request(
         "focus": focus,
         "prior_questions": prior_questions,
         "answers": [answers[key] for key in sorted(answers)],
+        **({"carried_question_resolutions": carried_resolutions} if carried_resolutions else {}),
         "docs_base": docs_base,
         "docs_glob": os.getenv("BOT_PLANNER_DOCS_GLOB", "").strip() or "*.md",
         "docs_allowed_repositories": sorted(docs_repos),
@@ -537,6 +570,8 @@ def planner_validation_manifest(manifest: dict) -> dict:
         "context_available": manifest.get("context_available", True),
         "answers": manifest.get("answers", []),
         "prior_questions": manifest.get("prior_questions", []),
+        **({"carried_question_resolutions": manifest["carried_question_resolutions"]}
+           if manifest.get("carried_question_resolutions") else {}),
     }
 
 
