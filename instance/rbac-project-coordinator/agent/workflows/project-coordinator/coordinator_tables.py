@@ -1,5 +1,6 @@
 """Build the Coordinator's on-demand Jira tables."""
 
+import json
 import re
 import textwrap
 
@@ -23,6 +24,14 @@ def table_cell(text: str) -> str:
     return re.sub(r"([\\|`*_\[\]<>])", r"\\\1", " ".join(text.split()))
 
 
+def jira_field_text(field: object) -> str:
+    text = comment_body({"body": field})
+    # ADF without readable text can fall back to JSON in the comment parser.
+    if isinstance(field, dict) and text.startswith("{") and text == json.dumps(field, sort_keys=True):
+        return ""
+    return text
+
+
 def ticket_key_order(ticket: dict) -> tuple[str, int]:
     project, _, number = key_of(ticket).rpartition("-")
     return project, int(number) if number.isdecimal() else 0
@@ -33,7 +42,7 @@ def ticket_table(tickets: list[dict]) -> str:
         return "The Epic has no direct work tickets."
     rows = ["| Ticket | Short description | Acceptance criteria |", "| --- | --- | --- |"]
     for ticket in sorted(tickets, key=ticket_key_order):
-        description = comment_body({"body": value(ticket, "description")}, fallback_to_json=False)
+        description = jira_field_text(value(ticket, "description"))
         overview, inline_criteria = [], []
         in_criteria = False
         for line in description.splitlines():
@@ -52,7 +61,7 @@ def ticket_table(tickets: list[dict]) -> str:
         short_description = " ".join(overview).strip() or str(value(ticket, "summary") or "")
         short_description = textwrap.shorten(short_description, width=220, placeholder="…") or "Not specified"
         criteria = [
-            comment_body({"body": field["value"]}, fallback_to_json=False) for field in acceptance_criteria_fields(ticket)
+            jira_field_text(field["value"]) for field in acceptance_criteria_fields(ticket)
         ]
         criteria.append("\n".join(inline_criteria))
         lines = dict.fromkeys(

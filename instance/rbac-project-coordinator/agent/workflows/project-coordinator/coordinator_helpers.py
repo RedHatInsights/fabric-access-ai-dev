@@ -354,7 +354,7 @@ def comments(issue: dict) -> list[dict]:
     return items
 
 
-def comment_body(comment: dict, *, fallback_to_json: bool = True) -> str:
+def comment_body(comment: dict) -> str:
     body = comment.get("body") or ""
     if isinstance(body, str):
         stripped = body.strip()
@@ -411,7 +411,7 @@ def comment_body(comment: dict, *, fallback_to_json: bool = True) -> str:
 
     collect(body)
     flattened = "".join(parts).strip()
-    return json.dumps(body, sort_keys=True) if not flattened and fallback_to_json else flattened
+    return flattened if flattened else json.dumps(body, sort_keys=True)
 
 
 def is_own_comment(comment: dict) -> bool:
