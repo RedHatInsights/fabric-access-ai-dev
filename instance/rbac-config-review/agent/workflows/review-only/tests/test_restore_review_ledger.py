@@ -388,7 +388,12 @@ def test_full_review_bundle_rejects_stale_risk():
     ("verify", "pending_json", "Could not read pending publication state JSON: JSONDecodeError: Expecting property name"),
     ("verify", "bad_count", "needs a non-negative update_count"),
     ("verify", "bad_operation", "operation must be review or verify"),
+    ("verify", "repo_mismatch", "Task key does not match the pending publication repository and PR"),
+    ("verify", "pr_mismatch", "Task key does not match the pending publication repository and PR"),
+    ("verify", "task_key_mismatch", "Task key does not match the pending publication repository and PR"),
     ("verify", "mismatched_scope", "does not match the dispatched revision and operation"),
+    ("verify", "base_mismatch", "does not match the dispatched revision and operation"),
+    ("verify", "pending_not_object", "Pending publication state must be a JSON object"),
     ("verify", "links_json", "Could not read finding comment links JSON: JSONDecodeError: Expecting property name"),
     ("verify", "links_shape", "Finding comment links must map finding IDs to GitHub URLs"),
     ("verify", "transient", "could not list review task documents"),
@@ -428,8 +433,11 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     if fault == "size":
         monkeypatch.setattr(pending_publication, "MAX_ARTIFACT_BYTES", 1)
     state_file = write("pending-state.json", {
-        "repo": REPO, "pr": PR, "operation": [] if fault == "bad_operation" else operation,
-        "head_sha": OLD if fault == "mismatched_scope" else HEAD, "base_sha": BASE,
+        "repo": "org/other" if fault == "repo_mismatch" else REPO,
+        "pr": PR + 1 if fault == "pr_mismatch" else PR,
+        "operation": [] if fault == "bad_operation" else operation,
+        "head_sha": OLD if fault == "mismatched_scope" else HEAD,
+        "base_sha": OLD if fault == "base_mismatch" else BASE,
         "update_count": -1 if fault == "bad_count" else count,
         "publication_json_path": str(publication),
         "ledger_path": str(write("ledger.json", findings)),
@@ -438,8 +446,12 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     })
     if fault == "pending_json":
         state_file.write_text("{")
+    elif fault == "pending_not_object":
+        state_file.write_text("[]")
+    if fault == "task_key_mismatch":
+        task["external_key"] = "review-only:github:org/other#8"
     argv = [
-        "persist_pending_publication.py", "--task-key", TASK, "--publication", str(publication),
+        "persist_pending_publication.py", "--task-key", task["external_key"], "--publication", str(publication),
         "--pending-state", str(state_file), "--head-sha", HEAD, "--base-sha", BASE,
         "--operation", operation,
     ]
@@ -471,14 +483,21 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     assert document["revision"] == 1
 
 
-@pytest.mark.parametrize("malformed", [False, True], ids=["legacy", "dispatched"])
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("legacy", "the task is no longer working on this revision"),
+    ("dispatched", "the task is no longer working on this revision"),
+    ("inactive-verification", "the task no longer has an active verification"),
+])
 def test_publication_failure_reports_why_no_blocker_was_recorded(
-    runner, tmp_path, monkeypatch, capsys, malformed,
+    runner, tmp_path, monkeypatch, capsys, mode, reason,
 ):
     task, _, _, _, _, _ = runner
-    task["metadata"].update(pending_publication=None, active_head_sha=OLD, active_base_sha=BASE)
+    task["metadata"].update(
+        pending_publication=None, active_base_sha=BASE,
+        active_head_sha=HEAD if mode == "inactive-verification" else OLD,
+    )
     state_file = tmp_path / "pending-state.json"
-    state_file.write_text("{" if malformed else json.dumps({
+    state_file.write_text("{" if mode != "legacy" else json.dumps({
         "repo": REPO, "pr": PR, "operation": "verify", "head_sha": HEAD, "base_sha": BASE,
         "publication_json_path": "wrong.json",
     }))
@@ -486,12 +505,13 @@ def test_publication_failure_reports_why_no_blocker_was_recorded(
         "persist_pending_publication.py", "--task-key", TASK, "--publication", "publication.json",
         "--pending-state", str(state_file),
     ]
-    if malformed:
+    if mode != "legacy":
         argv.extend(["--head-sha", HEAD, "--base-sha", BASE, "--operation", "verify"])
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as failure:
         pending_publication.main()
-    assert "the task is no longer working on this revision" in capsys.readouterr().err
+    assert failure.value.code == 1
+    assert f"Publication blocker was not recorded: {reason}." in capsys.readouterr().err.splitlines()
     assert "publication_blocker" not in task["metadata"]
 
 
