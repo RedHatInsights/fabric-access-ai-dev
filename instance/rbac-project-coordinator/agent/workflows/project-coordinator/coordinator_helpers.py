@@ -17,15 +17,12 @@ from jira_mcp import jira_call
 from fabric_agent_catalog import CatalogError, load_catalog
 
 
-BOT_CATALOG_PATH = Path(__file__).resolve().parents[2] / "shared-agents.yaml"
-
-
 def load_bot_catalog() -> dict:
-    """Read the configured catalog, or the bundled catalog by default."""
+    """Read the configured shared catalog."""
     try:
-        return load_catalog(BOT_CATALOG_PATH)
+        return load_catalog()
     except CatalogError as error:
-        raise ValueError("Bot catalog is unavailable or invalid") from error
+        raise ValueError(f"Bot catalog is unavailable or invalid: {error}") from error
 
 
 def load_project_repos() -> dict:

@@ -21,7 +21,7 @@ preflights:
   - id: fabric-project-state
     with:
       controlLabel: dev-bot-coordinator
-      # Keep this aligned with teams.console_access.jira_team_field_id in shared-agents.yaml.
+      # Keep this aligned with teams.console_access.jira_team_field_id in AGENTS_CONFIG_PATH.
       teamFieldId: customfield_10001
       # Preflight parameters must match the catalog until the dispatcher can
       # resolve them directly from it.

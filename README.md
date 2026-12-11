@@ -21,7 +21,7 @@ fabric-access-ai-dev/
 │   │       └── personas/
 │   ├── rbac-config-konflux/      # Konflux PR-squash instance
 │   ├── rbac-project-coordinator/ # Jira coordinator with an independent planner workflow
-│   │   └── agent/shared-agents.yaml   # Runtime catalog of bot triggers and repo scope
+│   │   └── agent/instance.yaml       # Receives AGENTS_CONFIG_PATH
 │   ├── rbac-config-pr-label/     # GitHub PR-label instance (label: dev-bot)
 │   │   └── agent/
 │   │       ├── instance.yaml        # workflow: ./workflows/pr-label
@@ -105,9 +105,8 @@ such as `https://example.invalid/group/project/-/blob/main/path/shared-agents.ya
 GitLab `/-/blob/` and `/-/raw/` URLs use the authenticated Git transport;
 URL-encode slashes in branch names. The dispatcher delivers this value from the
 `fabric-access-rehor` tier-2 secret to the coordinator and review sandboxes.
-If unset or empty, the bundled
-`instance/rbac-project-coordinator/agent/shared-agents.yaml` is used; a configured
-catalog that cannot be read stops the workflow.
+The coordinator requires a readable catalog at `AGENTS_CONFIG_PATH`. Jira
+follow-ups from the review bot also require that catalog.
 The dispatcher's coordinator preflight still requires literal `project`,
 `teamFieldId`, and `implementationLabel` parameters in
 `instance/rbac-project-coordinator/agent/instance.yaml`; keep them aligned with
@@ -117,9 +116,7 @@ requires both the agent's trigger label and a matching configured repository
 label, such as `repo:insights-rbac`. A `needs-investigation` ticket can start
 an investigation before the repository is known. The coordinator applies both
 labels when it dispatches an approved implementation ticket.
-The configured catalog is the source of truth; the copy under `instance/` is
-bundled into the Fabric bot image. Repository scope is per bot,
-and the current implementation bot uses one repository label for each of its
+Repository scope is per bot, and the current implementation bot uses one repository label for each of its
 seven configured target repositories. Team values no longer come from
 `BOT_TEAM_FIELD_ID`, `FABRIC_TEAM_FIELD_ID`, `BOT_TEAM_ID`, or the
 `BOT_JIRA_TEAM_ID_*`, `FABRIC_JIRA_TEAM_ID_*`, `BOT_JIRA_TEAM_NAME_*`, and

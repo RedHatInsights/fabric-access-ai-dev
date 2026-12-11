@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { parse } from "../../../../../dev-bot/node_modules/yaml/dist/index.js";
 import { discoverAgentProfiles } from "../../../../../dev-bot/packages/agent-dispatcher/dist/agent-profiles.js";
 import { containsSecretTemplate } from "../../../../../dev-bot/packages/agent-dispatcher/dist/secret-rendering.js";
 import { validateConfig, validateResolvedParams } from "../../../../../dev-bot/packages/preflights/dist/index.js";
@@ -12,7 +11,7 @@ test("coordinator preflight declares current catalog settings without project se
   const profiles = await discoverAgentProfiles(fileURLToPath(new URL("../../../../../", import.meta.url)));
   const coordinator = profiles.find((profile) => profile.name === "rbac-project-coordinator");
   const entry = coordinator.preflights.find((item) => item.id === "fabric-project-state");
-  const catalog = parse(await readFile(new URL("../../../../rbac-project-coordinator/agent/shared-agents.yaml", import.meta.url), "utf8"));
+  const catalog = JSON.parse(await readFile(new URL("../../../../../tests/fixtures/fabric-agent-catalog.json", import.meta.url), "utf8"));
   const coordinatorAgent = catalog.agents["rbac-project-coordinator"];
   const team = catalog.teams[coordinatorAgent.teams[0]];
   const implementation = catalog.agents["rbac-config"];

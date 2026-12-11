@@ -837,9 +837,8 @@ def test_cli_build_rejects_wrong_argument_shapes(planner, jira, monkeypatch, cap
     assert "parent changed after preflight" in capsys.readouterr().err
 
 
-def test_planner_validates_the_framework_route_for_the_existing_jira_team(planner, jira, monkeypatch):
+def test_planner_validates_the_framework_route_for_the_existing_jira_team(planner, jira):
     store, _ = jira
-    monkeypatch.delenv("AGENTS_CONFIG_PATH", raising=False)
     chrome = store["RHCLOUD-102"]
     chrome["fields"][TEAM_FIELD] = {"id": "ae9633ff-0523-49b5-b99b-16342fc5a327"}
     chrome["fields"]["labels"] = ["repo:insights-chrome"]
