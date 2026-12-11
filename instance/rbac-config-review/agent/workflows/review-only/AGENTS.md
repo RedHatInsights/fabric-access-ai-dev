@@ -862,8 +862,8 @@ retryable.
    fails, preserve the exact error and leave the task in progress. If the
    helper recorded a `publication_blocker`, a fresh approved
    `/review-bot re-review` can restart that revision. If an unexpected
-   terminal finding edit occurs twice for the same finding and ledger revision,
-   the helper records the same blocker. Re-read the PR head and base
+   terminal finding edit occurs twice on the same revision, the helper
+   records the same blocker. Re-read the PR head and base
    SHAs immediately before posting. If either
    changed, save progress and stop; preflight will select the new pair next
    cycle.

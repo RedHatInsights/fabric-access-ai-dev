@@ -490,8 +490,10 @@ def test_publication_failure_reports_why_no_blocker_was_recorded(
     assert "publication_blocker" not in task["metadata"]
 
 
-@pytest.mark.parametrize("repair", [False, True], ids=["repeat", "successful-save"])
-def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, repair):
+@pytest.mark.parametrize("second_attempt", [
+    "different-finding", "successful-save", "head_sha", "base_sha", "document_revision",
+])
+def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, second_attempt):
     task, document, _, _, calls, _ = runner
     task["metadata"].update(
         pending_publication=None, active_head_sha=HEAD, active_base_sha=BASE,
@@ -506,42 +508,57 @@ def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, repair
         return path
 
     ledger = write("ledger.json", [working_finding(), terminal[1]])
-    state = write("pending-state.json", {
+    state = {
         "repo": REPO, "pr": PR, "operation": "verify", "head_sha": HEAD, "base_sha": BASE,
         "update_count": 2, "ledger_path": str(ledger),
         "publication_json_path": str(write("publication.json", {"body": body()})),
         "inline_comments_path": str(write("inline-comments.json", [])),
         "risk_assessment_path": str(write("risk-assessment.json", risk_assessment())),
-    })
+    }
+    state_file = write("pending-state.json", state)
     monkeypatch.setattr(sys, "argv", [
         "persist_pending_publication.py", "--task-key", TASK,
-        "--publication", str(tmp_path / "publication.json"), "--pending-state", str(state),
+        "--publication", state["publication_json_path"], "--pending-state", str(state_file),
     ])
     counter = pending_publication.TERMINAL_EDIT_KEY
     with pytest.raises(SystemExit) as failure:
         pending_publication.main()
     assert failure.value.code == 1
-    assert "terminal finding edit 1/2" in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    assert "Terminal finding F1 changed unexpectedly" in stderr
+    assert "terminal finding edit 1/2" in stderr
     assert task["metadata"][counter]["attempts"] == 1
     assert task["metadata"].get("publication_blocker") is None
 
-    if repair:
+    if second_attempt == "successful-save":
         write("ledger.json", terminal)
         pending_publication.main()
         assert json.loads(capsys.readouterr().out)["persisted"] is True
         assert task["metadata"][counter] is None
         return
 
-    write("ledger.json", [terminal[0], {**working_finding(), "id": "F2"}])
-    with pytest.raises(SystemExit):
-        pending_publication.main()
-    assert "terminal finding edit 1/2" in capsys.readouterr().err
-    assert task["metadata"][counter]["fingerprint"]["finding_id"] == "F2"
-    assert task["metadata"].get("publication_blocker") is None
+    if second_attempt == "different-finding":
+        write("ledger.json", [terminal[0], {**working_finding(), "id": "F2"}])
+    elif second_attempt in {"head_sha", "base_sha"}:
+        state[second_attempt] = task["metadata"][f"active_{second_attempt}"] = OLD
+        write("pending-state.json", state)
+        write("publication.json", {"body": body(head=state["head_sha"], base=state["base_sha"])})
+    else:
+        document["revision"] += 1
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as failure:
         pending_publication.main()
+    assert failure.value.code == 1
     stderr = capsys.readouterr().err
+    assert "task_document_update" not in [tool for tool, _ in calls]
+    assert task["metadata"]["pending_publication"] is None
+    if second_attempt != "different-finding":
+        assert "Terminal finding F1 changed unexpectedly" in stderr
+        assert "terminal finding edit 1/2" in stderr
+        assert task["metadata"][counter]["attempts"] == 1
+        assert task["metadata"].get("publication_blocker") is None
+        return
+
     assert "Terminal finding F2 changed unexpectedly" in stderr
     assert "2 matching failures" in stderr
     assert "Use a new /review-bot re-review request" in stderr
@@ -549,8 +566,6 @@ def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, repair
     assert blocker["reason"] == "validation"
     assert (blocker["head_sha"], blocker["base_sha"], blocker["operation"]) == (HEAD, BASE, "verify")
     assert task["metadata"][counter] is None
-    assert "task_document_update" not in [tool for tool, _ in calls]
-    assert task["metadata"]["pending_publication"] is None
 
 
 @pytest.mark.parametrize("operation", ["review", "verify"])
