@@ -22,13 +22,17 @@ class TaskDocumentError(RuntimeError):
     """Task document is missing, invalid, or could not be safely persisted."""
 
 
+class TaskDocumentValidationError(TaskDocumentError):
+    """Review state failed schema or ledger validation."""
+
+
 def validate_state(value: object, task_key: str, repo: str, pr: int) -> dict:
     try:
         from jsonschema import Draft202012Validator
     except ImportError as exc:
         raise TaskDocumentError("JSON Schema validator is unavailable; review state was not stored") from exc
     if not isinstance(value, dict):
-        raise TaskDocumentError("Review task state must be a JSON object")
+        raise TaskDocumentValidationError("Review task state must be a JSON object")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     errors = sorted(Draft202012Validator(schema).iter_errors(value), key=lambda err: list(err.absolute_path))
     if errors:
@@ -41,36 +45,36 @@ def validate_state(value: object, task_key: str, repo: str, pr: int) -> dict:
             properties = first.schema.get("properties", {})
             if properties:
                 message += f" Allowed fields are {', '.join(sorted(properties))}."
-        raise TaskDocumentError(message)
+        raise TaskDocumentValidationError(message)
     if value.get("task_key") != task_key or task_key != f"review-only:github:{repo}#{pr}":
-        raise TaskDocumentError("Review task state identity does not match the selected GitHub PR task")
+        raise TaskDocumentValidationError("Review task state identity does not match the selected GitHub PR task")
     normalized = public_ledger(value.get("findings"))
     if normalized != value.get("findings"):
-        raise TaskDocumentError("Review task state findings are not in canonical public-ledger form")
+        raise TaskDocumentValidationError("Review task state findings are not in canonical public-ledger form")
     for prefix in ("F", "C"):
         ids = [finding["id"] for finding in normalized if finding["id"].startswith(prefix)]
         expected_ids = [f"{prefix}{index}" for index in range(1, len(ids) + 1)]
         if ids != expected_ids:
-            raise TaskDocumentError(f"Review {prefix} IDs must be contiguous and ordered")
+            raise TaskDocumentValidationError(f"Review {prefix} IDs must be contiguous and ordered")
     for index, finding in enumerate(normalized):
         location = finding.get("location")
         if location is not None:
             path = location["file"]
             if path.startswith(("/", "\\")) or "\\" in path or any(part in {"", ".", ".."} for part in path.split("/")):
-                raise TaskDocumentError(f"Review finding F{index + 1} has an unsafe repository path")
+                raise TaskDocumentValidationError(f"Review finding F{index + 1} has an unsafe repository path")
         for reference in finding.get("refs", []):
             if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", reference["repo"]):
-                raise TaskDocumentError(f"Review finding F{index + 1} has an invalid repository reference")
+                raise TaskDocumentValidationError(f"Review finding F{index + 1} has an invalid repository reference")
     risk = value.get("risk_assessment")
     if risk is not None:
         stale = risk.get("head_sha") != value.get("head_sha") or risk.get("base_sha") != value.get("base_sha")
         if risk.get("stale") is not stale:
-            raise TaskDocumentError("Risk assessment stale flag does not match its stored revisions")
+            raise TaskDocumentValidationError("Risk assessment stale flag does not match its stored revisions")
         if len(risk.get("evidence_files", [])) != len(set(risk.get("evidence_files", []))):
-            raise TaskDocumentError("Risk assessment evidence files must be unique")
+            raise TaskDocumentValidationError("Risk assessment evidence files must be unique")
         for path in risk.get("evidence_files", []):
             if path.startswith(("/", "\\")) or "\\" in path or any(part in {"", ".", ".."} for part in path.split("/")):
-                raise TaskDocumentError("Risk assessment evidence file must be a safe relative repository path")
+                raise TaskDocumentValidationError("Risk assessment evidence file must be a safe relative repository path")
         ensure_public_content(json.dumps(risk, ensure_ascii=False), "Stored risk assessment")
     return value
 
@@ -107,15 +111,18 @@ def read_state(task_key: str, repo: str, pr: int) -> dict | None:
         cleanup()
 
 
-def store_state(task_key: str, repo: str, pr: int, state: object) -> dict:
+def store_state(task_key: str, repo: str, pr: int, state: object, *,
+                verification: bool = False) -> dict:
     state = validate_state(state, task_key, repo, pr)
     memory_call, cleanup = resolve_memory_tools()
     try:
         _task, documents = _task_documents(task_key, "github", memory_call)
         current_meta = next((doc for doc in documents if doc.get("name") == DOC_NAME), None)
         if current_meta is None:
+            if verification:
+                raise TaskDocumentValidationError("Verification requires an existing review task document")
             if state["update_count"] != 0:
-                raise TaskDocumentError("A new review task document must start at update_count 0")
+                raise TaskDocumentValidationError("A new review task document must start at update_count 0")
             saved = memory_call("task_document_create", {
                 "external_key": task_key, "name": DOC_NAME, "source_type": "github", "data": state,
             })
@@ -127,19 +134,34 @@ def store_state(task_key: str, repo: str, pr: int, state: object) -> dict:
                 raise TaskDocumentError("Existing review task document cannot be read safely")
             previous = validate_state(current["data"], task_key, repo, pr)
             if state["update_count"] < previous["update_count"]:
-                raise TaskDocumentError("Review task document update_count cannot move backwards")
+                raise TaskDocumentValidationError("Review task document update_count cannot move backwards")
             if state["update_count"] > previous["update_count"] + 1:
-                raise TaskDocumentError("Review task document update_count cannot skip a review cycle")
-            if state["update_count"] == previous["update_count"] and previous != state:
-                raise TaskDocumentError("Review task document cannot change at the same update_count")
+                raise TaskDocumentValidationError("Review task document update_count cannot skip a review cycle")
+            same_count = state["update_count"] == previous["update_count"]
+            if verification and not same_count:
+                raise TaskDocumentValidationError("Verification must keep the current review update_count")
+            if not verification and same_count and previous != state:
+                raise TaskDocumentValidationError("Review task document cannot change at the same update_count")
             old_findings = {finding["id"]: finding for finding in previous["findings"]}
             new_findings = {finding["id"]: finding for finding in state["findings"]}
             if not old_findings.keys() <= new_findings.keys():
-                raise TaskDocumentError("Review task document cannot remove previously recorded findings")
+                raise TaskDocumentValidationError("Review task document cannot remove previously recorded findings")
+            if verification:
+                if any(key.startswith("F") for key in new_findings.keys() - old_findings.keys()):
+                    raise TaskDocumentValidationError("Verification cannot add new code findings")
+                prior_risk = previous["risk_assessment"]
+                if prior_risk is not None:
+                    prior_risk = {
+                        **prior_risk,
+                        "stale": prior_risk["head_sha"] != state["head_sha"]
+                        or prior_risk["base_sha"] != state["base_sha"],
+                    }
+                if state["risk_assessment"] != prior_risk:
+                    raise TaskDocumentValidationError("Verification must preserve the prior risk assessment")
             for finding_id, old in old_findings.items():
                 new = new_findings[finding_id]
                 if old["status"] in {"addressed", "rejected"} and new != old:
-                    raise TaskDocumentError(f"Terminal finding {finding_id} cannot be changed or reopened")
+                    raise TaskDocumentValidationError(f"Terminal finding {finding_id} cannot be changed or reopened")
             if previous == state:
                 return {"stored": True, "id": current.get("id"), "revision": current.get("revision"), "unchanged": True}
             saved = memory_call("task_document_update", {

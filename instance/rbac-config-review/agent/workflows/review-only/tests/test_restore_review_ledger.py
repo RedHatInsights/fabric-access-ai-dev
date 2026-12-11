@@ -12,7 +12,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from publication_artifacts import digest  # noqa: E402
+from publication_artifacts import ArtifactError, digest, validate_bundle  # noqa: E402
+from review_ledger import public_ledger  # noqa: E402
 import persist_pending_publication as pending_publication  # noqa: E402
 import restore_review_ledger as restore  # noqa: E402
 import task_document_state as task_state  # noqa: E402
@@ -129,11 +130,20 @@ def runner(monkeypatch, tmp_path):
             return [] if task.get("missing_document") else [{"name": "review-ledger-v1"}]
         if tool == "task_document_get":
             return document
+        if tool == "task_document_update":
+            assert arguments["expected_id"] == document["id"]
+            assert arguments["expected_revision"] == document["revision"]
+            document.update(data=arguments["data"], revision=document["revision"] + 1)
+            return document
+        if tool == "task_update":
+            task["metadata"].update(arguments["metadata"])
+            return task
         raise AssertionError(tool)
 
     cleanup = Mock()
     monkeypatch.setattr(restore, "resolve_memory_tools", lambda: (memory_call, cleanup))
     monkeypatch.setattr(task_state, "resolve_memory_tools", lambda: (memory_call, cleanup))
+    monkeypatch.setattr(pending_publication, "resolve_memory_tools", lambda: (memory_call, cleanup))
     monkeypatch.setattr(subprocess, "run", gh)
     monkeypatch.setenv("GH_USER_NAME", "Review-Bot")
     monkeypatch.setenv("BOT_INSTANCE_ID", "review-instance")
@@ -305,6 +315,105 @@ def test_restores_validated_body_for_pending_retry(runner, capsys):
     assert json.loads(Path(artifacts["risk_assessment"]).read_text()) == risk_assessment()
     assert Path(output["pending_state_path"]).is_file()
     assert f"{REVIEW_ENDPOINT}/comments" in [command[2] for command in commands]
+
+
+def test_verification_persists_and_restores_stale_prior_risk(runner, tmp_path, monkeypatch, capsys):
+    task, document, _, _, _, _ = runner
+    prior_risk = risk_assessment(head=OLD)
+    original_finding = working_finding()
+    document["data"].update(
+        head_sha=OLD, findings=public_ledger([original_finding]),
+        risk_assessment={**prior_risk, "stale": False},
+    )
+    task["metadata"].update(
+        pending_publication=None,
+        active_head_sha=HEAD,
+        active_base_sha=BASE,
+        pending_verification={"head_sha": HEAD, "base_sha": BASE, "command_ids": [23]},
+    )
+
+    def write(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value))
+        return path
+
+    risk_path = write("risk-assessment.json", {**prior_risk, "stale": False})
+    publication = write("publication.json", {"body": body()})
+    verified_finding = {**original_finding, "status": "addressed"}
+    state_file = write("pending-state.json", {
+        "repo": REPO, "pr": PR, "head_sha": HEAD, "base_sha": BASE,
+        "operation": "verify", "update_count": 2, "verification_command_ids": [23],
+        "publication_json_path": str(publication),
+        "ledger_path": str(write("ledger.json", [verified_finding])),
+        "inline_comments_path": str(write("inline-comments.json", [])),
+        "risk_assessment_path": str(risk_path),
+    })
+    monkeypatch.setattr(sys, "argv", [
+        "persist_pending_publication.py", "--task-key", TASK, "--publication", str(publication),
+        "--pending-state", str(state_file),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        pending_publication.main()
+    assert exc.value.code == 1
+    error = capsys.readouterr().err
+    assert "Prior verification risk assessment must be marked stale" in error
+    assert "Use a new /review-bot re-review request" in error
+    blocker = task["metadata"]["publication_blocker"]
+    assert blocker["failed_at"]
+    assert {k: v for k, v in blocker.items() if k != "failed_at"} == {
+        "head_sha": HEAD, "base_sha": BASE, "operation": "verify", "reason": "validation",
+    }
+    assert task["metadata"]["pending_publication"] is None
+    assert document["revision"] == 1
+
+    write("risk-assessment.json", {**prior_risk, "stale": True})
+    result = pending_publication.persist(TASK, publication, state_file)
+    assert result["task_document_revision"] == 2
+    assert document["data"]["update_count"] == 2
+    assert document["data"]["findings"][0]["status"] == "addressed"
+    assert document["data"]["risk_assessment"] == {**prior_risk, "stale": True}
+    assert task["metadata"]["publication_blocker"] is None
+
+    restored = restore.restore(REPO, PR, HEAD, BASE, REVIEW, TASK, use_pending=True)
+    assert restored["source"] == "pending"
+    assert json.loads(Path(restored["risk_assessment_path"]).read_text()) == document["data"]["risk_assessment"]
+    assert json.loads(Path(restored["ledger_path"]).read_text()) == document["data"]["findings"]
+
+
+def test_full_review_bundle_rejects_stale_risk():
+    bundle = artifact_bundle()
+    risk = {**risk_assessment(head=OLD), "stale": True}
+    bundle["artifacts"]["risk_assessment"] = risk
+    bundle["sha256"]["risk_assessment"] = digest(risk)
+    with pytest.raises(ArtifactError, match="Full review risk assessment must match"):
+        validate_bundle(bundle, REPO, PR, HEAD, BASE)
+
+
+def test_full_review_task_document_validation_failure_records_blocker(runner, tmp_path, monkeypatch):
+    task, _, _, _, _, _ = runner
+    task["metadata"].update(pending_publication=None, active_head_sha=HEAD, active_base_sha=BASE)
+    state_file = tmp_path / "pending-state.json"
+    state_file.write_text(json.dumps({
+        "repo": REPO, "pr": PR, "operation": "review", "head_sha": HEAD, "base_sha": BASE,
+    }))
+    monkeypatch.setattr(sys, "argv", [
+        "persist_pending_publication.py", "--task-key", TASK, "--publication", "publication.json",
+        "--pending-state", str(state_file),
+    ])
+    monkeypatch.setattr(pending_publication, "persist", Mock(
+        side_effect=task_state.TaskDocumentValidationError("Review task document schema rejected"),
+    ))
+    with pytest.raises(SystemExit):
+        pending_publication.main()
+    assert task["metadata"]["publication_blocker"]["operation"] == "review"
+
+    task["metadata"].pop("publication_blocker")
+    monkeypatch.setattr(pending_publication, "persist", Mock(
+        side_effect=task_state.TaskDocumentError("Bot Memory could not list review task documents"),
+    ))
+    with pytest.raises(SystemExit):
+        pending_publication.main()
+    assert "publication_blocker" not in task["metadata"]
 
 
 @pytest.mark.parametrize("failure", ["wrong-task", "paused", "wrong-id", "wrong-author", "base-changed",

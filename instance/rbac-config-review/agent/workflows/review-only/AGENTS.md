@@ -34,6 +34,9 @@ with its listed arguments; do not change the working directory to the profile.
   in_progress for a new head/base pair or an authorized re-review request.
   Set `active_head_sha` and `active_base_sha` to the preflight pair and persist
   all supplied authorization fields. Do not claim another instance's task.
+  Clear any superseded `pending_verification` when starting an authorized
+  full review. Leave `publication_blocker` for the persistence helper to clear
+  when the new publication has been saved.
 - Before setting an existing task to `in_progress`, verify its current status
   with `task_get`. If it is `paused`, stop without changing the task or
   starting model work.
@@ -331,7 +334,10 @@ organization member on an existing, unpaused review task.
    ```
 
    The script reads the prepared body, calls Bot Memory `task_update`, then
-   reads the task back and checks the exact body and SHAs. Publish the status
+   reads the task back and checks the exact body and SHAs. A validation failure
+   before publication is saved records a revision-scoped `publication_blocker`.
+   Preserve the error and tell the operator that a fresh `/review-bot re-review`
+   with the normal approval can restart the same revision. Publish the status
    review in place using its existing `review_id`. Only after GitHub confirms
    that update, resolve inline threads for entries whose ledger status is
    `addressed` or whose `rejected` status records an explicit human decision:
@@ -848,10 +854,10 @@ retryable.
    The script reads `publication.json` and the listed artifacts directly,
    stores their validated JSON and digests with the exact body through Bot
    Memory `task_update`, and verifies the saved bundle and SHAs using
-   `task_get`; do not copy artifact contents through the model. Do not replace this state
-   with `publication_blocker` or stop after `--prepare-only`. If the script
-   returns an actual error, preserve its exact response and leave the task
-   retryable. Leave the task in progress. Re-read the PR head and base
+   `task_get`; do not copy artifact contents through the model. If the script
+   fails, preserve the exact error and leave the task in progress. If the
+   helper recorded a `publication_blocker`, a fresh approved
+   `/review-bot re-review` can restart that revision. Re-read the PR head and base
    SHAs immediately before posting. If either
    changed, save progress and stop; preflight will select the new pair next
    cycle.

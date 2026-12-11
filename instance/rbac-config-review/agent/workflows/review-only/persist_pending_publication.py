@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import re
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from memory_tools import resolve_memory_tools
@@ -19,10 +21,10 @@ from publication_artifacts import (
     collect_cycle_artifacts,
     digest,
 )
-from public_comment_safety import ensure_public_content
+from public_comment_safety import PublicContentError, ensure_public_content
 from publication_artifacts import ArtifactError, validate_bundle
-from review_ledger import append_to_body
-from task_document_state import store_state
+from review_ledger import LedgerError, append_to_body
+from task_document_state import TaskDocumentValidationError, store_state
 
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -33,6 +35,59 @@ def load_json(path: Path, description: str) -> object:
         return json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Could not read {description}: {exc}") from exc
+
+
+def record_publication_blocker(task_key: str, state_path: Path) -> bool:
+    state = load_json(state_path, "pending publication state")
+    if not isinstance(state, dict) or state.get("operation") not in ("review", "verify"):
+        return False
+    head, base = state.get("head_sha"), state.get("base_sha")
+    if (not isinstance(head, str) or not SHA_RE.fullmatch(head)
+            or not isinstance(base, str) or not SHA_RE.fullmatch(base)
+            or task_key != f"review-only:github:{state.get('repo')}#{state.get('pr')}"):
+        return False
+
+    memory_call, cleanup = resolve_memory_tools()
+    try:
+        selector = {"external_key": task_key, "source_type": "github"}
+        current = memory_call("task_get", selector)
+        instance_id = os.environ.get("BOT_INSTANCE_ID")
+        if (not isinstance(current, dict) or not instance_id
+                or current.get("external_key") != task_key or current.get("source_type") != "github"
+                or current.get("instance_id") != instance_id
+                or current.get("status") != "in_progress"):
+            return False
+        metadata = current.get("metadata")
+        if (not isinstance(metadata, dict)
+                or metadata.get("active_head_sha") != head or metadata.get("active_base_sha") != base):
+            return False
+        pending = metadata.get("pending_publication")
+        if isinstance(pending, dict) and pending.get("head_sha") == head and pending.get("base_sha") == base:
+            return False
+        if state["operation"] == "verify":
+            verification = metadata.get("pending_verification")
+            command_ids = state.get("verification_command_ids")
+            if (not isinstance(verification, dict)
+                    or verification.get("head_sha") != head or verification.get("base_sha") != base
+                    or not isinstance(command_ids, list) or not command_ids
+                    or verification.get("command_ids") != command_ids):
+                return False
+        blocker = {
+            "reason": "validation",
+            "head_sha": head,
+            "base_sha": base,
+            "operation": state["operation"],
+            "failed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        saved = memory_call("task_update", {
+            **selector, "metadata": {"publication_blocker": blocker},
+        })
+        saved_metadata = saved.get("metadata") if isinstance(saved, dict) else None
+        if not isinstance(saved_metadata, dict) or saved_metadata.get("publication_blocker") != blocker:
+            raise RuntimeError("Bot Memory did not confirm the publication blocker")
+        return True
+    finally:
+        cleanup()
 
 
 def persist(task_key: str, publication_path: Path, pending_state_path: Path,
@@ -67,6 +122,7 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
         raise ValueError("Pending state needs a valid base SHA")
     if state.get("operation") not in {"review", "verify"}:
         raise ValueError("Pending state operation must be review or verify")
+    verification = state["operation"] == "verify"
     update_count = state.get("update_count")
     if not isinstance(update_count, int) or isinstance(update_count, bool) or update_count < 0:
         raise ValueError("Pending state needs a non-negative update_count")
@@ -91,7 +147,9 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
         "base_sha": base,
         "update_count": update_count,
         "findings": ledger,
-        "risk_assessment": {**risk_assessment, "stale": False},
+        "risk_assessment": (
+            {"stale": False, **risk_assessment} if risk_assessment is not None else None
+        ),
     }
     combined_bytes = len(canonical(publication).encode("utf-8"))
     combined_bytes += sum(
@@ -137,6 +195,7 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
             existing_body = existing.get("publication_body")
             existing_publication = existing.get("publication_json")
             if (existing.get("head_sha") != head or existing.get("base_sha") != base
+                    or existing.get("operation") != state["operation"]
                     or not isinstance(existing_body, str) or not isinstance(existing_publication, dict)):
                 raise RuntimeError("A different or incomplete pending publication must be recovered first")
             if existing.get("publication_sha256") != digest(existing_publication):
@@ -147,7 +206,9 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
                     raise RuntimeError("Pending body can only be refreshed with its matching inline-comment links")
             existing_bundle = existing.get("publication_artifacts")
             try:
-                existing_artifacts = validate_bundle(existing_bundle, repo, pr, head, base)
+                existing_artifacts = validate_bundle(
+                    existing_bundle, repo, pr, head, base, verification=verification,
+                )
             except ArtifactError as error:
                 raise RuntimeError("Existing pending publication has invalid recovery artifacts") from error
             stable_names = artifacts.keys() - {"comment_links"}
@@ -162,7 +223,7 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
             if old_links is not None and old_links != new_links:
                 raise RuntimeError("Pending inline-comment links changed after they were recorded")
 
-        saved_document = store_state(task_key, repo, pr, review_state)
+        saved_document = store_state(task_key, repo, pr, review_state, verification=verification)
 
         if existing != pending or current_metadata.get("publication_blocker") is not None:
             updated = memory_call("task_update", {
@@ -214,6 +275,15 @@ def main() -> None:
             args.task_key, args.publication, args.pending_state, args.comment_links
         )))
     except (OSError, ValueError, RuntimeError) as exc:
+        if isinstance(exc, (ArtifactError, LedgerError, PublicContentError, TaskDocumentValidationError)):
+            try:
+                if record_publication_blocker(args.task_key, args.pending_state):
+                    print(
+                        "Automatic retry blocked for this revision. Use a new /review-bot re-review request.",
+                        file=sys.stderr,
+                    )
+            except Exception:
+                print("Could not record the publication blocker in Bot Memory", file=sys.stderr)
         parser.exit(1, f"Pending publication persistence failed: {exc}\n")
 
 

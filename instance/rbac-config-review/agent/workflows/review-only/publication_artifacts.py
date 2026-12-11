@@ -35,7 +35,7 @@ def digest(value: object) -> str:
 
 
 def _validate_artifact(name: str, value: object, repo: str, pr: int,
-                       head: str, base: str) -> None:
+                       head: str, base: str, *, verification: bool) -> None:
     if value is None:
         return
     expected_types = {
@@ -51,11 +51,16 @@ def _validate_artifact(name: str, value: object, repo: str, pr: int,
     if name == "ledger":
         public_ledger(value)
     if name == "risk_assessment":
-        if (set(value) != {"risk", "explanation", "evidence_files", "head_sha", "base_sha"}
-                or value.get("stale") is True):
-            raise ArtifactError("Pending risk assessment has unsupported fields or is stale")
-        if value.get("head_sha") != head or value.get("base_sha") != base:
-            raise ArtifactError("Pending risk assessment belongs to another PR revision")
+        stale = value.get("head_sha") != head or value.get("base_sha") != base
+        fields = {"risk", "explanation", "evidence_files", "head_sha", "base_sha"}
+        if stale:
+            if not verification:
+                raise ArtifactError("Full review risk assessment must match the current PR revision")
+            if value.get("stale") is not True:
+                raise ArtifactError("Prior verification risk assessment must be marked stale")
+            fields.add("stale")
+        if set(value) != fields:
+            raise ArtifactError("Pending risk assessment has unsupported fields")
         encode_risk_assessment(value)
     if name == "comment_links":
         for ident, url in value.items():
@@ -79,6 +84,7 @@ def _validate_artifact(name: str, value: object, repo: str, pr: int,
 def collect_cycle_artifacts(state: dict, state_path: Path,
                             repo: str, pr: int, head: str, base: str) -> dict:
     root = state_path.parent.resolve()
+    verification = state.get("operation") == "verify"
     artifacts: dict[str, object] = {}
     total_bytes = 0
     for name, field in ARTIFACT_PATHS.items():
@@ -99,7 +105,7 @@ def collect_cycle_artifacts(state: dict, state_path: Path,
             value = public_ledger(value)
         if name == "risk_assessment" and isinstance(value, dict) and value.get("stale") is False:
             value = {key: item for key, item in value.items() if key != "stale"}
-        _validate_artifact(name, value, repo, pr, head, base)
+        _validate_artifact(name, value, repo, pr, head, base, verification=verification)
         total_bytes += len(canonical(value).encode("utf-8"))
         artifacts[name] = value
     if total_bytes > MAX_ARTIFACT_BYTES:
@@ -109,12 +115,12 @@ def collect_cycle_artifacts(state: dict, state_path: Path,
         "sha256": {name: digest(value) for name, value in artifacts.items()},
         "artifacts": artifacts,
     }
-    validate_bundle(bundle, repo, pr, head, base)
+    validate_bundle(bundle, repo, pr, head, base, verification=verification)
     return bundle
 
 
 def validate_bundle(bundle: object, repo: str, pr: int, head: str,
-                    base: str) -> dict:
+                    base: str, *, verification: bool = False) -> dict:
     if (not isinstance(bundle, dict) or bundle.get("version") != 1
             or not isinstance(bundle.get("artifacts"), dict)
             or not isinstance(bundle.get("sha256"), dict)):
@@ -125,7 +131,7 @@ def validate_bundle(bundle: object, repo: str, pr: int, head: str,
         raise ArtifactError("Pending publication artifact bundle is incomplete")
     total_bytes = 0
     for name, value in artifacts.items():
-        _validate_artifact(name, value, repo, pr, head, base)
+        _validate_artifact(name, value, repo, pr, head, base, verification=verification)
         if name == "ledger" and public_ledger(value) != value:
             raise ArtifactError("Pending ledger contains fields outside the public resume schema")
         if bundle["sha256"].get(name) != digest(value):
@@ -137,14 +143,14 @@ def validate_bundle(bundle: object, repo: str, pr: int, head: str,
         raise ArtifactError("Pending publication is missing its ledger artifact")
     if not isinstance(artifacts.get("inline_comments"), list):
         raise ArtifactError("Pending publication is missing its inline-comments artifact")
-    if not isinstance(artifacts.get("risk_assessment"), dict):
+    if not verification and not isinstance(artifacts.get("risk_assessment"), dict):
         raise ArtifactError("Pending publication is missing its risk-assessment artifact")
     return artifacts
 
 
 def materialize(bundle: object, destination: Path, repo: str, pr: int,
-                head: str, base: str, publication: dict) -> dict:
-    artifacts = validate_bundle(bundle, repo, pr, head, base)
+                head: str, base: str, publication: dict, *, verification: bool = False) -> dict:
+    artifacts = validate_bundle(bundle, repo, pr, head, base, verification=verification)
     body = publication.get("body")
     if not isinstance(body, str):
         raise ArtifactError("Pending prepared publication JSON has no body")
