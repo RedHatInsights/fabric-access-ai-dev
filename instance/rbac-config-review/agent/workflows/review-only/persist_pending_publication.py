@@ -93,7 +93,6 @@ def record_publication_blocker(
         if terminal_edit is not None:
             fingerprint = {
                 **revision,
-                "finding_id": terminal_edit.finding_id,
                 "document_id": terminal_edit.document_id,
                 "document_revision": terminal_edit.revision,
             }

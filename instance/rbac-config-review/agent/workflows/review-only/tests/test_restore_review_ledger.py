@@ -383,12 +383,18 @@ def test_full_review_bundle_rejects_stale_risk():
     ("verify", "missing", "requires an existing review task document"),
     ("verify", "path", "must be inside the cycle directory"),
     ("verify", "size", "exceeds the recovery size limit"),
-    ("verify", "publication_json", "Could not read prepared publication JSON"),
-    ("verify", "pending_json", "Could not read pending publication state JSON"),
+    ("verify", "missing_publication", "Could not read prepared publication JSON: FileNotFoundError: No such file"),
+    ("verify", "publication_json", "Could not read prepared publication JSON: JSONDecodeError: Expecting property name"),
+    ("verify", "pending_json", "Could not read pending publication state JSON: JSONDecodeError: Expecting property name"),
     ("verify", "bad_count", "needs a non-negative update_count"),
     ("verify", "bad_operation", "operation must be review or verify"),
+    ("verify", "repo_mismatch", "Task key does not match the pending publication repository and PR"),
+    ("verify", "pr_mismatch", "Task key does not match the pending publication repository and PR"),
+    ("verify", "task_key_mismatch", "Task key does not match the pending publication repository and PR"),
     ("verify", "mismatched_scope", "does not match the dispatched revision and operation"),
-    ("verify", "links_json", "Could not read finding comment links JSON"),
+    ("verify", "base_mismatch", "does not match the dispatched revision and operation"),
+    ("verify", "pending_not_object", "Pending publication state must be a JSON object"),
+    ("verify", "links_json", "Could not read finding comment links JSON: JSONDecodeError: Expecting property name"),
     ("verify", "links_shape", "Finding comment links must map finding IDs to GitHub URLs"),
     ("verify", "transient", "could not list review task documents"),
 ])
@@ -418,6 +424,8 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
         return path
 
     publication = write("publication.json", {"body": body(count=count)})
+    if fault == "missing_publication":
+        publication.unlink()
     if fault == "publication_json":
         publication.write_text("{")
     if fault == "path":
@@ -425,8 +433,11 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     if fault == "size":
         monkeypatch.setattr(pending_publication, "MAX_ARTIFACT_BYTES", 1)
     state_file = write("pending-state.json", {
-        "repo": REPO, "pr": PR, "operation": [] if fault == "bad_operation" else operation,
-        "head_sha": OLD if fault == "mismatched_scope" else HEAD, "base_sha": BASE,
+        "repo": "org/other" if fault == "repo_mismatch" else REPO,
+        "pr": PR + 1 if fault == "pr_mismatch" else PR,
+        "operation": [] if fault == "bad_operation" else operation,
+        "head_sha": OLD if fault == "mismatched_scope" else HEAD,
+        "base_sha": OLD if fault == "base_mismatch" else BASE,
         "update_count": -1 if fault == "bad_count" else count,
         "publication_json_path": str(publication),
         "ledger_path": str(write("ledger.json", findings)),
@@ -435,8 +446,12 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     })
     if fault == "pending_json":
         state_file.write_text("{")
+    elif fault == "pending_not_object":
+        state_file.write_text("[]")
+    if fault == "task_key_mismatch":
+        task["external_key"] = "review-only:github:org/other#8"
     argv = [
-        "persist_pending_publication.py", "--task-key", TASK, "--publication", str(publication),
+        "persist_pending_publication.py", "--task-key", task["external_key"], "--publication", str(publication),
         "--pending-state", str(state_file), "--head-sha", HEAD, "--base-sha", BASE,
         "--operation", operation,
     ]
@@ -451,6 +466,8 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     assert exc.value.code == 1
     stderr = capsys.readouterr().err
     assert error in stderr
+    if fault == "missing_publication":
+        assert publication.name not in stderr
     assert task["metadata"]["pending_publication"] is None
     if fault == "transient":
         assert "publication_blocker" not in task["metadata"]
@@ -466,14 +483,21 @@ def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, c
     assert document["revision"] == 1
 
 
-@pytest.mark.parametrize("malformed", [False, True], ids=["legacy", "dispatched"])
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("legacy", "the task is no longer working on this revision"),
+    ("dispatched", "the task is no longer working on this revision"),
+    ("inactive-verification", "the task no longer has an active verification"),
+])
 def test_publication_failure_reports_why_no_blocker_was_recorded(
-    runner, tmp_path, monkeypatch, capsys, malformed,
+    runner, tmp_path, monkeypatch, capsys, mode, reason,
 ):
     task, _, _, _, _, _ = runner
-    task["metadata"].update(pending_publication=None, active_head_sha=OLD, active_base_sha=BASE)
+    task["metadata"].update(
+        pending_publication=None, active_base_sha=BASE,
+        active_head_sha=HEAD if mode == "inactive-verification" else OLD,
+    )
     state_file = tmp_path / "pending-state.json"
-    state_file.write_text("{" if malformed else json.dumps({
+    state_file.write_text("{" if mode != "legacy" else json.dumps({
         "repo": REPO, "pr": PR, "operation": "verify", "head_sha": HEAD, "base_sha": BASE,
         "publication_json_path": "wrong.json",
     }))
@@ -481,17 +505,20 @@ def test_publication_failure_reports_why_no_blocker_was_recorded(
         "persist_pending_publication.py", "--task-key", TASK, "--publication", "publication.json",
         "--pending-state", str(state_file),
     ]
-    if malformed:
+    if mode != "legacy":
         argv.extend(["--head-sha", HEAD, "--base-sha", BASE, "--operation", "verify"])
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as failure:
         pending_publication.main()
-    assert "the task is no longer working on this revision" in capsys.readouterr().err
+    assert failure.value.code == 1
+    assert f"Publication blocker was not recorded: {reason}." in capsys.readouterr().err.splitlines()
     assert "publication_blocker" not in task["metadata"]
 
 
-@pytest.mark.parametrize("repair", [False, True], ids=["repeat", "successful-save"])
-def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, repair):
+@pytest.mark.parametrize("second_attempt", [
+    "different-finding", "successful-save", "head_sha", "base_sha", "document_revision",
+])
+def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, second_attempt):
     task, document, _, _, calls, _ = runner
     task["metadata"].update(
         pending_publication=None, active_head_sha=HEAD, active_base_sha=BASE,
@@ -506,42 +533,57 @@ def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, repair
         return path
 
     ledger = write("ledger.json", [working_finding(), terminal[1]])
-    state = write("pending-state.json", {
+    state = {
         "repo": REPO, "pr": PR, "operation": "verify", "head_sha": HEAD, "base_sha": BASE,
         "update_count": 2, "ledger_path": str(ledger),
         "publication_json_path": str(write("publication.json", {"body": body()})),
         "inline_comments_path": str(write("inline-comments.json", [])),
         "risk_assessment_path": str(write("risk-assessment.json", risk_assessment())),
-    })
+    }
+    state_file = write("pending-state.json", state)
     monkeypatch.setattr(sys, "argv", [
         "persist_pending_publication.py", "--task-key", TASK,
-        "--publication", str(tmp_path / "publication.json"), "--pending-state", str(state),
+        "--publication", state["publication_json_path"], "--pending-state", str(state_file),
     ])
     counter = pending_publication.TERMINAL_EDIT_KEY
     with pytest.raises(SystemExit) as failure:
         pending_publication.main()
     assert failure.value.code == 1
-    assert "terminal finding edit 1/2" in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    assert "Terminal finding F1 changed unexpectedly" in stderr
+    assert "terminal finding edit 1/2" in stderr
     assert task["metadata"][counter]["attempts"] == 1
     assert task["metadata"].get("publication_blocker") is None
 
-    if repair:
+    if second_attempt == "successful-save":
         write("ledger.json", terminal)
         pending_publication.main()
         assert json.loads(capsys.readouterr().out)["persisted"] is True
         assert task["metadata"][counter] is None
         return
 
-    write("ledger.json", [terminal[0], {**working_finding(), "id": "F2"}])
-    with pytest.raises(SystemExit):
-        pending_publication.main()
-    assert "terminal finding edit 1/2" in capsys.readouterr().err
-    assert task["metadata"][counter]["fingerprint"]["finding_id"] == "F2"
-    assert task["metadata"].get("publication_blocker") is None
+    if second_attempt == "different-finding":
+        write("ledger.json", [terminal[0], {**working_finding(), "id": "F2"}])
+    elif second_attempt in {"head_sha", "base_sha"}:
+        state[second_attempt] = task["metadata"][f"active_{second_attempt}"] = OLD
+        write("pending-state.json", state)
+        write("publication.json", {"body": body(head=state["head_sha"], base=state["base_sha"])})
+    else:
+        document["revision"] += 1
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as failure:
         pending_publication.main()
+    assert failure.value.code == 1
     stderr = capsys.readouterr().err
+    assert "task_document_update" not in [tool for tool, _ in calls]
+    assert task["metadata"]["pending_publication"] is None
+    if second_attempt != "different-finding":
+        assert "Terminal finding F1 changed unexpectedly" in stderr
+        assert "terminal finding edit 1/2" in stderr
+        assert task["metadata"][counter]["attempts"] == 1
+        assert task["metadata"].get("publication_blocker") is None
+        return
+
     assert "Terminal finding F2 changed unexpectedly" in stderr
     assert "2 matching failures" in stderr
     assert "Use a new /review-bot re-review request" in stderr
@@ -549,8 +591,6 @@ def test_terminal_edit_retry_limit(runner, tmp_path, monkeypatch, capsys, repair
     assert blocker["reason"] == "validation"
     assert (blocker["head_sha"], blocker["base_sha"], blocker["operation"]) == (HEAD, BASE, "verify")
     assert task["metadata"][counter] is None
-    assert "task_document_update" not in [tool for tool, _ in calls]
-    assert task["metadata"]["pending_publication"] is None
 
 
 @pytest.mark.parametrize("operation", ["review", "verify"])

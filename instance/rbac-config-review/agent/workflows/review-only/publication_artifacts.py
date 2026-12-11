@@ -30,7 +30,9 @@ def load_json(path: Path, description: str) -> object:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ArtifactError(f"Could not read {description} JSON") from exc
+        # OSError's full string can include a sensitive local path in CLI stderr.
+        message = exc.strerror if isinstance(exc, OSError) else str(exc)
+        raise ArtifactError(f"Could not read {description} JSON: {type(exc).__name__}: {message}") from exc
 
 
 def canonical(value: object) -> str:

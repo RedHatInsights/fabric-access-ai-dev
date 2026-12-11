@@ -64,7 +64,7 @@ For review publication, persist state with
 `<review-workflow-dir>/persist_pending_publication.py`. It reads the prepared
 body from disk, calls the Bot Memory `task_update` tool, and verifies the saved
 state with `task_get`, so no manual body transfer is needed. Do not replace
-this step with `publication_blocker` or stop after `--prepare-only`. If the
+this step with `publication_blocker`. If the
 script reports an actual error, preserve that exact error and leave the
 validated artifacts available for retry.
 The preflight prompt supplies exactly one PR or feedback check. Use the
