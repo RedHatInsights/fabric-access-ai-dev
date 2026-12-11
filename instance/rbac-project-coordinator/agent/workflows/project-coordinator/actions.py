@@ -23,6 +23,7 @@ from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_helpers import (  # noqa: E402
     AGENT_READY_LABEL,
     COORDINATOR_ROLE_PREFIX,
+    coordinator_request_line,
     COORD_STATES,
     HUMAN_READY_LABEL,
     JQL_VALUE_RE,
@@ -74,6 +75,8 @@ from coordinator_agent_routes import (  # noqa: E402
 )
 from coordinator_tables import agent_table, ticket_table  # noqa: E402
 
+import placement  # noqa: E402
+
 STATES = COORD_STATES
 ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
@@ -97,7 +100,9 @@ LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
 COMMAND_HELP_FOOTER = """---
 **Actions:**
-- `/coord plan` — draft or refresh the plan from the parent description and every direct Epic child, regardless of Jira Team; repository context adds detail. For tickets without a Team, recommend the control ticket's Team without changing Jira. Missing context becomes blocking questions, not a stop. Add an optional focus after the command.
+- `/coord plan` — start with a Team and repository placement proposal for the Epic's child tickets, then draft or refresh the technical plan. Add an optional focus after the command.
+- `/coord placement approve` — apply the Coordinator's current child-ticket placement proposal and resume the original plan request.
+- `/coord placement check` — after editing the child tickets in Jira, verify their Teams and repo labels and resume planning once every child is valid.
 - `answer Q-1: <answer>` — answer multiple Planner questions in one comment, one labeled answer per line. Then run `/coord plan`.
 - `/coord status` — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
 - `/coord tickets` — list direct Epic work tickets with a short description and acceptance criteria.
@@ -137,9 +142,9 @@ def checked_control(
     if control_label not in labels(control):
         raise ValueError("Control marker is missing")
     actual_team = team_id(control, team_field_id)
-    if require_team and not actual_team:
+    if require_team and not placement.enabled() and not actual_team:
         raise ValueError("Control ticket has no Jira Team ID")
-    if require_team and actual_team != bot_team_config("rbac-project-coordinator")["jira_team_id"]:
+    if require_team and not placement.enabled() and actual_team != bot_team_config("rbac-project-coordinator")["jira_team_id"]:
         raise ValueError("Control ticket Team ID differs from the bot catalog")
     if control_key.split("-", 1)[0] != bot_team_config("rbac-project-coordinator")["jira-project"]:
         raise ValueError("Control ticket project differs from the bot catalog")
@@ -167,7 +172,7 @@ def has_active_team_control(
         key_of(issue) != key_of(control)
         and parent_key(issue) == parent_key(control)
         and control_label in labels(issue)
-        and team_id(issue, team_field_id) == control_team_id
+        and (placement.enabled() or team_id(issue, team_field_id) == control_team_id)
         and not is_complete(issue)
         for issue in siblings
     )
@@ -511,14 +516,6 @@ def remove_ticket_from_epic(ticket_key: str, expected_parent: str) -> bool:
     return True
 
 
-def coordinator_request_line(body: str) -> str:
-    lines = body.strip().splitlines()
-    first = lines[0].strip() if lines else ""
-    if first.casefold().startswith(COORDINATOR_ROLE_PREFIX.casefold()):
-        return first[len(COORDINATOR_ROLE_PREFIX):].strip()
-    return first
-
-
 def is_plan_feedback(comment: dict) -> bool:
     """Keep informational questions from superseding a pending Jira write."""
     if not is_coordination_feedback(comment):
@@ -654,9 +651,8 @@ def transition_to_release_pending(issue_key: str) -> bool:
 def fresh_assessment(control: dict, config: tuple[str, str, str]) -> tuple[list[dict], dict]:
     control_label, team_field_id, implementation_label = config
     control_team_id = team_id(control, team_field_id)
-    if not control_team_id:
-        raise ValueError("Control ticket has no Jira Team ID")
-    if control_team_id != bot_team_config("rbac-project-coordinator")["jira_team_id"]:
+    configured_team_id = bot_team_config("rbac-project-coordinator")["jira_team_id"]
+    if not placement.enabled() and control_team_id != configured_team_id:
         raise ValueError("Control ticket Team ID differs from the bot catalog")
     parent = parent_key(control)
     siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
@@ -668,6 +664,7 @@ def fresh_assessment(control: dict, config: tuple[str, str, str]) -> tuple[list[
         implementation_label,
         team_field_id,
         delegated_implementations(),
+        placement_team_id=configured_team_id if placement.enabled() else None,
     )
     if has_active_team_control(siblings, control, team_field_id, control_label):
         assessment["gaps"].append("Parent has multiple same-Team control tickets")
@@ -826,7 +823,7 @@ def handoff(
         selected_repos = [selected_repos]
     allowed = set(assessment["allowed_repos"])
     if not selected_repos or set(selected_repos) - allowed or set(selected_repos) - set(load_project_repos()):
-        raise ValueError("Selected repos must be configured and allowed on the control ticket")
+        raise ValueError("Selected repos must be configured and in project scope")
     if set(selected_repos) != {planned_assignment["repository"]}:
         raise ValueError("Selected repositories differ from the current PLANNER assignment")
     existing_repos = {label[5:] for label in labels(child) if is_plan_repo_label(label)}
@@ -892,7 +889,11 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     selected_repos = {label[5:] for label in child_labels if is_plan_repo_label(label)}
     if not code_review and (not released or not selected_repos):
         return {"ticket_key": ticket_key, "labeled": [], "already_labeled": []}
-    if selected_repos - allowed_repos:
+    if placement.enabled():
+        if len(selected_repos) != 1:
+            raise ValueError("Place this ticket in one repository before PR follow-up")
+        allowed_repos = selected_repos
+    elif selected_repos - allowed_repos:
         raise ValueError("Ticket repo labels must be present on the control ticket allowlist")
 
     project_repos = load_project_repos()
@@ -1104,15 +1105,15 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
     catalog = bot_registry()
     comment_route(catalog, "triage", agent)
     project_repos = set(load_project_repos())
-    allowed = coordinator_repositories() & project_repos
-    control_repos = {label[5:] for label in labels(control) if is_plan_repo_label(label)}
+    allowed = project_repos if placement.enabled() else coordinator_repositories() & project_repos
+    control_repos = set() if placement.enabled() else {label[5:] for label in labels(control) if is_plan_repo_label(label)}
     plan = current_planner_plan(control, children, config[1], project_repos)
     assignments = plan.get("assignments", {}) if plan["current"] else {}
     queued = []
     skipped = []
     for key in selected:
         repos = {label[5:] for label in labels(by_key[key]) if is_plan_repo_label(label)}
-        if not repos:
+        if not repos and not placement.enabled():
             planned_repo = (assignments.get(key) or {}).get("repository")
             repos = {planned_repo} if planned_repo else control_repos
         if len(repos) != 1 or not repos <= allowed or (control_repos and not repos <= control_repos):
@@ -1261,6 +1262,8 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     planner_plan = current_planner_plan(control, children, team_field_id, repo_names)
     if not planner_plan["current"]:
         raise ValueError("No current PLANNER technical plan covers the current Jira tickets")
+    if placement.enabled() and not planner_plan.get("placement_required"):
+        raise ValueError("Start /coord plan to confirm child placement before applying this plan")
     if planner_plan.get("questions"):
         raise ValueError("Blocking planner questions must be answered and incorporated in a new plan before approval")
     approved_diff_ids, remaining_diff_ids = approved_diff_selection(control, comment_id, planner_plan)
@@ -1276,6 +1279,20 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     if "dev-bot-coordinator:complete" in labels(control):
         raise ValueError("Setup approval cannot change a complete project plan")
     choices = approval_choices(control, comment_id, planner_plan["comment_id"], APPROVAL_RE, coordinator_request_line)
+    if placement.enabled():
+        pending = [ticket for ticket in planner_plan["tickets"] if re.fullmatch(r"P-[1-9][0-9]*", ticket["id"])]
+        if pending:
+            parent_issue = get_issue(parent)
+            created = [
+                create_from_proposal(
+                    control,
+                    {**planned, **planned["routing"], "phase": planner_plan["assignments"][planned["id"]]["phase"]},
+                    str(planner_plan["comment_id"]), comment_id, config,
+                    siblings=siblings, parent_issue=parent_issue,
+                )
+                for planned in pending
+            ]
+            return {"plan_applied": False, "tickets": created, "next_action": "place_new_tickets"}
     catalog = bot_registry()
     delegations = delegated_implementations()
     children_by_key = {key_of(child): child for child in children}
@@ -1447,7 +1464,12 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     }
     if phase_by_ticket != expected_phases or repo_by_ticket != expected_repositories:
         raise ValueError("Setup labels must match the latest PLANNER phase and repository assignments")
-    repository_handoff_labels(sorted(set(repo_by_ticket.values()) - delegations.keys()), implementation_label)
+    native_agent_repos = {
+        repository for key, repository in repo_by_ticket.items()
+        if not placement.enabled() or planner_plan["assignments"][key].get("lane") == "agent"
+    } - delegations.keys()
+    if native_agent_repos:
+        repository_handoff_labels(sorted(native_agent_repos), implementation_label)
     if revision_proposal is not None:
         expected_snapshot_hash = revision_proposal.get("ticket_snapshot_hash")
         actual_snapshot = ticket_plan_snapshot(children, team_field_id, implementation_label)
@@ -1479,7 +1501,12 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         if lane not in {"agent", "human"}:
             raise ValueError(f"{ticket_key} has an invalid approved lane")
         child_team_id = team_id(child, team_field_id)
-        control_team_id = team_id(control, team_field_id)
+        control_team_id = (
+            bot_team_config("rbac-project-coordinator")["jira_team_id"]
+            if placement.enabled() else team_id(control, team_field_id)
+        )
+        if placement.enabled() and existing_repositories != {selected_repository}:
+            raise ValueError(f"{ticket_key} repository differs from confirmed placement. Run /coord plan again.")
         route = approved_delegation(child, planner_plan["assignments"][ticket_key], team_field_id, delegations)
         if lane == "agent" and child_team_id != control_team_id and not route:
             raise ValueError(
@@ -1492,13 +1519,15 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             status = str(status.get("name", "") if isinstance(status, dict) else status).lower()
             if implementation_label in existing or status not in START_STATUSES:
                 raise ValueError(f"Cannot change phase or repository for handed-off or started ticket {ticket_key}")
-        updated = [label for label in existing if not PHASE_RE.fullmatch(label) and not is_plan_repo_label(label)]
-        updated = [label for label in updated if label not in {AGENT_READY_LABEL, HUMAN_READY_LABEL}]
-        updated.extend([
-            phase,
-            f"repo:{selected_repository}",
-            AGENT_READY_LABEL if lane == "agent" else HUMAN_READY_LABEL,
-        ])
+        updated = [
+            label for label in existing
+            if not PHASE_RE.fullmatch(label)
+            and label not in {AGENT_READY_LABEL, HUMAN_READY_LABEL}
+            and (placement.enabled() or not is_plan_repo_label(label))
+        ]
+        updated.extend([phase, AGENT_READY_LABEL if lane == "agent" else HUMAN_READY_LABEL])
+        if not placement.enabled():
+            updated.append(f"repo:{selected_repository}")
         phase_updates[ticket_key] = updated
 
     selected_repositories = sorted(set(repo_by_ticket.values()))
@@ -1507,7 +1536,9 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     control_repo_labels_added = sorted(
         set(updated_control_labels) - set(current_control_labels)
     )
-    if set(updated_control_labels) != set(current_control_labels):
+    if placement.enabled():
+        control_repo_labels_added = []
+    elif set(updated_control_labels) != set(current_control_labels):
         set_labels(key_of(control), updated_control_labels)
     updated_phases: list[str] = []
     for ticket_key, updated in sorted(phase_updates.items()):
@@ -1631,6 +1662,8 @@ def creation_fields(
         child_type, hierarchy = "Sub-task", {"parent": key_of(parent)}
     else:
         raise ValueError("Unsupported parent issue type for child creation")
+    if placement.enabled():
+        return child_type, {**hierarchy, "labels": extra_labels}
     team_value = team_id(control, team_field_id)
     if not team_value:
         raise ValueError("Control ticket has no Team field value")
@@ -1727,9 +1760,10 @@ def create_selection(control: dict, request_comment_id: str, config: tuple[str, 
         repository = proposal.get("repository")
         if not isinstance(repository, str) or not repository:
             raise ValueError(f"{proposal['id']} must name a repository")
-        if repository not in allowed_repositories or repository not in load_project_repos():
-            raise ValueError(f"{proposal['id']} repository {repository} is not allowed on the control ticket")
-        repository_handoff_labels([repository], config[2])
+        if not placement.enabled():
+            if repository not in allowed_repositories or repository not in load_project_repos():
+                raise ValueError(f"{proposal['id']} repository {repository} is not allowed on the control ticket")
+            repository_handoff_labels([repository], config[2])
     source_comment_id = str(planner_plan["comment_id"])
     if not re.fullmatch(r"[1-9][0-9]*", source_comment_id):
         raise ValueError("Published planner plan has no valid Jira comment ID")
@@ -1755,8 +1789,9 @@ def create_from_proposal(
     lane = str(proposal.get("lane") or "agent")
     if lane not in {"agent", "human"}:
         raise ValueError(f"{proposal_id} lane must be agent or human")
-    issue_labels = [phase, *bot_team_config("rbac-project-coordinator")["jira_labels"]]
-    if repository:
+    unplaced = placement.enabled()
+    issue_labels = [] if unplaced else [phase, *bot_team_config("rbac-project-coordinator")["jira_labels"]]
+    if repository and not unplaced:
         allowed_repositories = {
             label.removeprefix("repo:") for label in labels(control)
             if isinstance(label, str) and is_plan_repo_label(label)
@@ -1765,10 +1800,11 @@ def create_from_proposal(
             raise ValueError(f"{proposal_id} repository {repository} is not allowed on the control ticket")
         repository_handoff_labels([repository], implementation_label)
         issue_labels.append(f"repo:{repository}")
-    issue_labels.extend([
-        AGENT_READY_LABEL if lane == "agent" else HUMAN_READY_LABEL,
-        f"plan-ticket:{proposal_id}",
-    ])
+    if not unplaced:
+        issue_labels.append(AGENT_READY_LABEL if lane == "agent" else HUMAN_READY_LABEL)
+    issue_labels.append(f"plan-ticket:{proposal_id}")
+    if unplaced and repository:
+        description += f"\n\nSuggested repository for placement: {repository}"
     done = proposal.get("definition_of_done")
     verification = proposal.get("verification")
     parent_id = proposal.get("parent_id")
@@ -1868,6 +1904,7 @@ def create_tickets(request: dict, config: tuple[str, str, str]) -> dict:
         "request_comment_id": request_comment_id,
         "tickets": results,
         "failures": failures,
+        **({"next_action": "place_new_tickets"} if placement.enabled() and results else {}),
     }
 
 
@@ -2016,6 +2053,8 @@ def report_events(request: dict, config: tuple[str, str, str]) -> dict:
 def dispatch(request: dict) -> dict:
     config = require_config()
     action = request.get("action")
+    if action == "placement":
+        return placement.run(sys.modules[__name__], request, config)
     if action == "set-state":
         return set_state(request, config)
     if action == "approve-setup":

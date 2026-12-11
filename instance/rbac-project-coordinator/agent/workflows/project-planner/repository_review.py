@@ -6,7 +6,7 @@ def validate_review(review: dict, manifest: dict) -> list[str]:
     entries = review.get("tickets") if isinstance(review, dict) else None
     if not isinstance(entries, list):
         return ["repository review must have a tickets list"]
-    expected = {item["key"] for item in manifest.get("implementation_tickets", [])}
+    expected = {item["key"]: item for item in manifest.get("implementation_tickets", [])}
     repositories = set(manifest.get("available_repositories", []))
     seen: set[str] = set()
     errors: list[str] = []
@@ -24,10 +24,12 @@ def validate_review(review: dict, manifest: dict) -> list[str]:
         repository = entry.get("repository")
         if repository is not None and (not isinstance(repository, str) or repository not in repositories):
             errors.append(f"{key} repository must be configured or null")
+        if manifest.get("placement_required") and expected[key].get("repo_labels") != [f"repo:{repository}"]:
+            errors.append(f"{key} repository review must preserve confirmed Jira placement")
         if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
             errors.append(f"{key} needs an evidence or clarification reason")
-    if expected - seen:
-        errors.append("repository review omits tickets: " + ", ".join(sorted(expected - seen)))
+    if expected.keys() - seen:
+        errors.append("repository review omits tickets: " + ", ".join(sorted(expected.keys() - seen)))
     return errors
 
 
@@ -44,6 +46,8 @@ def render_review(review: dict) -> str:
 
 def render_team_suggestions(manifest: dict) -> str:
     """Show missing and cross-Team ownership without changing Jira fields."""
+    if manifest.get("placement_required"):
+        return ""
     tickets = manifest.get("implementation_tickets", [])
     team = manifest.get("team")
     if not isinstance(team, dict):

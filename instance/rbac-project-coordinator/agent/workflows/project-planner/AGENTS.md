@@ -10,13 +10,12 @@ planner is the only persona that drafts or refreshes the technical plan. It
 produces a versioned, validated plan DAG; the coordinator consumes and applies
 the human-approved plan.
 
-Preserve every existing Jira Team assignment. If a child has no Team, recommend
-the control ticket's Team in the repository review and plan comments; never
-write the Team field during planning. A ticket on another Team can use that
-Team's implementation agent when its repository and Team match a route in
-`delegated_implementations`. Set `routing.agent` to the configured agent on that
-ticket and keep its Team. Other cross-Team tickets and tickets without a Team
-stay human-routed.
+Preserve confirmed repository and Jira Team assignments. A child on another
+Team can use that Team's implementation agent when its repository and Team match
+a route in `delegated_implementations`. Set `routing.agent` to that agent. Keep
+cross-Team work with no supported trigger in the human lane. For profiles
+without placement, recommend the control ticket's Team for an unplaced child
+and keep that ticket human-routed until Jira records a Team.
 
 The validated plan and repository mappings are stored on the control ticket's
 Bot Memory task as the `planner-plan-v1` JSON task document. Jira comments are
@@ -63,7 +62,9 @@ read.
    the control ticket, parent Epic, and child tickets are candidate hints; the
    context builder loads allowlisted repositories from all three sources.
    Evaluate each candidate against that ticket's description, acceptance
-   criteria, and actual repository code. A child label is issue-specific
+   criteria, and actual repository code. With confirmed placement, report the
+   existing repo on every row and highlight any concerns without replacing it.
+   For older requests a child label is issue-specific
    evidence; control and Epic labels describe broader project scope. Inherit a
    control or Epic repository for a child when it fits that child's work; a
    relevant child label can narrow or override the broader scope. Do not
@@ -115,6 +116,13 @@ read.
    the plan. Allow at most three revisions after the first draft. If it still
    fails, do not publish it; report the validator errors for human resolution.
    The publish command repeats validation and rechecks Jira freshness.
+
+The Coordinator confirms the Team and repository on each direct Epic child
+before this workflow runs. Preserve each confirmed child repository in the
+repository review and technical plan. Keep the child's Team when selecting an
+agent. Treat any new proposed ticket's repository as a recommendation for a
+later placement step. If placement was changed during drafting, ask the user
+to verify the live assignments with `/coord placement check`.
 
 ## Coverage mapping
 

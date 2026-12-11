@@ -9,6 +9,8 @@ catalog path is missing or cannot be read. `instance/rbac-config-review/agent/re
 contains review guidance only and is not the handoff registry.
 Follow the `teams` reference in the `rbac-project-coordinator` entry to the
 top-level team in the configured catalog and read its `name`, `jira_team_id`, and
-`jira_team_field_id`. Require the control
-ticket's Team ID to match the catalog. Include all direct work tickets of its
-parent in coordination and use Team ownership to determine implementation routing.
+`jira_team_field_id`. Require the catalog's Jira project and control label.
+When placement is enabled, validate Team and repository placement for all
+direct work tickets before planning. Use their confirmed placement and the
+catalog to determine implementation routing. Without placement, require the
+control ticket's Team ID to match the catalog.

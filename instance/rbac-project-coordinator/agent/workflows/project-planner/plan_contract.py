@@ -213,6 +213,8 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
                 or repository not in set(manifest.get("available_repositories", []))):
             errors.append(f"{ticket_id} routing needs a configured repository")
         existing_ticket = next((item for item in manifest.get("implementation_tickets", []) if item.get("key") == ticket_id), None)
+        if existing_ticket and manifest.get("placement_required") and existing_ticket.get("repo_labels") != [f"repo:{repository}"]:
+            errors.append(f"{ticket_id} routing must preserve its confirmed Jira repository placement")
         if existing_ticket and routing.get("lane") == "agent" and existing_ticket.get("assignee"):
             errors.append(f"{ticket_id} is assigned to a human and cannot be routed to an agent")
         delegation = (

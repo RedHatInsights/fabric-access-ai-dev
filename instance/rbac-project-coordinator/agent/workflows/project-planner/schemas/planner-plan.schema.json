@@ -90,6 +90,7 @@
       "properties": {
         "plan_version": { "type": "integer", "minimum": 1 },
         "control_team_id": { "type": "string" },
+        "placement_required": { "type": "boolean" },
         "parent": {
           "type": "object",
           "required": ["key"],

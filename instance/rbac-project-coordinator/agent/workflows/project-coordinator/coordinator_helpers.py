@@ -510,6 +510,14 @@ def planner_receipt_input(comment: dict) -> str | None:
     return marker[1] if marker else None
 
 
+def coordinator_request_line(body: str) -> str:
+    lines = body.strip().splitlines()
+    first = lines[0].strip() if lines else ""
+    if first.casefold().startswith(COORDINATOR_ROLE_PREFIX.casefold()):
+        return first[len(COORDINATOR_ROLE_PREFIX):].strip()
+    return first
+
+
 def is_coordination_feedback(comment: dict) -> bool:
     return bool(
         jira_author_id(comment)
@@ -817,6 +825,7 @@ def current_planner_plan(
             "tickets": [],
         }
     state = stored["data"]
+    placement_required = state.get("validation_manifest", {}).get("placement_required", False)
     plan = state["plan"]
     plan_comment_id = str(state.get("published_comment_id") or "")
     associated = [
@@ -884,10 +893,11 @@ def current_planner_plan(
             label.removeprefix(PLAN_TICKET_LABEL_PREFIX): key_of(child)
             for child in children
             for label in labels(child)
-            if label.startswith(PLAN_TICKET_LABEL_PREFIX)
+            if label.startswith(PLAN_TICKET_LABEL_PREFIX) and key_of(child) not in state["ticket_snapshot"]
         }
         original_children = [child for child in children if key_of(child) not in set(generated.values())]
-        original_keys = {key_of(item) for item in original_children}
+        original_by_key = {key_of(item): item for item in original_children}
+        original_keys = set(original_by_key)
         live_snapshot = planner_ticket_snapshot(original_children, team_field_id)
         current_hash = ticket_plan_digest(live_snapshot)
         expected_plan_ids = original_keys | proposals | removed
@@ -921,6 +931,11 @@ def current_planner_plan(
                 live_text = (live.get("summary"), live.get("description"))
                 if live_text not in allowed_text or any(source.get(field) != live.get(field) for field in stable_fields):
                     valid = False
+                if placement_required:
+                    issue = original_by_key[key]
+                    expected_repo = (assignment or {}).get("repository")
+                    if {label[5:] for label in labels(issue) if is_plan_repo_label(label)} != {expected_repo}:
+                        valid = False
                 original_blockers = set(source.get("blockers", []))
                 actual_blockers = set(live.get("blockers", []))
                 if actual_blockers != original_blockers and not (
@@ -955,6 +970,7 @@ def current_planner_plan(
             "comment_id": str(comment.get("id") or ""),
             "plan_digest": plan_digest,
             "application_started": applying,
+            "placement_required": placement_required,
             "input_ticket_snapshot": source_snapshot,
             "assignments": mapped_assignments,
             "current": bool(valid),
@@ -990,6 +1006,8 @@ def evaluate(
     implementation_label: str,
     team_field_id: str | None = None,
     delegated_routes: dict[str, dict] | None = None,
+    *,
+    placement_team_id: str | None = None,
 ) -> dict:
     """Mechanical plan checks. The agent still judges requirement quality."""
     control_labels = labels(control)
@@ -1002,14 +1020,15 @@ def evaluate(
     if implementation_label in control_labels:
         gaps.append("Control ticket has the implementation bot label")
 
-    allowed_repos = {label[5:] for label in control_labels if is_plan_repo_label(label)}
+    repo_issues = children if placement_team_id is not None else [control]
+    allowed_repos = {label[5:] for issue in repo_issues for label in labels(issue) if is_plan_repo_label(label)}
     if not allowed_repos:
         gaps.append("Control ticket needs one or more allowed repo: labels")
     unknown = allowed_repos - repo_names
     if unknown:
         gaps.append(f"Control ticket has unknown repos: {', '.join(sorted(unknown))}")
 
-    control_team_id = team_id(control, team_field_id) if team_field_id else ""
+    control_team_id = placement_team_id or (team_id(control, team_field_id) if team_field_id else "")
     tickets = [summarize_child(issue, team_field_id, control_team_id) for issue in children]
     delegated_by_key = {
         key_of(issue): delegated_implementation(issue, team_field_id, delegated_routes or {})

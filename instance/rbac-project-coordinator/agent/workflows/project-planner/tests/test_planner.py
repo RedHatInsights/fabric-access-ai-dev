@@ -1003,3 +1003,50 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
         assert following["carried_question_resolutions"] == [retained]
         assert any(item == {"id": "Q-1", "question": "Is diagnostics still in scope?"}
                    for item in following["prior_questions"])
+
+
+def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):
+    store, _ = jira
+    monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD)
+    child["fields"]["labels"] = ["repo:rbac-config"]
+    data = {
+        "control": control["key"], "parent": "RHCLOUD-100", "request": "504",
+        "command": "506", "accepted": True,
+        "before": {child["key"]: {"team": TEAM_ID, "repos": []}},
+        "rows": {child["key"]: {"team": TEAM_ID, "repos": ["rbac-config"]}},
+    }
+    monkeypatch.setattr(planner.placement, "read", lambda *_args: {"data": data})
+    replies = []
+    monkeypatch.setattr(planner, "comment_control", lambda request, _: replies.append(request))
+    items = control["fields"]["comment"]["comments"]
+    items.extend([
+        {"id": "505", "author": {"account_id": "jira-bot"},
+         "body": "Placement proposal\n\nCoordinator action: placement-proposal-504"},
+        {"id": "506", "author": {"account_id": "human"}, "body": "/coord placement check\nThanks."},
+    ])
+    with pytest.raises(ValueError, match="publish the placement confirmation"):
+        planner.current_request(control["key"], "504", "RHCLOUD-100")
+    assert replies == []
+    items.append({
+        "id": "507", "author": {"account_id": "jira-bot"},
+        "body": "Coordinator action: placement-ready-504-506",
+    })
+    request = planner.current_request(control["key"], "504", "RHCLOUD-100")
+    assert request["placement_required"] is True
+    assert request["focus"] == "Focus on rollout"
+    assert request["implementation_tickets"][0]["repo_labels"] == ["repo:rbac-config"]
+    child["fields"]["labels"] = ["repo:insights-rbac"]
+    with pytest.raises(ValueError, match="placement is missing or changed"):
+        planner.current_request(control["key"], "504", "RHCLOUD-100")
+    assert len(replies) == 1
+    assert replies[0]["action_id"] == "placement-result-504-506"
+    assert "/coord placement check" in replies[0]["body"]
+    items.append({
+        "id": "508", "author": {"account_id": "jira-bot"},
+        "body": "Child placement changed.\n\nCoordinator action: placement-result-504-506",
+    })
+    with pytest.raises(ValueError, match="publish the placement confirmation"):
+        planner.current_request(control["key"], "504", "RHCLOUD-100")
+    assert len(replies) == 1

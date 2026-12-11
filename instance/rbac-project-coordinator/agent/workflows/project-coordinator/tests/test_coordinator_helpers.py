@@ -1067,6 +1067,101 @@ def test_jira_identity_failure_surfaces_cause_without_leaking_secrets(monkeypatc
         coordinator.authenticated_jira_bot_id.cache_clear()
 
 
+@pytest.mark.parametrize("manual", [False, True])
+def test_placement_confirms_every_child_without_control_team_or_repo(jira_store, monkeypatch, manual):
+    store, writes = jira_store
+    monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, access = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD)
+    control["fields"]["labels"] = [CONFIG[0]]
+    access["fields"].pop(TEAM_FIELD)
+    access["fields"]["summary"] = "Add a rule to rbac-config"
+    route = coordinator.delegated_implementations()["insights-chrome"]
+    labels = ["track-progress"]
+    framework = issue("RHCLOUD-103", team=route["team_id"], labels=labels, summary="Document the menu")
+    store[framework["key"]] = framework
+    store["RHCLOUD-100"]["fields"]["labels"] = ["repo:rbac-config"]
+    finished = issue("RHCLOUD-104", status="Closed", labels=[CONFIG[0]])
+    store[finished["key"]] = finished
+    items = control["fields"]["comment"]["comments"]
+    items[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    saved = {}
+
+    def save(control, data, previous):
+        assert previous == (saved or None)
+        actions.placement.validate(data, control["key"], "RHCLOUD-100")
+        saved["data"] = data
+
+    monkeypatch.setattr(actions.placement, "save", save)
+    monkeypatch.setattr(actions.placement, "read", lambda *_args: saved or None)
+    request = {"control_key": control["key"], "plan_comment_id": "500"}
+    assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
+    assert "Current Jira Team | Current repository | Proposed Jira Team" in items[-1]["body"]
+    assert (
+        "| 2 | RHCLOUD-103 | Console - Framework | — | Console - Framework | insights-chrome | Proposed change |"
+        in items[-1]["body"]
+    )
+    assert items[-1]["body"].splitlines()[-1] == "Coordinator action: placement-proposal-500"
+    assert "RHCLOUD-104" not in items[-1]["body"]
+    assert "/coord placement approve" in items[-1]["body"]
+    assert "/coord placement check" in items[-1]["body"]
+    assert [name for name, _ in writes] == ["jira_add_comment"]
+
+    def command(command_id, body):
+        items.append({"id": command_id, "author": {"account_id": "reviewer"}, "body": body})
+        return actions.placement.run(actions, {**request, "request_comment_id": command_id}, CONFIG)
+
+    items.extend([
+        {"id": "1000", "author": {"account_id": "reviewer"}, "body": "/coord placement check"},
+        {"id": "1001", "author": {"account_id": "reviewer"}, "body": "/coord placement check\nThanks."},
+    ])
+    older = actions.placement.run(actions, {**request, "request_comment_id": "1000"}, CONFIG)
+    assert older["status"] == "placement_superseded"
+    assert items[-1]["body"].splitlines()[-1] == "Coordinator action: placement-result-500-1000"
+    assert not any(name == "jira_update_issue" for name, _ in writes)
+
+    if manual:
+        assert command("1100", "/coord placement check")["tickets"] == ["RHCLOUD-102", "RHCLOUD-103"]
+        assert not any(name == "jira_update_issue" for name, _ in writes)
+        # A proposal written by the earlier version must not overwrite ownership.
+        saved["data"]["rows"][framework["key"]] = {"team": TEAM_ID, "repos": ["rbac-config"]}
+        assert command("1101", "/coord placement approve")["tickets"] == [framework["key"]]
+        assert items[-1]["body"].splitlines()[-1] == "Coordinator action: placement-result-500-1101"
+        assert not any(name == "jira_update_issue" for name, _ in writes)
+        access["fields"][TEAM_FIELD] = TEAM_ID
+        access["fields"]["labels"].append("repo:rbac-config")
+        framework["fields"]["labels"].append("repo:rbac-config")
+        assert command("1102", "/coord placement check")["tickets"] == [framework["key"]]
+        assert "repository supported by the selected Team" in items[-1]["body"]
+        framework["fields"]["labels"].remove("repo:rbac-config")
+        framework["fields"]["labels"].append("repo:insights-chrome")
+        command_id = "1103"
+    else:
+        command_id = "1100"
+    verb = "check" if manual else "approve"
+    assert command(command_id, f"/coord placement {verb}\nThanks.")["status"] == "placement_accepted"
+    assert coordinator.team_id(framework, TEAM_FIELD) == route["team_id"]
+    assert coordinator.team_id(access, TEAM_FIELD) == TEAM_ID
+    assert set(framework["fields"]["labels"]) == {"repo:insights-chrome", "track-progress"}
+    assert control["fields"]["labels"] == [CONFIG[0]]
+    if not manual:
+        framework_update = next(
+            payload for name, payload in writes
+            if name == "jira_update_issue" and payload["issue_key"] == framework["key"]
+        )
+        assert json.loads(framework_update["fields"]) == {"labels": ["repo:insights-chrome", "track-progress"]}
+    assert actions.placement.require_accepted(
+        control, "500", [access, framework], TEAM_FIELD,
+        actions.placement.catalog_pairs(actions.bot_registry(), actions.load_project_repos(), TEAM_FIELD, "RHCLOUD"),
+    )["command"] == command_id
+    write_count = len(writes)
+    assert actions.placement.run(
+        actions, {**request, "request_comment_id": command_id}, CONFIG,
+    )["status"] == "placement_already_handled"
+    assert len(writes) == write_count
+
+
 def test_information_tables_handle_empty_lists_and_media_only_descriptions():
     assert actions.ticket_table([]) == "The Epic has no direct work tickets."
     assert actions.agent_table({}) == "The shared catalog has no agents."

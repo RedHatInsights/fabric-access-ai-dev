@@ -17,8 +17,8 @@ sys.path.insert(0, str(Path.cwd() / ".claude" / "skills"))
 sys.path.insert(0, str(Path.cwd() / "presets" / "shared" / "preflight"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project-coordinator"))
 from actions import (  # noqa: E402
-    COMMAND_HELP_FOOTER, bot_registry, coordinator_repositories, coordinator_trigger_label,
-    delegated_handoff_labels, implementation_bot,
+    COMMAND_HELP_FOOTER, bot_registry, comment_control, coordinator_repositories, coordinator_trigger_label,
+    delegated_handoff_labels, implementation_bot, require_config,
 )
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_helpers import (  # noqa: E402
@@ -52,6 +52,7 @@ from coordinator_helpers import (  # noqa: E402
 from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
 from plan_contract import load_plan, render_approval_sections, validate_plan  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
+import placement  # noqa: E402
 from repository_review import render_review, render_team_suggestions, validate_review  # noqa: E402
 
 COMMENT_LIMIT = 100
@@ -297,7 +298,7 @@ def current_request(
     team_field_id = team["jira_team_field_id"]
     if control_key.split("-", 1)[0] != team["jira-project"]:
         raise ValueError("Control ticket project differs from the bot catalog")
-    if team_id(control, team_field_id) != team["jira_team_id"]:
+    if not placement.enabled() and team_id(control, team_field_id) != team["jira_team_id"]:
         raise ValueError("Control ticket Team ID differs from the bot catalog")
     ensure_task_record(
         control_key,
@@ -430,6 +431,22 @@ def current_request(
     if re.fullmatch(r"customfield_\d+", team_field_id):
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
         children = implementation_children(siblings, control, team_field_id, control_label)
+        if placement.enabled():
+            try:
+                placement.require_accepted(
+                    control, comment_id, children, team_field_id,
+                    placement.catalog_pairs(bot_registry(), load_project_repos(), team_field_id, team["jira-project"]),
+                )
+            except placement.PlacementConfirmationError as exc:
+                if exc.command_id is not None:
+                    comment_control({
+                        "control_key": control_key,
+                        "action_id": f"placement-result-{comment_id}-{exc.command_id}",
+                        "comment_type": "Ticket placement",
+                        "body": str(exc),
+                        "next_steps": ["Review the Jira Team and repo labels, then post /coord placement check."],
+                    }, require_config())
+                raise
         implementation_tickets = [
             issue_context(item, team_field_id, team)
             for item in children
@@ -487,16 +504,22 @@ def current_request(
     for name, route in delegated.items():
         agent = catalog["agents"][route["agent"]]
         agent_routes[name] = {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]}
+    available_repositories = native_repositories | delegated.keys()
+    if placement.enabled():
+        available_repositories.update(
+            label[5:] for ticket in implementation_tickets for label in ticket["repo_labels"]
+        )
     data = {
         "control_key": control_key,
         "comment_id": comment_id,
+        **({"placement_required": True} if placement.enabled() else {}),
         "plan_version": plan_version,
         "control": control_context,
         "parent": parent_context,
         "implementation_tickets": implementation_tickets,
         "ticket_snapshot": ticket_snapshot,
         "ticket_snapshot_hash": ticket_snapshot_hash,
-        "available_repositories": sorted(native_repositories | delegated.keys()),
+        "available_repositories": sorted(available_repositories),
         "repository_context": repository_context,
         "previous_repository_review": previous_review,
         "team": team,
@@ -561,6 +584,7 @@ def planner_validation_manifest(manifest: dict) -> dict:
     return {
         "plan_version": manifest["plan_version"],
         "control_team_id": (manifest.get("team") or {}).get("jira_team_id", ""),
+        **({"placement_required": True} if manifest.get("placement_required") else {}),
         "parent": {"key": manifest.get("parent_key") or parent.get("key")},
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),
