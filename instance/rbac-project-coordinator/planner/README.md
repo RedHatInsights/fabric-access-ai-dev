@@ -89,13 +89,15 @@ that touch the same module. It returns errors to the planner before any human
 sees the package. The planner may revise the draft three times after its
 initial attempt; repeated failure is escalated with the errors.
 
-Post an answer to the published question ID, then request a new plan:
+You can answer several questions in one comment. Start each answer on its
+own line with the published question ID.
 
 ```text
 answer Q-1: Keep AC-3 out of scope for this release.
+answer Q-2: Start the rollout with canaries.
 ```
 
-Post `/coord plan` as a separate comment to incorporate the answer.
+Post `/coord plan` as a separate comment to incorporate the answers.
 
 Once questions are resolved, approve the full diff or selected lines on the
 control ticket:

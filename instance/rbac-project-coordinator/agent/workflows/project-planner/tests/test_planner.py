@@ -551,6 +551,93 @@ def test_build_recovers_posted_plan_after_input_changes(planner, coordinator, ji
     ])
 
 
+@pytest.mark.parametrize("corrected", [False, True], ids=["shared-comment", "later-correction"])
+def test_planner_collects_and_validates_batched_answers(
+    planner, coordinator, jira, monkeypatch, corrected,
+):
+    store, _ = jira
+    control_key, parent_key = "RHCLOUD-101", "RHCLOUD-100"
+    monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
+    del store["RHCLOUD-102"]
+    human = {"account_id": "human"}
+    bot = {"account_id": "jira-bot"}
+    comments = store[control_key]["fields"]["comment"]["comments"]
+    comments.extend([
+        {"id": "506", "author": human, "body": (
+            "answer Q-2: Keep docs brief.\nanswer Q-3: Document the contract.\nQ-7: Not yet asked."
+        )},
+        {"id": "508", "author": human, "body": "answer Q-4: Uncited answer from before the prior plan.\nQ-6: Also uncited."},
+        {"id": "509", "author": human, "body": "/coord plan"},
+        {"id": "510", "author": bot, "body": (
+            f"{coordinator.PLANNER_HEADING} for {parent_key}\n\n{coordinator.PLANNER_RECEIPT} 509"
+        )},
+        {"id": "511", "author": human, "body": {
+            "type": "doc", "version": 1, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "answer Q-4: Start with canaries."}]},
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Use staging first."},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "Q-5: Keep the walkthrough."},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "answer Q-99: Unknown question."},
+                ]},
+            ],
+        }},
+        {"id": "512", "author": bot, "body": "answer Q-7: Ignore bot answers."},
+        {"id": "513", "author": human, "body": "Thanks.\nQ-5: This is not an answer command."},
+    ])
+    if corrected:
+        comments.append({"id": "514", "author": human, "body": "answer Q-4: Start in development."})
+    comments.append({"id": "515", "author": human, "body": "/coord plan"})
+    monkeypatch.setattr(planner, "read_state", lambda *_args: {"data": {
+        "status": "published", "plan_version": 2, "request_comment_id": "509",
+        "published_comment_id": "510", "repository_review": None,
+        "plan": {"questions": [{"id": f"Q-{n}"} for n in (3, 4, 5, 6, 7)]},
+        "validation_manifest": {
+            "prior_questions": [{"id": f"Q-{n}"} for n in (2, 3, 4, 5, 6)],
+            "answers": [{"question_id": "Q-2", "comment_id": "506", "answer": "Keep docs brief."}],
+        },
+    }})
+
+    request = planner.current_request(control_key, "515", parent_key)
+    expected_answers = [
+        {"question_id": "Q-3", "answer": "Document the contract.", "comment_id": "506"},
+        {"question_id": "Q-4", "answer": "Start with canaries.\nUse staging first.", "comment_id": "511"},
+        {"question_id": "Q-5", "answer": "Keep the walkthrough.", "comment_id": "511"},
+    ]
+    if corrected:
+        expected_answers[1] = {
+            "question_id": "Q-4", "answer": "Start in development.", "comment_id": "514",
+        }
+    assert request["answers"] == expected_answers
+
+    draft = {
+        "schema_version": 1,
+        "plan_version": request["plan_version"],
+        "epic_key": parent_key,
+        "input_snapshot_hash": request["ticket_snapshot_hash"],
+        "project_goal": "Clarify the rollout",
+        "technical_design": "Confirm scope before planning execution",
+        "criteria": [], "tickets": [], "diff": [], "assumptions": [],
+        "questions": [
+            {"id": "Q-6", "question": "When is the rollout?", "ticket_ids": []},
+            {"id": "Q-7", "question": "Who owns the rollout?", "ticket_ids": []},
+        ],
+        "question_resolutions": [
+            {
+                "question_id": answer["question_id"], "answer_comment_id": answer["comment_id"],
+                "decision": "confirmed", "summary": answer["answer"],
+            }
+            for answer in expected_answers
+        ],
+    }
+    manifest = {**request, "context_available": False}
+    assert planner.validate_plan(draft, manifest) == []
+    if corrected:
+        draft["question_resolutions"][1]["answer_comment_id"] = "511"
+        assert planner.validate_plan(draft, manifest) == ["Q-4 does not cite the current human answer"]
+
+
 def test_legacy_build_to_publish_context_gap(planner, coordinator, jira, monkeypatch, tmp_path):
     store, _ = jira
     # No Jira brief, same-Team tickets, repo labels, or declarations yields a

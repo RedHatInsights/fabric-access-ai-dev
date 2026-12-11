@@ -93,7 +93,7 @@ COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECAS
 COMMAND_HELP_FOOTER = """---
 **Actions:**
 - `/coord plan` — draft or refresh the plan from the parent description and every direct Epic child, regardless of Jira Team; repository context adds detail. For tickets without a Team, recommend the control ticket's Team without changing Jira. Missing context becomes blocking questions, not a stop. Add an optional focus after the command.
-- `answer Q-1: <answer>` — record an answer to a planner question. Then run `/coord plan` to incorporate it.
+- `answer Q-1: <answer>` — answer multiple Planner questions in one comment, one labeled answer per line. Then run `/coord plan`.
 - `/coord status` — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
 - `/coord triage all` or `/coord triage RHCLOUD-123,RHCLOUD-456` — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
 - Add `using fullsend-triage` to a triage request to send eligible tickets to Fullsend.

@@ -227,11 +227,12 @@ unanswered questions is not executable. The coordinator applies
 `dev-bot-needs-info` to tickets named by open questions and removes it after a
 revised plan resolves them.
 
-To answer a published question, add a comment whose first line follows
-`answer Q-1: <answer>`, replacing the ID with the published question
-ID. Then request a new plan with `/coord plan`. The planner receives
-the answer comment ID and text in its manifest. Do not rely on an unlinked
-comment or on “incorporate my answer” as a reference.
+Answer one or more published questions in one comment. Start with
+`answer Q-1: <answer>` and start each additional answer on a new line with
+its question ID, for example `answer Q-2: <answer>`. Then request a new plan
+with `/coord plan`. The manifest records each answer separately. Several
+question resolutions can cite the same Jira comment ID. Use those records
+for questions still open in the prior plan.
 5. Publish using the same script:
 
    ```sh

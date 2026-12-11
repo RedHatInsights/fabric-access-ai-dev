@@ -35,7 +35,7 @@ from coordinator_helpers import (  # noqa: E402
     load_project_repos,
     parent_key,
     planner_focus,
-    planner_question_answer,
+    planner_question_answers,
     planner_receipt,
     planner_receipt_input,
     implementation_children,
@@ -351,19 +351,34 @@ def current_request(
         # confirmed that this is a new task or an explicit re-initialization.
         plan_version = 1
     if previous_plan_index is not None:
+        recorded_answer_ids = set()
+        earlier_question_ids = set()
         if previous_plan:
             prior_questions = [
                 item for item in previous_plan.get("questions", [])
                 if isinstance(item, dict) and re.fullmatch(r"Q-[1-9][0-9]*", str(item.get("id") or ""))
             ]
+            # Re-read cited comments to recover answers the previous plan missed.
+            earlier_inputs = saved_state.get("validation_manifest", {})
+            recorded_answer_ids = {
+                str(item["comment_id"]) for item in earlier_inputs.get("answers", [])
+                if item.get("comment_id")
+            }
+            earlier_question_ids = {
+                str(item["id"]) for item in earlier_inputs.get("prior_questions", []) if item.get("id")
+            }
         prior_question_ids = {item["id"] for item in prior_questions}
-        for answer_comment in items[previous_plan_index + 1:command_index]:
-            answer = planner_question_answer(answer_comment)
-            if answer and answer["question_id"] in prior_question_ids:
-                answers[answer["question_id"]] = {
-                    **answer,
-                    "comment_id": str(answer_comment.get("id") or ""),
-                }
+        carry_forward_question_ids = prior_question_ids & earlier_question_ids
+        for index, answer_comment in enumerate(items[:command_index]):
+            answer_id = str(answer_comment.get("id") or "")
+            question_ids = prior_question_ids
+            if index <= previous_plan_index:
+                if answer_id not in recorded_answer_ids:
+                    continue
+                question_ids = carry_forward_question_ids
+            for answer in planner_question_answers(answer_comment):
+                if answer["question_id"] in question_ids:
+                    answers[answer["question_id"]] = {**answer, "comment_id": answer_id}
     parent_issue = get_issue(parent, fields="summary,description,labels,priority,issuetype,issuelinks")
     parent_context = issue_context(parent_issue, team_field_id)
     control_context = issue_context(control, team_field_id)
@@ -809,7 +824,10 @@ def publish(manifest_path: Path) -> dict:
             "Use `/coord triage all` to check every direct Epic child.\n"
         )
     if plan_data.get("questions"):
-        body += "- Answer blocking questions with `answer Q-1: <answer>`, then request `/coord plan` to publish the revised plan.\n"
+        body += (
+            "- Answer blocking questions in one comment with a line like `answer Q-1: <answer>` "
+            "for each question. Then request `/coord plan` to publish the revised plan.\n"
+        )
     if plan_data.get("diff"):
         body += (
             "- After all blocking questions are resolved, approve all proposed changes with `approve all`, "

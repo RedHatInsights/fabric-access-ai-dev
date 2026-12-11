@@ -78,7 +78,10 @@ COMPLETE_STATUSES = frozenset({"done", "closed", "resolved", "release pending"})
 START_STATUSES = frozenset({"new", "backlog", "refinement", "to do"})
 UNASSIGNED_MARKERS = frozenset({"", "unassigned", "unassigned user"})
 PLANNER_COMMAND = re.compile(r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?:[ \t]+(.+))?", re.IGNORECASE)
-PLANNER_ANSWER = re.compile(r"(?:PLANNER:[ \t]*)?answer[ \t]+(Q-[1-9][0-9]*):[ \t]*(.+)", re.IGNORECASE)
+PLANNER_ANSWER = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?(?:PLANNER:[ \t]*)?(?:(answer)[ \t]+)?(Q-[1-9][0-9]*)[ \t]*:",
+    re.IGNORECASE | re.MULTILINE,
+)
 PLANNER_HEADING = "PLANNER: Planner update - Technical plan"
 PLANNER_RECEIPT = "Planner request comment:"
 PLANNER_PUBLICATION_INPUT = "Planner publication input:"
@@ -354,7 +357,7 @@ def comments(issue: dict) -> list[dict]:
     return items
 
 
-def comment_body(comment: dict) -> str:
+def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
     body = comment.get("body") or ""
     if isinstance(body, str):
         stripped = body.strip()
@@ -384,6 +387,9 @@ def comment_body(comment: dict) -> str:
             text = node.get("text")
             if isinstance(text, str):
                 parts.append(text)
+            return
+        if node_type == "hardBreak" and preserve_hard_breaks:
+            parts.append("\n")
             return
         if node_type == "mention":
             attrs = node.get("attrs") or {}
@@ -444,20 +450,21 @@ def planner_focus(comment: dict) -> str | None:
     return None
 
 
-def planner_question_answer(comment: dict) -> dict | None:
-    """Read one explicitly linked answer to a question from the prior plan."""
+def planner_question_answers(comment: dict) -> list[dict]:
+    """Read question-labeled answers from a comment that starts with an answer."""
     if not jira_author_id(comment) or is_bot_authored(comment):
-        return None
-    lines = comment_body(comment).strip().splitlines()
-    if not lines:
-        return None
-    match = PLANNER_ANSWER.fullmatch(lines[0].strip())
-    if not match:
-        return None
-    answer = "\n".join([match[2], *lines[1:]]).strip()
-    if not answer:
-        return None
-    return {"question_id": match[1].upper(), "answer": answer}
+        return []
+    body = "\n".join(comment_body(comment, preserve_hard_breaks=True).strip().splitlines())
+    matches = list(PLANNER_ANSWER.finditer(body))
+    if not matches or matches[0].start() != 0 or not matches[0][1]:
+        return []
+    answers = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        answer = body[match.end():end].strip()
+        if answer:
+            answers.append({"question_id": match[2].upper(), "answer": answer})
+    return answers
 
 
 def planner_receipt(comment: dict) -> str | None:
