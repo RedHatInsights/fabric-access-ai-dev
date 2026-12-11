@@ -127,6 +127,8 @@ def runner(monkeypatch, tmp_path):
         if tool == "task_get":
             return task
         if tool == "task_document_list":
+            if task.get("unavailable_documents"):
+                raise task_state.TaskDocumentError("Bot Memory could not list review task documents")
             return [] if task.get("missing_document") else [{"name": "review-ledger-v1"}]
         if tool == "task_document_get":
             return document
@@ -317,7 +319,7 @@ def test_restores_validated_body_for_pending_retry(runner, capsys):
     assert f"{REVIEW_ENDPOINT}/comments" in [command[2] for command in commands]
 
 
-def test_verification_persists_and_restores_stale_prior_risk(runner, tmp_path, monkeypatch, capsys):
+def test_verification_persists_and_restores_raw_prior_risk(runner, tmp_path):
     task, document, _, _, _, _ = runner
     prior_risk = risk_assessment(head=OLD)
     original_finding = working_finding()
@@ -329,7 +331,7 @@ def test_verification_persists_and_restores_stale_prior_risk(runner, tmp_path, m
         pending_publication=None,
         active_head_sha=HEAD,
         active_base_sha=BASE,
-        pending_verification={"head_sha": HEAD, "base_sha": BASE, "command_ids": [23]},
+        pending_verification={"command_ids": [23]},
     )
 
     def write(name, value):
@@ -337,7 +339,10 @@ def test_verification_persists_and_restores_stale_prior_risk(runner, tmp_path, m
         path.write_text(json.dumps(value))
         return path
 
-    risk_path = write("risk-assessment.json", {**prior_risk, "stale": False})
+    restored = restore.restore(REPO, PR, HEAD, BASE, REVIEW, TASK)
+    risk_path = tmp_path / "risk-assessment.json"
+    shutil.copyfile(restored["risk_assessment_path"], risk_path)
+    assert json.loads(risk_path.read_text()) == {**prior_risk, "stale": False}
     publication = write("publication.json", {"body": body()})
     verified_finding = {**original_finding, "status": "addressed"}
     state_file = write("pending-state.json", {
@@ -348,31 +353,12 @@ def test_verification_persists_and_restores_stale_prior_risk(runner, tmp_path, m
         "inline_comments_path": str(write("inline-comments.json", [])),
         "risk_assessment_path": str(risk_path),
     })
-    monkeypatch.setattr(sys, "argv", [
-        "persist_pending_publication.py", "--task-key", TASK, "--publication", str(publication),
-        "--pending-state", str(state_file),
-    ])
-    with pytest.raises(SystemExit) as exc:
-        pending_publication.main()
-    assert exc.value.code == 1
-    error = capsys.readouterr().err
-    assert "Prior verification risk assessment must be marked stale" in error
-    assert "Use a new /review-bot re-review request" in error
-    blocker = task["metadata"]["publication_blocker"]
-    assert blocker["failed_at"]
-    assert {k: v for k, v in blocker.items() if k != "failed_at"} == {
-        "head_sha": HEAD, "base_sha": BASE, "operation": "verify", "reason": "validation",
-    }
-    assert task["metadata"]["pending_publication"] is None
-    assert document["revision"] == 1
-
-    write("risk-assessment.json", {**prior_risk, "stale": True})
     result = pending_publication.persist(TASK, publication, state_file)
     assert result["task_document_revision"] == 2
     assert document["data"]["update_count"] == 2
     assert document["data"]["findings"][0]["status"] == "addressed"
     assert document["data"]["risk_assessment"] == {**prior_risk, "stale": True}
-    assert task["metadata"]["publication_blocker"] is None
+    assert task["metadata"].get("publication_blocker") is None
 
     restored = restore.restore(REPO, PR, HEAD, BASE, REVIEW, TASK, use_pending=True)
     assert restored["source"] == "pending"
@@ -389,31 +375,127 @@ def test_full_review_bundle_rejects_stale_risk():
         validate_bundle(bundle, REPO, PR, HEAD, BASE)
 
 
-def test_full_review_task_document_validation_failure_records_blocker(runner, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("operation", "fault", "error"), [
+    ("review", "count", "cannot skip a review cycle"),
+    ("verify", "count", "keep the current review update_count"),
+    ("verify", "new_finding", "cannot add new code findings"),
+    ("verify", "risk", "preserve the prior risk assessment"),
+    ("verify", "missing", "requires an existing review task document"),
+    ("verify", "path", "must be inside the cycle directory"),
+    ("verify", "size", "exceeds the recovery size limit"),
+    ("verify", "transient", "could not list review task documents"),
+])
+def test_publication_validation_records_blocker(runner, tmp_path, monkeypatch, capsys, operation, fault, error):
+    task, document, _, _, calls, _ = runner
+    task["metadata"].update(
+        pending_publication=None, active_head_sha=HEAD, active_base_sha=BASE,
+        pending_verification={"command_ids": [23]},
+    )
+    count = document["data"]["update_count"]
+    if fault == "count":
+        count += 1 if operation == "verify" else 2
+    risk = risk_assessment()
+    if fault == "risk":
+        risk["risk"] = "high"
+    if fault == "missing":
+        task["missing_document"] = True
+    if fault == "transient":
+        task["unavailable_documents"] = True
+    findings = [*FINDINGS, {**FINDINGS[0], "id": "F2"}] if fault == "new_finding" else FINDINGS
+    cycle = tmp_path / "cycle"
+    cycle.mkdir()
+
+    def write(name, value):
+        path = cycle / name
+        path.write_text(json.dumps(value))
+        return path
+
+    publication = write("publication.json", {"body": body(count=count)})
+    if fault == "path":
+        publication = publication.rename(tmp_path / publication.name)
+    if fault == "size":
+        monkeypatch.setattr(pending_publication, "MAX_ARTIFACT_BYTES", 1)
+    state_file = write("pending-state.json", {
+        "repo": REPO, "pr": PR, "operation": operation, "head_sha": HEAD, "base_sha": BASE,
+        "update_count": count,
+        "publication_json_path": str(publication),
+        "ledger_path": str(write("ledger.json", findings)),
+        "inline_comments_path": str(write("inline-comments.json", [])),
+        "risk_assessment_path": str(write("risk-assessment.json", risk)),
+    })
+    monkeypatch.setattr(sys, "argv", [
+        "persist_pending_publication.py", "--task-key", TASK, "--publication", str(publication),
+        "--pending-state", str(state_file),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        pending_publication.main()
+    assert exc.value.code == 1
+    stderr = capsys.readouterr().err
+    assert error in stderr
+    assert task["metadata"]["pending_publication"] is None
+    if fault == "transient":
+        assert "publication_blocker" not in task["metadata"]
+        assert "Use a new /review-bot re-review request" not in stderr
+    else:
+        assert "Use a new /review-bot re-review request" in stderr
+        blocker = task["metadata"]["publication_blocker"]
+        assert blocker["failed_at"]
+        assert {key: val for key, val in blocker.items() if key != "failed_at"} == {
+            "head_sha": HEAD, "base_sha": BASE, "operation": operation, "reason": "validation",
+        }
+    assert "task_document_update" not in [tool for tool, _ in calls]
+    assert document["revision"] == 1
+
+
+def test_publication_failure_reports_why_no_blocker_was_recorded(runner, tmp_path, monkeypatch, capsys):
     task, _, _, _, _, _ = runner
-    task["metadata"].update(pending_publication=None, active_head_sha=HEAD, active_base_sha=BASE)
+    task["metadata"].update(pending_publication=None, active_head_sha=OLD, active_base_sha=BASE)
     state_file = tmp_path / "pending-state.json"
     state_file.write_text(json.dumps({
-        "repo": REPO, "pr": PR, "operation": "review", "head_sha": HEAD, "base_sha": BASE,
+        "repo": REPO, "pr": PR, "operation": "verify", "head_sha": HEAD, "base_sha": BASE,
+        "publication_json_path": "wrong.json",
     }))
     monkeypatch.setattr(sys, "argv", [
         "persist_pending_publication.py", "--task-key", TASK, "--publication", "publication.json",
         "--pending-state", str(state_file),
     ])
-    monkeypatch.setattr(pending_publication, "persist", Mock(
-        side_effect=task_state.TaskDocumentValidationError("Review task document schema rejected"),
-    ))
     with pytest.raises(SystemExit):
         pending_publication.main()
-    assert task["metadata"]["publication_blocker"]["operation"] == "review"
-
-    task["metadata"].pop("publication_blocker")
-    monkeypatch.setattr(pending_publication, "persist", Mock(
-        side_effect=task_state.TaskDocumentError("Bot Memory could not list review task documents"),
-    ))
-    with pytest.raises(SystemExit):
-        pending_publication.main()
+    assert "the task is no longer working on this revision" in capsys.readouterr().err
     assert "publication_blocker" not in task["metadata"]
+
+
+@pytest.mark.parametrize("operation", ["review", "verify"])
+def test_review_state_accepts_expired_human_decision_and_superseded_comment(runner, operation):
+    _, document, _, _, _, _ = runner
+    open_finding = public_ledger([working_finding()])[0]
+    f1 = {**open_finding, "status": "rejected", "human_decision": {
+        "status": "rejected", "author_type": "User", "author": "reviewer",
+        "url": f"https://github.com/{REPO}/pull/{PR}#discussion_r100",
+        "comment_key": "review-comment:100", "updated_at": "2026-12-09T12:00:00Z",
+        "summary": "Rejected.",
+    }}
+    c1 = participant_feedback("C1", "addressed", "addressed", 101)
+    document["data"]["findings"] = public_ledger([f1, c1])
+    revised = {
+        **document["data"], "update_count": 2 if operation == "verify" else 3,
+        "findings": public_ledger([
+            open_finding,
+            dict(c1, status="superseded", disposition="informational", status_note="The comment was edited."),
+            dict(c1, id="C2", status="open", disposition="accepted", source_comment_updated_at="2026-12-11T12:00:00Z"),
+        ]),
+    }
+    saved = task_state.store_state(TASK, REPO, PR, revised, verification=operation == "verify")
+    assert saved["revision"] == 2
+
+    unexpected = {**revised, "findings": [*revised["findings"]]}
+    unexpected["findings"][0] = dict(open_finding, status="addressed")
+    unexpected["update_count"] += 1
+    task_state.store_state(TASK, REPO, PR, unexpected)
+    reopened = {**unexpected, "update_count": unexpected["update_count"] + 1, "findings": revised["findings"]}
+    with pytest.raises(task_state.TaskDocumentError, match="Terminal finding F1") as exc:
+        task_state.store_state(TASK, REPO, PR, reopened)
+    assert not isinstance(exc.value, task_state.TaskDocumentValidationError)
 
 
 @pytest.mark.parametrize("failure", ["wrong-task", "paused", "wrong-id", "wrong-author", "base-changed",

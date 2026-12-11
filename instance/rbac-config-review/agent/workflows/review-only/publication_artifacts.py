@@ -103,8 +103,15 @@ def collect_cycle_artifacts(state: dict, state_path: Path,
             raise ArtifactError(f"Could not read pending {name.replace('_', ' ')} JSON") from exc
         if name == "ledger":
             value = public_ledger(value)
-        if name == "risk_assessment" and isinstance(value, dict) and value.get("stale") is False:
-            value = {key: item for key, item in value.items() if key != "stale"}
+        if name == "risk_assessment" and isinstance(value, dict):
+            if verification:
+                # A restored assessment describes the last full review. Its
+                # old stale flag was relative to that document's revision.
+                value.pop("stale", None)
+                if value.get("head_sha") != head or value.get("base_sha") != base:
+                    value["stale"] = True
+            elif value.get("stale") is False:
+                value.pop("stale")
         _validate_artifact(name, value, repo, pr, head, base, verification=verification)
         total_bytes += len(canonical(value).encode("utf-8"))
         artifacts[name] = value

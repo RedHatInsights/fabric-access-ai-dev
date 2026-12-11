@@ -209,7 +209,7 @@ def restore(repo: str, pr: int, head: str, base: str, review_id: int | None,
             "Saved review state is missing from Bot Memory. Existing comment payloads are not imported; "
             "request /review-bot re-review to create a fresh ledger."
         )
-    payload = stored["data"]
+    payload = dict(stored["data"])
     metadata = task_metadata(task_key, review_id)
     if use_pending:
         if review_id is None:

@@ -26,6 +26,29 @@ class TaskDocumentValidationError(TaskDocumentError):
     """Review state failed schema or ledger validation."""
 
 
+def _allowed_terminal_change(old: dict, new: dict, findings: list[dict]) -> bool:
+    expected = dict(old)
+    decision = expected.pop("human_decision", None)
+    participant = old.get("category") == "participant_feedback"
+    if old["status"] == "rejected" and (decision or participant):
+        expected["status"] = "open"
+    if new == expected:
+        return True
+    if not participant or new["status"] != "superseded":
+        return False
+    # The evidence gate preserves a source comment's old version and adds
+    # a new C entry when that comment was edited.
+    expected.update(
+        status="superseded", disposition="informational", status_note=new.get("status_note"),
+    )
+    return new == expected and any(
+        item["id"].startswith("C")
+        and item.get("source_comment_key") == old.get("source_comment_key")
+        and item.get("source_comment_updated_at") != old.get("source_comment_updated_at")
+        for item in findings
+    )
+
+
 def validate_state(value: object, task_key: str, repo: str, pr: int) -> dict:
     try:
         from jsonschema import Draft202012Validator
@@ -160,8 +183,12 @@ def store_state(task_key: str, repo: str, pr: int, state: object, *,
                     raise TaskDocumentValidationError("Verification must preserve the prior risk assessment")
             for finding_id, old in old_findings.items():
                 new = new_findings[finding_id]
-                if old["status"] in {"addressed", "rejected"} and new != old:
-                    raise TaskDocumentValidationError(f"Terminal finding {finding_id} cannot be changed or reopened")
+                if (old["status"] in {"addressed", "rejected"} and new != old
+                        and not _allowed_terminal_change(old, new, state["findings"])):
+                    raise TaskDocumentError(
+                        f"Terminal finding {finding_id} changed unexpectedly; "
+                        "inspect the saved ledger and current evidence before retrying."
+                    )
             if previous == state:
                 return {"stored": True, "id": current.get("id"), "revision": current.get("revision"), "unchanged": True}
             saved = memory_call("task_document_update", {

@@ -17,12 +17,13 @@ from post_review import load_comment_links, resolve_finding_links
 from publication_artifacts import (
     ARTIFACT_PATHS,
     MAX_ARTIFACT_BYTES,
+    ArtifactError,
     canonical,
     collect_cycle_artifacts,
     digest,
+    validate_bundle,
 )
 from public_comment_safety import PublicContentError, ensure_public_content
-from publication_artifacts import ArtifactError, validate_bundle
 from review_ledger import LedgerError, append_to_body
 from task_document_state import TaskDocumentValidationError, store_state
 
@@ -37,15 +38,15 @@ def load_json(path: Path, description: str) -> object:
         raise ValueError(f"Could not read {description}: {exc}") from exc
 
 
-def record_publication_blocker(task_key: str, state_path: Path) -> bool:
+def record_publication_blocker(task_key: str, state_path: Path) -> str | None:
     state = load_json(state_path, "pending publication state")
     if not isinstance(state, dict) or state.get("operation") not in ("review", "verify"):
-        return False
+        return "pending state has no recognized publication operation"
     head, base = state.get("head_sha"), state.get("base_sha")
     if (not isinstance(head, str) or not SHA_RE.fullmatch(head)
             or not isinstance(base, str) or not SHA_RE.fullmatch(base)
             or task_key != f"review-only:github:{state.get('repo')}#{state.get('pr')}"):
-        return False
+        return "pending state does not identify the selected task and revision"
 
     memory_call, cleanup = resolve_memory_tools()
     try:
@@ -56,22 +57,16 @@ def record_publication_blocker(task_key: str, state_path: Path) -> bool:
                 or current.get("external_key") != task_key or current.get("source_type") != "github"
                 or current.get("instance_id") != instance_id
                 or current.get("status") != "in_progress"):
-            return False
+            return "review task is outside this instance or no longer in progress"
         metadata = current.get("metadata")
         if (not isinstance(metadata, dict)
                 or metadata.get("active_head_sha") != head or metadata.get("active_base_sha") != base):
-            return False
+            return "the task is no longer working on this revision"
         pending = metadata.get("pending_publication")
         if isinstance(pending, dict) and pending.get("head_sha") == head and pending.get("base_sha") == base:
-            return False
-        if state["operation"] == "verify":
-            verification = metadata.get("pending_verification")
-            command_ids = state.get("verification_command_ids")
-            if (not isinstance(verification, dict)
-                    or verification.get("head_sha") != head or verification.get("base_sha") != base
-                    or not isinstance(command_ids, list) or not command_ids
-                    or verification.get("command_ids") != command_ids):
-                return False
+            return "a publication is already saved for this revision"
+        if state["operation"] == "verify" and not isinstance(metadata.get("pending_verification"), dict):
+            return "the task no longer has an active verification"
         blocker = {
             "reason": "validation",
             "head_sha": head,
@@ -85,26 +80,26 @@ def record_publication_blocker(task_key: str, state_path: Path) -> bool:
         saved_metadata = saved.get("metadata") if isinstance(saved, dict) else None
         if not isinstance(saved_metadata, dict) or saved_metadata.get("publication_blocker") != blocker:
             raise RuntimeError("Bot Memory did not confirm the publication blocker")
-        return True
+        return None
     finally:
         cleanup()
 
 
 def persist(task_key: str, publication_path: Path, pending_state_path: Path,
             comment_links_path: Path | None = None) -> dict:
-    publication = load_json(publication_path, "prepared publication")
     state = load_json(pending_state_path, "pending publication state")
-    if not isinstance(publication, dict) or not isinstance(publication.get("body"), str):
-        raise ValueError("Prepared publication must contain a body string")
     if not isinstance(state, dict):
         raise ValueError("Pending publication state must be a JSON object")
     if "publication_body" in state or "publication_json" in state:
-        raise ValueError("Pending state must not copy publication content; the script reads it directly")
+        raise ArtifactError("Pending state must not copy publication content; the script reads it directly")
     declared_publication = state.get("publication_json_path")
     if not isinstance(declared_publication, str) or Path(declared_publication).resolve() != publication_path.resolve():
-        raise ValueError("Pending-state publication path must match the supplied publication file")
+        raise ArtifactError("Pending-state publication path must match the supplied publication file")
     if not publication_path.resolve().is_relative_to(pending_state_path.parent.resolve()):
-        raise ValueError("Prepared publication must be inside the cycle directory")
+        raise ArtifactError("Prepared publication must be inside the cycle directory")
+    publication = load_json(publication_path, "prepared publication")
+    if not isinstance(publication, dict) or not isinstance(publication.get("body"), str):
+        raise ArtifactError("Prepared publication must contain a body string")
 
     repo = state.get("repo")
     pr = state.get("pr")
@@ -157,12 +152,12 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
         for value in artifacts.values() if value is not None
     )
     if combined_bytes > MAX_ARTIFACT_BYTES:
-        raise ValueError("Sanitized publication bundle exceeds the recovery size limit")
+        raise ArtifactError("Sanitized publication bundle exceeds the recovery size limit")
 
     publication["body"] = body
     if (comment_links_path is not None
             and artifacts["comment_links"] != links):
-        raise ValueError("Pending comment-links path does not match the supplied links")
+        raise ArtifactError("Pending comment-links path does not match the supplied links")
     local_path_fields = set(ARTIFACT_PATHS.values()) | {"publication_json_path", "manifest_path"}
     durable_state = {key: value for key, value in state.items() if key not in local_path_fields}
     pending = {
@@ -277,7 +272,10 @@ def main() -> None:
     except (OSError, ValueError, RuntimeError) as exc:
         if isinstance(exc, (ArtifactError, LedgerError, PublicContentError, TaskDocumentValidationError)):
             try:
-                if record_publication_blocker(args.task_key, args.pending_state):
+                skipped = record_publication_blocker(args.task_key, args.pending_state)
+                if skipped is not None:
+                    print(f"Publication blocker was not recorded: {skipped}.", file=sys.stderr)
+                else:
                     print(
                         "Automatic retry blocked for this revision. Use a new /review-bot re-review request.",
                         file=sys.stderr,
