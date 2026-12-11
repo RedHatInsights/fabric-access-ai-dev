@@ -318,11 +318,8 @@ organization member on an existing, unpaused review task.
    `post_inline_comments.py --repo <owner>/<repo> --pr <number>
    --head-sha <head_sha> --comments <empty-inline-comments.json>
    --ledger <verified-ledger.json> --comment-links-output <comment-links.json>`.
-   Prepare the new human-readable status body with
-   `post_review.py --repo <owner>/<repo> --pr <number> --head-sha <head_sha>
-   --base-sha <base_sha> --publication <publication.json>
-   --ledger <verified-ledger.json> --comment-links <comment-links.json>
-   --prepare-only`.
+   Pass the existing inline links to the persistence helper so it can prepare
+   and validate the final status body.
 4. Save the recovery fields in `pending-state.json`, including `repo`, `pr`,
    current SHAs, `operation="verify"`, `update_count`, publication/ledger/
    inline-comment/comment-link/manifest paths, `verification_command_ids`,
@@ -333,6 +330,7 @@ organization member on an existing, unpaused review task.
    ```
    python3 "<review-workflow-dir>/persist_pending_publication.py" \
      --task-key <work.task_key> --publication <publication.json> \
+     --head-sha <work.head_sha> --base-sha <work.base_sha> --operation verify \
      --pending-state <pending-state.json> --comment-links <comment-links.json>
    ```
 
@@ -822,18 +820,9 @@ retryable.
    writes the compact publication JSON and the inline comments in each skill's
    layout. Never
    hand-edit the validated output or post an unvalidated draft.
-   After the final standard or custom `publication.json` is ready, prepare the
-   status body with the new public ledger before saving pending state:
-
-   ```
-   python3 "<review-workflow-dir>/post_review.py" --repo <owner>/<repo>
-   --pr <number> --head-sha <head_sha> --base-sha <base_sha>
-   --publication <publication.json> --ledger <ledger.json> --prepare-only
-   ```
-
-   This validates the human-readable status body with its pinned revision
-   and review number. Structured findings and risk remain in Bot Memory; do
-   not embed them in GitHub comments.
+   The persistence helper validates the final standard or custom
+   `publication.json` against the new ledger, pinned revision and review
+   number. Structured findings and risk remain in Bot Memory.
 6. Write `pending-state.json` with the recovery metadata other than the body:
    `repo`, `pr`, head/base SHAs, `operation`, `publication_json_path`,
    `inline_comments_path`, `context_question_comments_path`,
@@ -852,6 +841,7 @@ retryable.
    ```
    python3 "<review-workflow-dir>/persist_pending_publication.py" \
      --task-key <work.task_key> --publication <publication.json> \
+     --head-sha <work.head_sha> --base-sha <work.base_sha> --operation review \
      --pending-state <pending-state.json>
    ```
 
@@ -861,7 +851,9 @@ retryable.
    `task_get`; do not copy artifact contents through the model. If the script
    fails, preserve the exact error and leave the task in progress. If the
    helper recorded a `publication_blocker`, a fresh approved
-   `/review-bot re-review` can restart that revision. Re-read the PR head and base
+   `/review-bot re-review` can restart that revision. If an unexpected
+   terminal finding edit occurs twice for the same finding and ledger revision,
+   the helper records the same blocker. Re-read the PR head and base
    SHAs immediately before posting. If either
    changed, save progress and stop; preflight will select the new pair next
    cycle.
@@ -877,18 +869,15 @@ retryable.
    duplicating it. If inline publication fails, leave the task in progress and
    do not publish a summary with missing links.
 
-   Once inline comments return their URLs, prepare the final status body with
-   those links and refresh the pending body through the same helper before
+   Once inline comments return their URLs, refresh the pending body through
+   the same helper so it can prepare the final status body with those links before
    posting the summary. Update `comment_links_path` in `pending-state.json` to
    point to `<comment-links.json>` before running the helper:
 
    ```
-   python3 "<review-workflow-dir>/post_review.py" --repo <owner>/<repo> \
-     --pr <number> --head-sha <head_sha> --base-sha <base_sha> \
-     --publication <publication.json> --ledger <ledger.json> \
-     --comment-links <comment-links.json> --prepare-only
    python3 "<review-workflow-dir>/persist_pending_publication.py" \
      --task-key <work.task_key> --publication <publication.json> \
+     --head-sha <work.head_sha> --base-sha <work.base_sha> --operation review \
      --pending-state <pending-state.json> --comment-links <comment-links.json>
    ```
 

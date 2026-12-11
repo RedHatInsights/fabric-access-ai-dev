@@ -26,6 +26,19 @@ class TaskDocumentValidationError(TaskDocumentError):
     """Review state failed schema or ledger validation."""
 
 
+class TerminalFindingEditError(TaskDocumentError):
+    """The proposed state unexpectedly changed a terminal finding."""
+
+    def __init__(self, finding_id: str, document_id: int | None, revision: int | None):
+        super().__init__(
+            f"Terminal finding {finding_id} changed unexpectedly. "
+            "Inspect the saved ledger and current evidence before retrying."
+        )
+        self.finding_id = finding_id
+        self.document_id = document_id
+        self.revision = revision
+
+
 def _allowed_terminal_change(old: dict, new: dict, findings: list[dict]) -> bool:
     expected = dict(old)
     decision = expected.pop("human_decision", None)
@@ -185,10 +198,7 @@ def store_state(task_key: str, repo: str, pr: int, state: object, *,
                 new = new_findings[finding_id]
                 if (old["status"] in {"addressed", "rejected"} and new != old
                         and not _allowed_terminal_change(old, new, state["findings"])):
-                    raise TaskDocumentError(
-                        f"Terminal finding {finding_id} changed unexpectedly; "
-                        "inspect the saved ledger and current evidence before retrying."
-                    )
+                    raise TerminalFindingEditError(finding_id, current.get("id"), current.get("revision"))
             if previous == state:
                 return {"stored": True, "id": current.get("id"), "revision": current.get("revision"), "unchanged": True}
             saved = memory_call("task_document_update", {

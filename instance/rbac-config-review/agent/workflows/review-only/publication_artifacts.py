@@ -26,6 +26,13 @@ class ArtifactError(ValueError):
     """A pending publication artifact is missing, unsafe, or mismatched."""
 
 
+def load_json(path: Path, description: str) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ArtifactError(f"Could not read {description} JSON") from exc
+
+
 def canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -97,10 +104,7 @@ def collect_cycle_artifacts(state: dict, state_path: Path,
         path = Path(raw_path).resolve()
         if not path.is_relative_to(root) or not path.is_file():
             raise ArtifactError(f"Pending {name.replace('_', ' ')} must be inside the cycle directory")
-        try:
-            value = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ArtifactError(f"Could not read pending {name.replace('_', ' ')} JSON") from exc
+        value = load_json(path, f"pending {name.replace('_', ' ')}")
         if name == "ledger":
             value = public_ledger(value)
         if name == "risk_assessment" and isinstance(value, dict):

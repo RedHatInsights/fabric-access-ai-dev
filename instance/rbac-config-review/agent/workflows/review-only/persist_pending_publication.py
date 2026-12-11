@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,32 +22,46 @@ from publication_artifacts import (
     canonical,
     collect_cycle_artifacts,
     digest,
+    load_json,
     validate_bundle,
 )
 from public_comment_safety import PublicContentError, ensure_public_content
 from review_ledger import LedgerError, append_to_body
-from task_document_state import TaskDocumentValidationError, store_state
+from task_document_state import TaskDocumentValidationError, TerminalFindingEditError, store_state
 
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+TERMINAL_EDIT_LIMIT = 2
+TERMINAL_EDIT_KEY = "publication_terminal_edit_retry"
 
 
-def load_json(path: Path, description: str) -> object:
-    try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Could not read {description}: {exc}") from exc
+@dataclass(frozen=True)
+class PublicationScope:
+    head_sha: str
+    base_sha: str
+    operation: str
 
 
-def record_publication_blocker(task_key: str, state_path: Path) -> str | None:
-    state = load_json(state_path, "pending publication state")
-    if not isinstance(state, dict) or state.get("operation") not in ("review", "verify"):
-        return "pending state has no recognized publication operation"
-    head, base = state.get("head_sha"), state.get("base_sha")
-    if (not isinstance(head, str) or not SHA_RE.fullmatch(head)
-            or not isinstance(base, str) or not SHA_RE.fullmatch(base)
-            or task_key != f"review-only:github:{state.get('repo')}#{state.get('pr')}"):
-        return "pending state does not identify the selected task and revision"
+def record_publication_blocker(
+    task_key: str, state_path: Path, *, scope: PublicationScope | None = None,
+    terminal_edit: TerminalFindingEditError | None = None,
+) -> str | None:
+    if not re.fullmatch(r"review-only:github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*", task_key):
+        return "the task key does not identify a GitHub review"
+    if scope is None:
+        try:
+            state = load_json(state_path, "pending publication state")
+        except ArtifactError:
+            return "pending state is unreadable and no dispatched revision was supplied"
+        if not isinstance(state, dict) or state.get("operation") not in ("review", "verify"):
+            return "pending state has no recognized publication operation"
+        head, base = state.get("head_sha"), state.get("base_sha")
+        if (not isinstance(head, str) or not SHA_RE.fullmatch(head)
+                or not isinstance(base, str) or not SHA_RE.fullmatch(base)
+                or task_key != f"review-only:github:{state.get('repo')}#{state.get('pr')}"):
+            return "pending state does not identify the selected task and revision"
+        scope = PublicationScope(head, base, state["operation"])
+    head, base = scope.head_sha, scope.base_sha
 
     memory_call, cleanup = resolve_memory_tools()
     try:
@@ -65,31 +80,55 @@ def record_publication_blocker(task_key: str, state_path: Path) -> str | None:
         pending = metadata.get("pending_publication")
         if isinstance(pending, dict) and pending.get("head_sha") == head and pending.get("base_sha") == base:
             return "a publication is already saved for this revision"
-        if state["operation"] == "verify" and not isinstance(metadata.get("pending_verification"), dict):
+        if scope.operation == "verify" and not isinstance(metadata.get("pending_verification"), dict):
             return "the task no longer has an active verification"
-        blocker = {
-            "reason": "validation",
+
+        revision = {
             "head_sha": head,
             "base_sha": base,
-            "operation": state["operation"],
-            "failed_at": datetime.now(timezone.utc).isoformat(),
+            "operation": scope.operation,
         }
+        changes: dict[str, object] = {TERMINAL_EDIT_KEY: None}
+        retry = None
+        if terminal_edit is not None:
+            fingerprint = {
+                **revision,
+                "finding_id": terminal_edit.finding_id,
+                "document_id": terminal_edit.document_id,
+                "document_revision": terminal_edit.revision,
+            }
+            prior = metadata.get(TERMINAL_EDIT_KEY)
+            attempts = 1
+            if isinstance(prior, dict) and prior.get("fingerprint") == fingerprint:
+                previous_attempts = prior.get("attempts")
+                if type(previous_attempts) is int and 0 < previous_attempts < TERMINAL_EDIT_LIMIT:
+                    attempts += previous_attempts
+            if attempts < TERMINAL_EDIT_LIMIT:
+                changes[TERMINAL_EDIT_KEY] = {"fingerprint": fingerprint, "attempts": attempts}
+                retry = f"terminal finding edit {attempts}/{TERMINAL_EDIT_LIMIT}. Retry still available"
+        if retry is None:
+            changes["publication_blocker"] = {
+                **revision,
+                "reason": "validation",
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            }
         saved = memory_call("task_update", {
-            **selector, "metadata": {"publication_blocker": blocker},
+            **selector, "metadata": changes,
         })
         saved_metadata = saved.get("metadata") if isinstance(saved, dict) else None
-        if not isinstance(saved_metadata, dict) or saved_metadata.get("publication_blocker") != blocker:
-            raise RuntimeError("Bot Memory did not confirm the publication blocker")
-        return None
+        if (not isinstance(saved_metadata, dict)
+                or any(saved_metadata.get(key) != value for key, value in changes.items())):
+            raise RuntimeError("Bot Memory did not confirm the publication failure state")
+        return retry
     finally:
         cleanup()
 
 
 def persist(task_key: str, publication_path: Path, pending_state_path: Path,
-            comment_links_path: Path | None = None) -> dict:
+            comment_links_path: Path | None = None, *, scope: PublicationScope | None = None) -> dict:
     state = load_json(pending_state_path, "pending publication state")
     if not isinstance(state, dict):
-        raise ValueError("Pending publication state must be a JSON object")
+        raise ArtifactError("Pending publication state must be a JSON object")
     if "publication_body" in state or "publication_json" in state:
         raise ArtifactError("Pending state must not copy publication content; the script reads it directly")
     declared_publication = state.get("publication_json_path")
@@ -106,21 +145,23 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
     head = state.get("head_sha")
     base = state.get("base_sha")
     if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-        raise ValueError("Pending state needs a valid GitHub repository")
+        raise ArtifactError("Pending state needs a valid GitHub repository")
     if not isinstance(pr, int) or isinstance(pr, bool) or pr < 1:
-        raise ValueError("Pending state needs a positive PR number")
+        raise ArtifactError("Pending state needs a positive PR number")
     if task_key != f"review-only:github:{repo}#{pr}":
-        raise ValueError("Task key does not match the pending publication repository and PR")
+        raise ArtifactError("Task key does not match the pending publication repository and PR")
     if not isinstance(head, str) or not SHA_RE.fullmatch(head):
-        raise ValueError("Pending state needs a valid head SHA")
+        raise ArtifactError("Pending state needs a valid head SHA")
     if not isinstance(base, str) or not SHA_RE.fullmatch(base):
-        raise ValueError("Pending state needs a valid base SHA")
-    if state.get("operation") not in {"review", "verify"}:
-        raise ValueError("Pending state operation must be review or verify")
+        raise ArtifactError("Pending state needs a valid base SHA")
+    if state.get("operation") not in ("review", "verify"):
+        raise ArtifactError("Pending state operation must be review or verify")
+    if scope is not None and scope != PublicationScope(head, base, state["operation"]):
+        raise ArtifactError("Pending state does not match the dispatched revision and operation")
     verification = state["operation"] == "verify"
     update_count = state.get("update_count")
     if not isinstance(update_count, int) or isinstance(update_count, bool) or update_count < 0:
-        raise ValueError("Pending state needs a non-negative update_count")
+        raise ArtifactError("Pending state needs a non-negative update_count")
 
     body = publication["body"]
     links = load_comment_links(comment_links_path)
@@ -220,13 +261,14 @@ def persist(task_key: str, publication_path: Path, pending_state_path: Path,
 
         saved_document = store_state(task_key, repo, pr, review_state, verification=verification)
 
-        if existing != pending or current_metadata.get("publication_blocker") is not None:
+        cleared = {"publication_blocker": None, TERMINAL_EDIT_KEY: None}
+        if existing != pending or any(current_metadata.get(key) is not None for key in cleared):
             updated = memory_call("task_update", {
                 "external_key": task_key,
                 "source_type": "github",
                 "metadata": {
                     "pending_publication": pending,
-                    "publication_blocker": None,
+                    **cleared,
                 },
             })
             if not isinstance(updated, dict):
@@ -264,18 +306,38 @@ def main() -> None:
                         help="JSON object containing recovery metadata other than the body")
     parser.add_argument("--comment-links", type=Path,
                         help="Optional finding links used to refresh a previously persisted body")
+    parser.add_argument("--head-sha", help="The head SHA supplied by preflight")
+    parser.add_argument("--base-sha", help="The base SHA supplied by preflight")
+    parser.add_argument("--operation", choices=("review", "verify"),
+                        help="The publication operation for this work item")
     args = parser.parse_args()
+    scope = None
+    if any(value is not None for value in (args.head_sha, args.base_sha, args.operation)):
+        if (not SHA_RE.fullmatch(args.head_sha or "") or not SHA_RE.fullmatch(args.base_sha or "")
+                or args.operation is None):
+            parser.error("--head-sha, --base-sha and --operation must identify the dispatched work together")
+        scope = PublicationScope(args.head_sha, args.base_sha, args.operation)
     try:
         print(json.dumps(persist(
-            args.task_key, args.publication, args.pending_state, args.comment_links
+            args.task_key, args.publication, args.pending_state, args.comment_links, scope=scope,
         )))
     except (OSError, ValueError, RuntimeError) as exc:
-        if isinstance(exc, (ArtifactError, LedgerError, PublicContentError, TaskDocumentValidationError)):
+        if isinstance(exc, (
+            ArtifactError, LedgerError, PublicContentError, TaskDocumentValidationError, TerminalFindingEditError,
+        )):
+            terminal_edit = exc if isinstance(exc, TerminalFindingEditError) else None
             try:
-                skipped = record_publication_blocker(args.task_key, args.pending_state)
+                skipped = record_publication_blocker(
+                    args.task_key, args.pending_state, scope=scope, terminal_edit=terminal_edit,
+                )
                 if skipped is not None:
                     print(f"Publication blocker was not recorded: {skipped}.", file=sys.stderr)
                 else:
+                    if terminal_edit is not None:
+                        print(
+                            f"Terminal finding edit retry limit reached ({TERMINAL_EDIT_LIMIT} matching failures).",
+                            file=sys.stderr,
+                        )
                     print(
                         "Automatic retry blocked for this revision. Use a new /review-bot re-review request.",
                         file=sys.stderr,
