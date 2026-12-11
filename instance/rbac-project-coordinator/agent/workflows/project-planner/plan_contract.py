@@ -213,9 +213,21 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
                 or repository not in set(manifest.get("available_repositories", []))):
             errors.append(f"{ticket_id} routing needs a configured repository")
         existing_ticket = next((item for item in manifest.get("implementation_tickets", []) if item.get("key") == ticket_id), None)
+        if existing_ticket and manifest.get("placement_required") and existing_ticket.get("repo_labels") != [f"repo:{repository}"]:
+            errors.append(f"{ticket_id} routing must preserve its confirmed Jira repository placement")
         if existing_ticket and routing.get("lane") == "agent" and existing_ticket.get("assignee"):
             errors.append(f"{ticket_id} is assigned to a human and cannot be routed to an agent")
-        if existing_ticket and "team_id" in existing_ticket and routing.get("lane") == "agent":
+        delegation = (
+            manifest.get("delegated_implementations", {}).get(repository)
+            if isinstance(repository, str) else None
+        )
+        if routing.get("lane") == "agent" and (delegation or routing.get("agent")):
+            if (
+                not delegation or not existing_ticket or existing_ticket.get("team_id") != delegation["team_id"]
+                or routing.get("agent") != delegation["agent"]
+            ):
+                errors.append(f"{ticket_id} requires its Jira Team's configured delegation for {repository}")
+        elif existing_ticket and "team_id" in existing_ticket and routing.get("lane") == "agent":
             team = manifest.get("team") if isinstance(manifest.get("team"), dict) else {}
             control_team_id = str(
                 manifest.get("control_team_id")
@@ -324,6 +336,11 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
         if isinstance(item, dict) and QUESTION_ID_RE.fullmatch(str(item.get("id") or ""))
     }
     prior_question_ids = set(prior_questions_by_id)
+    carried_resolutions = {
+        str(item.get("question_id")): item
+        for item in manifest.get("carried_question_resolutions", [])
+        if isinstance(item, dict) and item.get("question_id")
+    }
     resolutions = plan.get("question_resolutions", [])
     if not isinstance(resolutions, list):
         errors.append("question_resolutions must be a list")
@@ -344,6 +361,8 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
             errors.append(f"{question_id or 'question resolution'} does not cite the current human answer")
         if question_id not in prior_question_ids:
             errors.append(f"{question_id or 'question resolution'} is not present in the prior plan")
+        if question_id in carried_resolutions and resolution != carried_resolutions[question_id]:
+            errors.append(f"{question_id} must preserve its previously cited human resolution")
         if not str(resolution.get("summary") or "").strip():
             errors.append(f"{question_id or 'question resolution'} needs a decision summary")
         decision = resolution.get("decision")
@@ -368,6 +387,8 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
     for question_id in prior_question_ids:
         if question_id not in question_ids and question_id not in resolved_questions:
             errors.append(f"prior blocking question {question_id} must remain open or cite its human resolution")
+    for question_id in sorted(carried_resolutions.keys() - resolved_questions):
+        errors.append(f"{question_id} must carry forward its previously cited human resolution")
 
     for criterion in criteria:
         if not isinstance(criterion, dict):
@@ -527,6 +548,7 @@ def compatibility_assignments(plan: dict, current_keys: set[str]) -> dict[str, d
             "phase": f"phase:{phase(key):02d}",
             "repository": routing.get("repository") or "",
             "lane": routing.get("lane"),
+            **({"agent": routing["agent"]} if routing.get("lane") == "agent" and routing.get("agent") else {}),
         }
     return assignments
 
@@ -568,6 +590,15 @@ def render_approval_sections(plan: dict) -> str:
             lines.append(f"- [ ] **{item.get('id')}** `{item.get('operation')}` `{item.get('ticket_id')}` — {item.get('summary')}")
     else:
         lines.append("- No Jira changes proposed.")
+    delegated = [
+        (ticket["id"], ticket["routing"]["repository"], ticket["routing"]["agent"])
+        for ticket in plan.get("tickets", [])
+        if ticket.get("action") != "remove_from_epic"
+        and ticket["routing"].get("lane") == "agent" and ticket["routing"].get("agent")
+    ]
+    if delegated:
+        lines += ["", "## Owning-team implementation", ""]
+        lines.extend(f"- `{key}` · `{repository}` · `{agent}`" for key, repository, agent in delegated)
     lines += ["", f"Project goal: {plan.get('project_goal')}", "", "Technical design:", str(plan.get('technical_design') or ""), "", "Assumptions:"]
     assumptions = plan.get("assumptions") or []
     lines.extend(f"- {item}" for item in assumptions) if assumptions else lines.append("- None")

@@ -75,6 +75,23 @@ agents:
           - hcc-ai-platform-accessmanagement
       use_repository_label: true
 
+  framework-config:
+    description: Jira implementation agent for insights-chrome in hcc-framework-agent-dev.
+    config_path: instance/framework-config
+    teams:
+      - console_framework
+    repositories:
+      - name: insights-chrome
+        jira:
+          - labels:
+              - "repo:insights-chrome"
+    role: implementation
+    trigger:
+      jira:
+        labels:
+          - hcc-ai-bot
+      use_repository_label: true
+
   rbac-config-pr-label:
     description: Completes the PR cycle and addresses comments on PRs carrying the dev-bot label.
     config_path: instance/rbac-config-pr-label

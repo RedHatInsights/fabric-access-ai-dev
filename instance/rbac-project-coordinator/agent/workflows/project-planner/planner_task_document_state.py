@@ -51,6 +51,7 @@ def _validate_repository_review(record: object, *, published: bool = False) -> d
     errors = validate_review(review, {
         "implementation_tickets": manifest["implementation_tickets"],
         "available_repositories": manifest["available_repositories"],
+        "placement_required": manifest.get("placement_required", False),
     })
     if errors:
         raise TaskDocumentError("Planner repository review failed semantic validation: " + "; ".join(errors[:8]))

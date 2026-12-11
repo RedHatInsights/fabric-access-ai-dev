@@ -112,7 +112,7 @@ def jira_reference(location: str) -> str | None:
 
 def repository_label_hints(request: dict) -> list[str]:
     """Collect allowlist candidates from the control, parent, and child tickets."""
-    issues = [request.get("control"), request.get("parent")]
+    issues = [] if request.get("placement_required") else [request.get("control"), request.get("parent")]
     children = request.get("implementation_tickets") or []
     if isinstance(children, list):
         issues.extend(children)
@@ -420,9 +420,14 @@ def build_context(
         "previous_repository_review": request.get("previous_repository_review"),
         "team": request["team"],
         "agent_routes": request["agent_routes"],
+        **({"placement_required": True} if request.get("placement_required") else {}),
+        **({"delegated_implementations": request["delegated_implementations"]}
+           if request.get("delegated_implementations") else {}),
         "focus": request["focus"],
         "prior_questions": request.get("prior_questions", []),
         "answers": request.get("answers", []),
+        **({"carried_question_resolutions": request["carried_question_resolutions"]}
+           if request.get("carried_question_resolutions") else {}),
         "request_id": request["request_id"],
         "project_documents": project_docs,
         "repo_checkouts": repos,

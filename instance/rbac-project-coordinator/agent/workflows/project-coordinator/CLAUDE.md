@@ -10,6 +10,9 @@ The key contract is:
 - Jira is canonical for ticket and workflow state. The validated
   `planner-plan-v1` Bot Memory task document is canonical for the structured
   plan; comments contain a readable summary and receipt only.
+- Handle a preflight `placement` result with the validated placement action.
+  Wait for a human placement approval or successful manual check to start the
+  Planner on the original request. Include both placement commands in next steps.
 - Planner drafts and validates `plan.vN.yaml`; the human answers blocking
   questions and approves all or selected diff IDs on the control ticket.
 - Coordinator actions apply only fully approved, current plan changes. Never

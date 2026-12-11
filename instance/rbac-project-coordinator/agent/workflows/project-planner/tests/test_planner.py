@@ -671,8 +671,10 @@ def test_planner_collects_and_validates_batched_answers(
         "validation_manifest": planner.planner_validation_manifest(manifest),
     }})
     following = planner.current_request(control_key, "517", parent_key)
-    assert [question["id"] for question in following["prior_questions"]] == ["Q-6", "Q-7"]
-    assert following["answers"] == []
+    # The manifest keeps the resolved questions and their evidence for citation validation.
+    assert {question["id"] for question in following["prior_questions"]} == {"Q-3", "Q-4", "Q-5", "Q-6", "Q-7"}
+    assert following["answers"] == expected_answers
+    assert following["carried_question_resolutions"] == draft["question_resolutions"]
 
 
 def test_legacy_build_to_publish_context_gap(planner, coordinator, jira, monkeypatch, tmp_path):
@@ -831,3 +833,160 @@ def test_cli_build_rejects_wrong_argument_shapes(planner, jira, monkeypatch, cap
     with pytest.raises(SystemExit):
         planner.main()
     assert "parent changed after preflight" in capsys.readouterr().err
+
+
+def test_planner_validates_the_framework_route_for_the_existing_jira_team(planner, jira, monkeypatch):
+    store, _ = jira
+    monkeypatch.delenv("AGENTS_CONFIG_PATH", raising=False)
+    chrome = store["RHCLOUD-102"]
+    chrome["fields"][TEAM_FIELD] = {"id": "ae9633ff-0523-49b5-b99b-16342fc5a327"}
+    chrome["fields"]["labels"] = ["repo:insights-chrome"]
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert request["agent_routes"]["insights-chrome"]["agent"] == "framework-config"
+    route = {"lane": "agent", "repository": "insights-chrome", "agent": "framework-config"}
+    plan = {
+        "schema_version": 1, "plan_version": 1, "epic_key": "RHCLOUD-100",
+        "input_snapshot_hash": request["ticket_snapshot_hash"],
+        "project_goal": "Publish Chrome guidance", "technical_design": "Write a short document",
+        "criteria": [{"id": "AC-1", "text": "Publish the document", "origin": "explicit", "status": "covered"}],
+        "tickets": [{
+            "id": chrome["key"], "action": "keep", "summary": "Publish the document",
+            "description": "Describe the Chrome contract", "criterion_ids": ["AC-1"],
+            "definition_of_done": ["The contract is documented."], "verification": ["Read the document."],
+            "touched_modules": ["docs"], "dependencies": [], "routing": route,
+            "readiness": {
+                "clear_goal": True, "verifiable_done": True, "one_pr_scope": True,
+                "touched_modules_known": True, "dependencies_known": True,
+            },
+        }],
+        "questions": [], "diff": [],
+    }
+    assert planner.validate_plan(plan, planner.planner_validation_manifest(request)) == []
+    route["agent"] = "rbac-config"
+    assert planner.validate_plan(plan, planner.planner_validation_manifest(request)) == [
+        "RHCLOUD-102 requires its Jira Team's configured delegation for insights-chrome",
+    ]
+    chrome["fields"][TEAM_FIELD] = {"id": TEAM_ID}
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert "insights-chrome" not in request["agent_routes"]
+
+
+def test_replanning_preserves_confirmed_scope_drops_and_their_human_evidence(
+    planner, coordinator, jira, monkeypatch,
+):
+    store, _ = jira
+    del store["RHCLOUD-102"]
+    control, parent = "RHCLOUD-101", "RHCLOUD-100"
+    criteria = [
+        {
+            "id": f"AC-{number}", "text": f"Deliver item {number}", "origin": "explicit",
+            "status": "dropped", "dropped_by_human": True,
+        }
+        for number in (3, 4, 5, 10)
+    ]
+    questions = [
+        {"id": f"Q-{index}", "question": "Keep this item?", "criterion_id": criterion["id"]}
+        for index, criterion in enumerate(criteria, start=1)
+    ]
+    answers = [
+        {"question_id": question["id"], "answer": f"Drop {question['criterion_id']}.", "comment_id": "598"}
+        for question in questions
+    ]
+    resolutions = [
+        {
+            "question_id": question["id"], "criterion_id": question["criterion_id"],
+            "decision": "dropped", "summary": answer["answer"], "answer_comment_id": answer["comment_id"],
+        }
+        for question, answer in zip(questions, answers)
+    ]
+    open_question = {"id": "Q-16", "question": "Where should the guide live?"}
+    monkeypatch.setattr(planner, "read_state", lambda *_args: {"data": {
+        "status": "published", "plan_version": 5, "request_comment_id": "504",
+        "published_comment_id": "600", "repository_review": None,
+        "plan": {"questions": [open_question], "question_resolutions": resolutions},
+        "validation_manifest": {"prior_questions": questions, "answers": answers},
+    }})
+    store[control]["fields"]["comment"]["comments"].extend([
+        {"id": "600", "author": {"account_id": "jira-bot"}, "body": (
+            f"{coordinator.PLANNER_HEADING} for {parent}\n\n{coordinator.PLANNER_RECEIPT} 504"
+        )},
+        {"id": "601", "author": {"account_id": "human"}, "body": "answer Q-16: Keep it in the repository."},
+        {"id": "602", "author": {"account_id": "human"}, "body": "/coord plan"},
+    ])
+    request = planner.current_request(control, "602", parent)
+    manifest = planner.planner_validation_manifest(request)
+    assert manifest["carried_question_resolutions"] == resolutions
+    assert {item["question_id"]: item["comment_id"] for item in manifest["answers"]} == {
+        **{item["question_id"]: "598" for item in answers}, "Q-16": "601",
+    }
+    revised = {
+        "schema_version": 1, "plan_version": 6, "epic_key": parent,
+        "input_snapshot_hash": request["ticket_snapshot_hash"],
+        "project_goal": "Preserve the agreed scope", "technical_design": "Publish a short guide",
+        "criteria": criteria, "tickets": [], "questions": [], "diff": [], "assumptions": [],
+        "question_resolutions": [*resolutions, {
+            "question_id": "Q-16", "answer_comment_id": "601", "decision": "confirmed",
+            "summary": "Publish the guide in the repository.",
+        }],
+    }
+    assert planner.validate_plan(revised, manifest) == []
+    published = {
+        "schema_version": 1, "task_key": control, "control_key": control, "parent_key": parent,
+        "request_comment_id": "602", "published_comment_id": "603", "status": "published", "plan_version": 6,
+        "input_snapshot_hash": request["ticket_snapshot_hash"], "ticket_snapshot": request["ticket_snapshot"],
+        "validation_manifest": manifest, "plan": revised, "repository_review": None,
+        "previous_repository_review": None, "pending_repository_review": None,
+    }
+    task_documents = importlib.import_module("planner_task_document_state")
+    assert task_documents.validate_state(published, control, parent) == published
+    revised["question_resolutions"] = revised["question_resolutions"][1:]
+    errors = planner.validate_plan(revised, manifest)
+    assert "Q-1 must carry forward its previously cited human resolution" in errors
+    assert "acceptance criterion AC-3 can be dropped only by a cited human answer" in errors
+
+
+def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):
+    store, _ = jira
+    monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD)
+    child["fields"]["labels"] = ["repo:rbac-config"]
+    data = {
+        "control": control["key"], "parent": "RHCLOUD-100", "request": "504",
+        "command": "506", "accepted": True,
+        "before": {child["key"]: {"team": TEAM_ID, "repos": []}},
+        "rows": {child["key"]: {"team": TEAM_ID, "repos": ["rbac-config"]}},
+    }
+    monkeypatch.setattr(planner.placement, "read", lambda *_args: {"data": data})
+    replies = []
+    monkeypatch.setattr(planner, "comment_control", lambda request, _: replies.append(request))
+    items = control["fields"]["comment"]["comments"]
+    items.extend([
+        {"id": "505", "author": {"account_id": "jira-bot"},
+         "body": "Placement proposal\n\nCoordinator action: placement-proposal-504"},
+        {"id": "506", "author": {"account_id": "human"}, "body": "/coord placement check\nThanks."},
+    ])
+    with pytest.raises(ValueError, match="publish the placement confirmation"):
+        planner.current_request(control["key"], "504", "RHCLOUD-100")
+    assert replies == []
+    items.append({
+        "id": "507", "author": {"account_id": "jira-bot"},
+        "body": "Coordinator action: placement-ready-504-506",
+    })
+    request = planner.current_request(control["key"], "504", "RHCLOUD-100")
+    assert request["placement_required"] is True
+    assert request["focus"] == "Focus on rollout"
+    assert request["implementation_tickets"][0]["repo_labels"] == ["repo:rbac-config"]
+    child["fields"]["labels"] = ["repo:insights-rbac"]
+    with pytest.raises(ValueError, match="placement is missing or changed"):
+        planner.current_request(control["key"], "504", "RHCLOUD-100")
+    assert len(replies) == 1
+    assert replies[0]["action_id"] == "placement-result-504-506"
+    assert "/coord placement check" in replies[0]["body"]
+    items.append({
+        "id": "508", "author": {"account_id": "jira-bot"},
+        "body": "Child placement changed.\n\nCoordinator action: placement-result-504-506",
+    })
+    with pytest.raises(ValueError, match="publish the placement confirmation"):
+        planner.current_request(control["key"], "504", "RHCLOUD-100")
+    assert len(replies) == 1

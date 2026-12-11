@@ -9,6 +9,7 @@ Jira handoff labels. `instance/rbac-config-review/agent/review-context.yaml`
 contains review guidance only and is not the handoff registry.
 Follow the `teams` reference in the `rbac-project-coordinator` entry to the
 top-level team in `shared-agents.yaml`; read its `name`, `jira_team_id`, and
-`jira_team_field_id`. Require the control
-ticket's Team ID to match the catalog. Include all direct work tickets of its
-parent in coordination and use Team ownership to determine implementation routing.
+`jira_team_field_id`. Require the catalog's Jira project and control label.
+Before planning, the Coordinator validates Team and repository placement for
+all direct work tickets. Use their
+confirmed placement and the catalog to determine implementation routing.

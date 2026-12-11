@@ -23,7 +23,9 @@ test("coordinator preflight declares current catalog settings without project se
     project: "RHCLOUD",
     includeBacklog: true,
     blocked_retry_minutes: 120,
+    placement_required: true,
   });
+  assert.equal(coordinator.preflightEnv.BOT_COORDINATOR_PLACEMENT_REQUIRED, String(entry.with.placement_required));
   assert.equal(containsSecretTemplate(entry.with), false);
   assert.equal(coordinator.sandboxEnv.FABRIC_JIRA_PROJECT, undefined);
   assert.equal(entry.with.controlLabel, coordinatorAgent.trigger.jira.labels[0]);

@@ -3,6 +3,16 @@
     "url": "https://github.com/platex-rehor-bot/insights-rbac.git",
     "upstream": "https://github.com/project-kessel/insights-rbac.git"
   },
+  "insights-chrome": {
+    "url": "https://github.com/RedHatInsights/insights-chrome.git",
+    "upstream": "https://github.com/RedHatInsights/insights-chrome.git",
+    "readonly": true,
+    "delegated_implementation": {
+      "agent": "framework-config",
+      "team_id": "ae9633ff-0523-49b5-b99b-16342fc5a327",
+      "label": "hcc-ai-bot"
+    }
+  },
   "rbac-config": {
     "url": "https://github.com/platex-rehor-bot/rbac-config.git",
     "upstream": "https://github.com/project-kessel/rbac-config.git"

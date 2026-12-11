@@ -17,7 +17,8 @@ sys.path.insert(0, str(Path.cwd() / ".claude" / "skills"))
 sys.path.insert(0, str(Path.cwd() / "presets" / "shared" / "preflight"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project-coordinator"))
 from actions import (  # noqa: E402
-    COMMAND_HELP_FOOTER, bot_registry, coordinator_repositories, coordinator_trigger_label, implementation_bot,
+    COMMAND_HELP_FOOTER, bot_registry, comment_control, coordinator_repositories, coordinator_trigger_label,
+    delegated_handoff_labels, implementation_bot, require_config,
 )
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_helpers import (  # noqa: E402
@@ -28,6 +29,7 @@ from coordinator_helpers import (  # noqa: E402
     bot_team_config,
     comment_body,
     comments,
+    delegated_implementations,
     is_bot_authored,
     is_plan_repo_label,
     key_of,
@@ -50,6 +52,7 @@ from coordinator_helpers import (  # noqa: E402
 from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
 from plan_contract import load_plan, render_approval_sections, validate_plan  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
+import placement  # noqa: E402
 from repository_review import render_review, render_team_suggestions, validate_review  # noqa: E402
 
 COMMENT_LIMIT = 100
@@ -104,6 +107,7 @@ def operational_planning_labels(implementation_label: str | None = None) -> set[
 def stable_planner_inputs(data: dict, implementation_label: str | None = None) -> dict:
     """Drop only workflow-owned labels, retaining user labels as planning context."""
     ignored_labels = operational_planning_labels(implementation_label)
+    ignored_labels.update(route["label"] for route in data.get("delegated_implementations", {}).values())
 
     def planning_labels(raw):
         if not isinstance(raw, list):
@@ -275,7 +279,7 @@ def current_request(
     team_field_id = team["jira_team_field_id"]
     if control_key.split("-", 1)[0] != team["jira-project"]:
         raise ValueError("Control ticket project differs from the bot catalog")
-    if team_id(control, team_field_id) != team["jira_team_id"]:
+    if not placement.enabled() and team_id(control, team_field_id) != team["jira_team_id"]:
         raise ValueError("Control ticket Team ID differs from the bot catalog")
     ensure_task_record(
         control_key,
@@ -303,6 +307,7 @@ def current_request(
     previous_review = None
     prior_questions = []
     answers: dict[str, dict] = {}
+    carried_resolutions = []
     if saved_plan is not None:
         state = saved_plan["data"]
         if state["status"] in {"mapping", "prepared"}:
@@ -315,6 +320,7 @@ def current_request(
             if prior_review:
                 previous_review = repository_review_payload(prior_review)
             saved_inputs = state["validation_manifest"]
+            carried_resolutions = saved_inputs.get("carried_question_resolutions", [])
             prior_questions = saved_inputs.get("prior_questions", [])
             answers = {answer["question_id"]: answer for answer in saved_inputs.get("answers", [])}
             if state["request_comment_id"] != comment_id:
@@ -395,6 +401,22 @@ def current_request(
     if re.fullmatch(r"customfield_\d+", team_field_id):
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
         children = implementation_children(siblings, control, team_field_id, control_label)
+        if placement.enabled():
+            try:
+                placement.require_accepted(
+                    control, comment_id, children, team_field_id,
+                    placement.catalog_pairs(bot_registry(), load_project_repos(), team_field_id, team["jira-project"]),
+                )
+            except placement.PlacementConfirmationError as exc:
+                if exc.command_id is not None:
+                    comment_control({
+                        "control_key": control_key,
+                        "action_id": f"placement-result-{comment_id}-{exc.command_id}",
+                        "comment_type": "Ticket placement",
+                        "body": str(exc),
+                        "next_steps": ["Review the Jira Team and repo labels, then post /coord placement check."],
+                    }, require_config())
+                raise
         implementation_tickets = [
             issue_context(item, team_field_id, team)
             for item in children
@@ -403,6 +425,19 @@ def current_request(
         ticket_snapshot_hash = ticket_plan_digest(ticket_snapshot)
     if previous_review and previous_review.get("ticket_snapshot_hash") != ticket_snapshot_hash:
         previous_review = None
+    if previous_plan:
+        carried_resolutions = previous_plan.get("question_resolutions", [])
+    if carried_resolutions:
+        resolved_ids = {resolution["question_id"] for resolution in carried_resolutions}
+        previous_inputs = saved_state["validation_manifest"]
+        if previous_plan:
+            prior_questions.extend(
+                item for item in previous_inputs["prior_questions"] if item["id"] in resolved_ids
+            )
+        # Preserve the cited evidence from the validated plan for closed questions.
+        answers.update({
+            item["question_id"]: item for item in previous_inputs["answers"] if item["question_id"] in resolved_ids
+        })
     repo_catalog = json.loads((REVIEW_AGENT / "project-repos.json").read_text(encoding="utf-8"))
     context = yaml.safe_load((REVIEW_AGENT / "review-context.yaml").read_text(encoding="utf-8"))
     profiles = context.get("repositories") if isinstance(context, dict) else None
@@ -427,35 +462,60 @@ def current_request(
             "docs": profile.get("docs") or [],
         }
     implementation = implementation_bot()
-    agent_name = next(name for name, agent in bot_registry()["agents"].items() if agent == implementation)
-    available = sorted(set(load_project_repos()) & coordinator_repositories()
-                       & {repo["name"] for repo in implementation["repositories"]})
+    catalog = bot_registry()
+    agent_name = next(name for name, agent in catalog["agents"].items() if agent == implementation)
+    native_repositories = set(load_project_repos()) & coordinator_repositories() & {
+        repo["name"] for repo in implementation["repositories"]
+    }
+    child_teams = {ticket["team_id"] for ticket in implementation_tickets if ticket.get("team_id")}
+    delegated = {}
+    warnings = []
+    for repository, route in delegated_implementations().items():
+        if route["team_id"] not in child_teams:
+            continue
+        try:
+            delegated_handoff_labels(repository, route, catalog)
+        except ValueError as error:
+            warnings.append(str(error))
+        else:
+            delegated[repository] = route
     agent_routes = {
         name: {"agent": agent_name, "config_path": implementation["config_path"],
                "trigger": implementation["trigger"]}
-        for name in available
+        for name in sorted(native_repositories)
     }
+    for name, route in delegated.items():
+        agent = catalog["agents"][route["agent"]]
+        agent_routes[name] = {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]}
+    available_repositories = native_repositories | delegated.keys()
+    if placement.enabled():
+        available_repositories.update(
+            label[5:] for ticket in implementation_tickets for label in ticket["repo_labels"]
+        )
     data = {
         "control_key": control_key,
         "comment_id": comment_id,
+        **({"placement_required": True} if placement.enabled() else {}),
         "plan_version": plan_version,
         "control": control_context,
         "parent": parent_context,
         "implementation_tickets": implementation_tickets,
         "ticket_snapshot": ticket_snapshot,
         "ticket_snapshot_hash": ticket_snapshot_hash,
-        "available_repositories": available,
+        "available_repositories": sorted(available_repositories),
         "repository_context": repository_context,
         "previous_repository_review": previous_review,
         "team": team,
         "agent_routes": agent_routes,
+        **({"delegated_implementations": delegated} if delegated else {}),
         "focus": focus,
         "prior_questions": prior_questions,
         "answers": [answers[key] for key in sorted(answers)],
+        **({"carried_question_resolutions": carried_resolutions} if carried_resolutions else {}),
         "docs_base": docs_base,
         "docs_glob": os.getenv("BOT_PLANNER_DOCS_GLOB", "").strip() or "*.md",
         "docs_allowed_repositories": sorted(docs_repos),
-        "warnings": [],
+        "warnings": warnings,
     }
     request_id = planner_request_id(data, implementation["trigger"]["jira"]["labels"][0])
     return {**data, "request_id": request_id}
@@ -507,13 +567,18 @@ def planner_validation_manifest(manifest: dict) -> dict:
     return {
         "plan_version": manifest["plan_version"],
         "control_team_id": (manifest.get("team") or {}).get("jira_team_id", ""),
+        **({"placement_required": True} if manifest.get("placement_required") else {}),
         "parent": {"key": manifest.get("parent_key") or parent.get("key")},
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),
         "available_repositories": manifest.get("available_repositories", []),
+        **({"delegated_implementations": manifest["delegated_implementations"]}
+           if manifest.get("delegated_implementations") else {}),
         "context_available": manifest.get("context_available", True),
         "answers": manifest.get("answers", []),
         "prior_questions": manifest.get("prior_questions", []),
+        **({"carried_question_resolutions": manifest["carried_question_resolutions"]}
+           if manifest.get("carried_question_resolutions") else {}),
     }
 
 
@@ -852,7 +917,7 @@ def publish(manifest_path: Path) -> dict:
         reviewers = alternative_agents(catalog, "review", plan_data["tickets"])
         default_implementation = DEFAULT_AGENTS["implementation"]
         default_review = DEFAULT_AGENTS["review"]
-        body += f"- **Implementation** defaults to `{default_implementation}`. Choose one agent for the plan."
+        body += f"- **Implementation** defaults to `{default_implementation}` for the control Team's tickets."
         if implementations:
             commands = ", ".join(f"`implementation: {name}`" for name in implementations)
             body += f" Add {commands} below your approval to choose an alternative."
