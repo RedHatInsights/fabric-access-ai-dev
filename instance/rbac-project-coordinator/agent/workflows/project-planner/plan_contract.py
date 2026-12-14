@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 
 import yaml
 
-from coordinator_helpers import is_complete, requires_placement
+from coordinator_helpers import COMPLETED_TICKET_EDIT_ACTIONS, is_complete, requires_placement
 
 PLAN_ID_RE = re.compile(r"(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)\Z")
 JIRA_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
@@ -90,7 +90,7 @@ def load_plan(text: str) -> dict:
     return plan
 
 
-def validate_plan(plan: dict, manifest: dict) -> list[str]:
+def validate_plan(plan: dict, manifest: dict, *, allow_legacy_completed_edits: bool = False) -> list[str]:
     """Return all deterministic contract errors without mutating Jira."""
     errors: list[str] = []
     if plan.get("schema_version") != 1:
@@ -148,7 +148,11 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
     if not context_available and tickets:
         errors.append("a context-free plan must be question-only and contain no tickets")
         tickets = []
-    existing = {str(item.get("key")) for item in manifest.get("implementation_tickets", [])}
+    existing_by_key = {str(item.get("key")): item for item in manifest.get("implementation_tickets", [])}
+    existing = set(existing_by_key)
+    completed = {
+        key for key, item in existing_by_key.items() if is_complete(item)
+    } if not allow_legacy_completed_edits else set()
     tickets_by_id: dict[str, dict] = {}
     resources_by_ticket: dict[str, tuple[list[str], list[dict]]] = {}
     for ticket in tickets:
@@ -167,6 +171,8 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
             errors.append(f"{ticket_id} is new work and must use action: create")
         elif expected_action is None and action == "create":
             errors.append(f"{ticket_id} is an existing Jira ticket and cannot use action: create")
+        elif ticket_id in completed and action in COMPLETED_TICKET_EDIT_ACTIONS:
+            errors.append(f"{ticket_id} is completed and cannot use action {action}")
         if not str(ticket.get("summary") or "").strip() or not str(ticket.get("description") or "").strip():
             errors.append(f"{ticket_id or 'ticket'} needs a summary and description")
         done = ticket.get("definition_of_done")
@@ -190,7 +196,7 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
             routing = {}
         if routing.get("lane") == "human" and not str(routing.get("reason") or "").strip():
             errors.append(f"{ticket_id} human routing needs a reason")
-        existing_ticket = next((item for item in manifest.get("implementation_tickets", []) if item.get("key") == ticket_id), None)
+        existing_ticket = existing_by_key.get(ticket_id)
         exempt = bool(existing_ticket and manifest.get("placement_required") and not requires_placement(existing_ticket))
         if exempt and not is_complete(existing_ticket) and routing.get("lane") != "human":
             errors.append(f"{ticket_id} is marked human-only and must stay human-routed")
@@ -474,15 +480,21 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
             if not DIFF_ID_RE.fullmatch(diff_id) or diff_id in seen:
                 errors.append(f"diff id is invalid or duplicated: {diff_id or '<empty>'}")
             seen.add(diff_id)
-            if diff.get("ticket_id") not in tickets_by_id:
+            ticket_id, operation = diff.get("ticket_id"), diff.get("operation")
+            planned_ticket = tickets_by_id.get(ticket_id) if isinstance(ticket_id, str) else None
+            if planned_ticket is None:
                 errors.append(f"{diff_id or 'diff entry'} references an unknown ticket")
-            if (not isinstance(diff.get("operation"), str) or diff.get("operation")
-                    not in {"create", "refine", "split", "remove_from_epic", "link", "route"}):
+            if not isinstance(operation, str) or operation not in {
+                "create", "refine", "split", "remove_from_epic", "link", "route",
+            }:
                 errors.append(f"{diff_id or 'diff entry'} has an unsupported operation")
+            elif (planned_ticket and ticket_id in completed and operation in COMPLETED_TICKET_EDIT_ACTIONS
+                    and operation != planned_ticket.get("action")):
+                errors.append(f"{diff_id} cannot {operation} completed ticket {ticket_id}")
             if not str(diff.get("summary") or "").strip():
                 errors.append(f"{diff_id or 'diff entry'} needs a summary")
-            if diff.get("ticket_id") in tickets_by_id:
-                diff_by_ticket[str(diff.get("ticket_id"))].add(str(diff.get("operation")))
+            if planned_ticket is not None:
+                diff_by_ticket[ticket_id].add(str(operation))
         required_operation = {
             "create": "create",
             "refine": "refine",

@@ -580,6 +580,57 @@ def test_fullsend_approval_routes_each_stage_and_reuses_the_choice_in_later_phas
     ]
 
 
+@pytest.mark.parametrize("completed", ["prerequisite", "dependent"])
+def test_approval_keeps_completed_dependencies_without_writing_links(jira_store, completed):
+    store, writes = jira_store
+    control, prerequisite = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["labels"] = [CONFIG[0], "dev-bot-coordinator:needs-plan"]
+    dependent = issue("RHCLOUD-103", labels=["phase:02"])
+    store[dependent["key"]] = dependent
+    completed_child = prerequisite if completed == "prerequisite" else dependent
+    completed_child["fields"]["status"] = {"name": "Done"}
+    control["fields"]["comment"]["comments"] = []
+    add_planner_comment(control, [prerequisite, dependent], {
+        prerequisite["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+        dependent["key"]: {"phase": "phase:02", "repository": "rbac-config"},
+    })
+    control["fields"]["comment"]["comments"].append({
+        "id": "501", "author": {"account_id": "reviewer"}, "body": "approve all",
+    })
+
+    result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+
+    assert result["handoff_blockers"] == []
+    assert any("Coordinator plan applied:" in comment["body"] for comment in coordinator.comments(control))
+    assert result["dependency_links_created"] == []
+    assert not any(name == "jira_create_issue_link" or args.get("issue_key") == completed_child["key"]
+                   for name, args in writes)
+    current = coordinator.current_planner_plan(control, [prerequisite, dependent], TEAM_FIELD, {"rbac-config"})
+    assert current["current"]
+    assert current["assignments"][dependent["key"]]["dependencies"] == [prerequisite["key"]]
+
+
+@pytest.mark.parametrize("action", ["refine", "split", "remove_from_epic"])
+def test_approval_refuses_edits_to_children_closed_after_publication(jira_store, action):
+    store, writes = jira_store
+    control, ticket = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    ticket_key = ticket["key"]
+    control["fields"]["comment"]["comments"] = []
+    add_planner_comment(control, [ticket], {
+        ticket_key: {"phase": "phase:01", "repository": "rbac-config"},
+    }, diff=[{"id": "D1", "ticket_id": ticket_key, "operation": action}],
+       tickets=[{"id": ticket_key, "action": action}])
+    control["fields"]["comment"]["comments"].append({
+        "id": "501", "author": {"account_id": "reviewer"}, "body": "approve all",
+    })
+    ticket["fields"]["status"] = {"name": "Closed"}
+
+    with pytest.raises(ValueError, match=rf"{ticket_key} is completed.*{action}"):
+        actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+
+    assert writes == []
+
+
 def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_store, monkeypatch):
     store, writes = jira_store
     control, ticket = store["RHCLOUD-101"], store["RHCLOUD-102"]

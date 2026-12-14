@@ -333,6 +333,15 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
             "id": "Q-1", "question": "Who owns publication of this guide?", "ticket_ids": ["RHCLOUD-102"],
         }]
     assert planner.validate_plan(plan, manifest) == []
+    if repository_form == "closed":
+        for action in ("refine", "split", "remove_from_epic"):
+            ticket = plan["tickets"][0]
+            plan["diff"] = [{"id": "D1", "ticket_id": ticket["id"], "operation": action, "summary": "Edit ticket"}]
+            assert f"D1 cannot {action} completed ticket RHCLOUD-102" in planner.validate_plan(plan, manifest)
+            ticket["action"] = action
+            assert f"RHCLOUD-102 is completed and cannot use action {action}" in planner.validate_plan(plan, manifest)
+            ticket["action"] = "keep"
+        plan["diff"] = []
     manifest_path.with_name("plan.v1.yaml").write_text(json.dumps(plan))
     review_path = manifest_path.with_name("repository-review.yaml")
     review_path.write_text(json.dumps({

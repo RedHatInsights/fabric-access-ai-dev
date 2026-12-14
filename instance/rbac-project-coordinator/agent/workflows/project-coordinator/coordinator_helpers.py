@@ -72,6 +72,7 @@ def bot_team_config(bot_id: str) -> dict:
 PHASE_RE = re.compile(r"^phase:(\d{2})$")
 JQL_VALUE_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 COMPLETE_STATUSES = frozenset({"done", "closed", "resolved", "release pending"})
+COMPLETED_TICKET_EDIT_ACTIONS = frozenset({"refine", "split", "remove_from_epic"})
 START_STATUSES = frozenset({"new", "backlog", "refinement", "to do"})
 UNASSIGNED_MARKERS = frozenset({"", "unassigned", "unassigned user"})
 PLANNER_COMMAND = re.compile(r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?:[ \t]+(.+))?", re.IGNORECASE)

@@ -62,7 +62,9 @@ def _validate_repository_review(record: object, *, published: bool = False) -> d
     return record
 
 
-def validate_state(value: object, control_key: str, parent_key: str | None = None) -> dict:
+def validate_state(
+    value: object, control_key: str, parent_key: str | None = None, *, reading_saved_state: bool = False,
+) -> dict:
     try:
         from jsonschema import Draft202012Validator
     except ImportError as exc:
@@ -141,7 +143,11 @@ def validate_state(value: object, control_key: str, parent_key: str | None = Non
             sys.path.insert(0, str(planner_dir))
         from plan_contract import validate_plan
 
-        contract_errors = validate_plan(plan, manifest)
+        # Keep earlier plans readable so a fresh request can replace them.
+        # New prepared plans and Coordinator approval enforce the completed-ticket rule.
+        contract_errors = validate_plan(
+            plan, manifest, allow_legacy_completed_edits=reading_saved_state or value["status"] == "published",
+        )
         if contract_errors:
             raise TaskDocumentError("Planner plan failed semantic validation: " + "; ".join(contract_errors[:8]))
     previous_review = value.get("previous_repository_review")
@@ -253,7 +259,7 @@ def read_state(control_key: str, parent_key: str | None = None) -> dict | None:
         })
         if not isinstance(result, dict) or result.get("name") != DOC_NAME:
             raise TaskDocumentError("Bot Memory could not read the Coordinator task document")
-        state = validate_state(result.get("data"), control_key, parent_key)
+        state = validate_state(result.get("data"), control_key, parent_key, reading_saved_state=True)
         return {"id": result.get("id"), "revision": result.get("revision"), "data": state}
     finally:
         cleanup()
@@ -282,7 +288,7 @@ def store_state(control_key: str, state: object, *, restart_from: dict | None = 
             })
             if not isinstance(current, dict) or not isinstance(current.get("data"), dict):
                 raise TaskDocumentError("Existing Coordinator task document cannot be read safely")
-            previous = validate_state(current["data"], control_key)
+            previous = validate_state(current["data"], control_key, reading_saved_state=True)
             if restart_from is not None and (
                 current.get("id") != restart_from.get("id")
                 or current.get("revision") != restart_from.get("revision")

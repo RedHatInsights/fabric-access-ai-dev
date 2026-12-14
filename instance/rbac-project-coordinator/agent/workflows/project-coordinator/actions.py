@@ -25,6 +25,7 @@ from coordinator_helpers import (  # noqa: E402
     COORDINATOR_ROLE_PREFIX,
     coordinator_request_line,
     COORD_STATES,
+    COMPLETED_TICKET_EDIT_ACTIONS,
     HUMAN_READY_LABEL,
     JQL_VALUE_RE,
     OWN_COMMENT_PREFIX,
@@ -445,7 +446,7 @@ def ensure_block_link(blocked_key: str, blocker_key: str) -> bool:
     """Create and verify the Jira Blocks link, with the blocker on inwardIssue."""
     current = get_issue(blocked_key)
     blockers, _ = linked_issues(current)
-    if blocker_key in blockers:
+    if blocker_key in blockers or is_complete(current) or is_complete(get_issue(blocker_key)):
         return False
     call_write("jira_create_issue_link", {
         "link_type": "Blocks",
@@ -474,9 +475,15 @@ def write_definition_of_done(issue_key: str, plan_version: object, ticket: dict)
     return True
 
 
+def require_open_for_plan_edit(issue: dict, action: str) -> None:
+    if is_complete(issue):
+        raise ValueError(f"{key_of(issue)} is completed. Cannot apply {action}. Run /coord plan again.")
+
+
 def update_planned_ticket(ticket_key: str, ticket: dict, source: dict) -> bool:
     """Apply an approved refinement to an existing ticket's title and scope."""
     issue = get_issue(ticket_key)
+    require_open_for_plan_edit(issue, ticket["action"])
     summary = str(ticket.get("summary") or "").strip()
     description = str(ticket.get("description") or "").strip()
     if not summary or not description:
@@ -507,6 +514,7 @@ def remove_ticket_from_epic(ticket_key: str, expected_parent: str) -> bool:
     issue = get_issue(ticket_key)
     if parent_key(issue) != expected_parent:
         return False
+    require_open_for_plan_edit(issue, "remove_from_epic")
     parent = get_issue(expected_parent)
     parent_type = value(parent, "issuetype") or value(parent, "issue_type") or {}
     parent_name = str(parent_type.get("name") or "").casefold() if isinstance(parent_type, dict) else str(parent_type).casefold()
@@ -1282,6 +1290,13 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         }
     if "dev-bot-coordinator:complete" in labels(control):
         raise ValueError("Setup approval cannot change a complete project plan")
+    child_keys = {key_of(child) for child in children}
+    for planned in planner_plan.get("tickets", []):
+        if isinstance(planned, dict) and planned.get("id") in child_keys:
+            action = planned.get("action")
+            if action in COMPLETED_TICKET_EDIT_ACTIONS:
+                child = checked_child(control, planned["id"], team_field_id)
+                require_open_for_plan_edit(child, action)
     choices = approval_choices(control, comment_id, planner_plan["comment_id"], APPROVAL_RE, coordinator_request_line)
     if placement.enabled():
         pending = [ticket for ticket in planner_plan["tickets"] if re.fullmatch(r"P-[1-9][0-9]*", ticket["id"])]
@@ -1376,14 +1391,10 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
                 source = (planner_plan.get("input_ticket_snapshot") or {}).get(proposal_id)
                 if not isinstance(source, dict):
                     raise ValueError(f"Planner refinement {proposal_id} has no original ticket snapshot")
-                child = checked_child(control, proposal_id, team_field_id)
-                if not is_complete(child):
-                    update_planned_ticket(proposal_id, planned, source)
-            elif action == "remove_from_epic":
-                if proposal_id in {key_of(child) for child in children}:
-                    child = checked_child(control, proposal_id, team_field_id)
-                    if not is_complete(child):
-                        remove_ticket_from_epic(proposal_id, parent)
+                checked_child(control, proposal_id, team_field_id)
+                update_planned_ticket(proposal_id, planned, source)
+            elif action == "remove_from_epic" and proposal_id in child_keys:
+                remove_ticket_from_epic(proposal_id, parent)
         control = get_issue(key_of(control))
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
         children = implementation_children(siblings, control, team_field_id, control_label)
@@ -1561,7 +1572,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         if blocked_key not in current_keys or is_complete(fresh_children[blocked_key]):
             continue
         for blocker_key in assignment.get("dependencies", []):
-            if blocker_key not in current_keys:
+            if blocker_key not in current_keys or is_complete(fresh_children[blocker_key]):
                 continue
             if ensure_block_link(blocked_key, blocker_key):
                 dependency_links_created.append({"blocked": blocked_key, "blocker": blocker_key})
