@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+from coordinator_helpers import requires_placement
+
+
+def exempt_tickets(manifest: dict) -> set[str]:
+    if not manifest.get("placement_required"):
+        return set()
+    return {item["key"] for item in manifest["implementation_tickets"] if not requires_placement(item)}
+
+
+def unresolved_tickets(tickets: list[dict], manifest: dict, hints: set[str]) -> list[str]:
+    exempt = exempt_tickets(manifest)
+    return sorted(
+        item["ticket_id"] for item in tickets if item["ticket_id"] not in exempt
+        and (item["repository"] is None or f"repo:{item['repository']}" not in hints)
+    )
+
 def validate_review(review: dict, manifest: dict) -> list[str]:
     entries = review.get("tickets") if isinstance(review, dict) else None
     if not isinstance(entries, list):
         return ["repository review must have a tickets list"]
     expected = {item["key"]: item for item in manifest.get("implementation_tickets", [])}
     repositories = set(manifest.get("available_repositories", []))
+    exempt = exempt_tickets(manifest)
     seen: set[str] = set()
     errors: list[str] = []
     for entry in entries:
@@ -24,7 +41,9 @@ def validate_review(review: dict, manifest: dict) -> list[str]:
         repository = entry.get("repository")
         if repository is not None and (not isinstance(repository, str) or repository not in repositories):
             errors.append(f"{key} repository must be configured or null")
-        if manifest.get("placement_required") and expected[key].get("repo_labels") != [f"repo:{repository}"]:
+        if manifest.get("placement_required") and (
+            key not in exempt or repository is not None
+        ) and expected[key].get("repo_labels") != [f"repo:{repository}"]:
             errors.append(f"{key} repository review must preserve confirmed Jira placement")
         if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
             errors.append(f"{key} needs an evidence or clarification reason")
@@ -33,14 +52,16 @@ def validate_review(review: dict, manifest: dict) -> list[str]:
     return errors
 
 
-def render_review(review: dict) -> str:
+def render_review(review: dict, manifest: dict) -> str:
     entries = review["tickets"]
     if not entries:
         return "## Repository mapping\n\nNo existing tickets to map. Repositories for new work are chosen during planning."
     lines = ["## Repository mapping", "", "| # | Ticket | Repository | Evidence or question |", "|---|---|---|---|"]
+    exempt = exempt_tickets(manifest)
     for number, item in enumerate(entries, start=1):
         reason = item["reason"].replace("|", "\\|").replace("\n", " ")
-        lines.append(f"| {number} | {item['ticket_id']} | {item.get('repository') or 'Needs human input'} | {reason} |")
+        repository = item.get("repository") or ("No repository needed" if item["ticket_id"] in exempt else "Needs human input")
+        lines.append(f"| {number} | {item['ticket_id']} | {repository} | {reason} |")
     return "\n".join(lines)
 
 

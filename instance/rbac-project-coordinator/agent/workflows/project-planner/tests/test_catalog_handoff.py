@@ -48,6 +48,7 @@ def test_planner_reads_team_from_configured_catalog(planner, monkeypatch, tmp_pa
     monkeypatch.setattr(planner, "get_issue", lambda key, **_kwargs: issues[key])
     monkeypatch.setattr(planner, "search_all", lambda *_args: [control, child])
 
+    monkeypatch.setattr(planner.placement, "enabled", lambda: False)
     request = planner.current_request("SYNTH-1", "7", "SYNTH-2")
     assert [item["key"] for item in request["implementation_tickets"]] == ["SYNTH-3"]
     assert request["team"]["jira_labels"] == ["team-label"]

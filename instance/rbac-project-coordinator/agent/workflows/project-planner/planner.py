@@ -53,7 +53,7 @@ from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa:
 from plan_contract import load_plan, render_approval_sections, validate_plan  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
 import placement  # noqa: E402
-from repository_review import render_review, render_team_suggestions, validate_review  # noqa: E402
+from repository_review import render_review, render_team_suggestions, unresolved_tickets, validate_review  # noqa: E402
 
 COMMENT_LIMIT = 100
 REVIEW_AGENT = Path(__file__).resolve().parents[4] / "rbac-config-review" / "agent"
@@ -508,6 +508,7 @@ def current_request(
     if placement.enabled():
         available_repositories.update(
             label[5:] for ticket in implementation_tickets for label in ticket["repo_labels"]
+            if label[5:] in repo_catalog
         )
     data = {
         "control_key": control_key,
@@ -688,10 +689,7 @@ def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
         f"repo:{item['repository']}" for item in review["tickets"]
         if item.get("repository") and f"repo:{item['repository']}" not in selected
     })
-    unresolved = [
-        item["ticket_id"] for item in review["tickets"]
-        if item.get("repository") is None or f"repo:{item['repository']}" in missing_labels
-    ]
+    unresolved = unresolved_tickets(review["tickets"], manifest, selected)
     record = repository_review_record(manifest, review, unresolved, None)
     staged = stage_repository_review(manifest, record)
     effective = staged.get("pending_repository_review") or staged["repository_review"]
@@ -717,7 +715,7 @@ def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
         stage_repository_review(manifest, record)
         return {"status": "needs_input" if unresolved else "ready", "unresolved": unresolved, "comment_id": record["comment_id"]}
     body = f"PLANNER: Planner update - Repository mapping for {request['parent']['key']}\n\n"
-    body += render_review({"tickets": effective["tickets"]})
+    body += render_review({"tickets": effective["tickets"]}, manifest)
     team_suggestions = render_team_suggestions(manifest)
     if team_suggestions:
         body += "\n\n" + team_suggestions
@@ -782,10 +780,7 @@ def require_repository_review(manifest: dict, plan: dict | None) -> dict:
         return review
     mappings = {item["ticket_id"]: item["repository"] for item in review["tickets"]}
     selected = repository_label_hints(manifest)
-    unresolved = {
-        ticket_id for ticket_id, repository in mappings.items()
-        if repository is None or f"repo:{repository}" not in selected
-    }
+    unresolved = set(unresolved_tickets(review["tickets"], manifest, selected))
     needs_info = review.get("needs_info", [])
     if not isinstance(needs_info, list) or any(not isinstance(item, str) for item in needs_info):
         raise ValueError("Repository review needs_info must be a list of ticket keys")
