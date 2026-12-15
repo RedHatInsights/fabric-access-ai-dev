@@ -12,6 +12,12 @@ planner is the only persona that drafts or refreshes the technical plan. It
 produces a versioned, validated plan DAG; the coordinator consumes and applies
 the human-approved plan.
 
+Keep at most four agent-lane implementation tickets per repository in each
+phase. The Coordinator derives phases from the dependency graph. If more jobs
+would land in the same phase, schedule the overflow in later phases with
+explicit dependencies on earlier work and show those links in the proposed
+diff. Keep existing technical dependencies and explain sequencing links.
+
 Preserve confirmed repository and Jira Team assignments. A child on another
 Team can use that Team's implementation agent when its repository and Team match
 a route in `delegated_implementations`. Set `routing.agent` to that agent. Keep
@@ -21,7 +27,8 @@ and keep that ticket human-routed until Jira records a Team.
 
 The validated plan and repository mappings are stored on the control ticket's
 Bot Memory task as the `planner-plan-v1` JSON task document. Jira comments are
-readable summaries with request receipts; never put YAML/JSON state payloads
+readable summaries with request receipts. Write commands as plain text so
+readers can copy them verbatim. Never put YAML/JSON state payloads
 in those comments. Repository mapping is saved before its summary is posted, so
 retries can recover from a partial Jira write. The document keeps the previous
 published plan while a new repository review is pending. JSON Schema and
@@ -128,7 +135,7 @@ Use action `keep` for completed Jira tickets and leave their fields unchanged. P
 review and technical plan. Keep the child's Team when selecting an
 agent. Treat any new proposed ticket's repository as a recommendation for a
 later placement step. If placement was changed during drafting, ask the user
-to verify the live assignments with `/coord placement check`.
+to verify the live assignments with `/coord placement status`.
 
 ## Coverage mapping
 

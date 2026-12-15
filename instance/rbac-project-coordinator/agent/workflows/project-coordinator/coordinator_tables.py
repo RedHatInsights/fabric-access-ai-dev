@@ -17,15 +17,20 @@ NEXT_SECTION = re.compile(
 
 # Leave room below Jira's comment limit for the heading, next steps and actions.
 TABLE_BODY_LIMIT = 27_000
+CELL_LINE_BREAK = "\u2028"
 
 
 def table_cell(text: str) -> str:
-    """Keep Jira text on one line and escape Markdown table delimiters."""
-    return re.sub(r"([\\|`*_\[\]<>])", r"\\\1", " ".join(text.split()))
+    """Keep Jira text on one line and prevent it from adding table columns."""
+    # Jira's Markdown converter splits on ASCII pipes even when escaped.
+    text = " ".join(text.split()).replace("|", "｜")
+    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", text)
 
 
-def jira_field_text(field: object) -> str:
-    text = comment_body({"body": field})
+def jira_field_text(field: object, *, include_link_targets: bool = False) -> str:
+    text = comment_body(
+        {"body": field}, preserve_hard_breaks=include_link_targets, include_link_targets=include_link_targets,
+    )
     # ADF without readable text can fall back to JSON in the comment parser.
     if isinstance(field, dict) and text.startswith("{") and text == json.dumps(field, sort_keys=True):
         return ""
@@ -75,16 +80,61 @@ def ticket_table(tickets: list[dict]) -> str:
     return bounded_table(rows, "tickets")
 
 
-def agent_table(agents: dict) -> str:
+def trigger_cell(trigger: object) -> str:
+    if not isinstance(trigger, dict):
+        return "—"
+    lines = []
+    delimiters = str.maketrans({"|": "｜", "`": "′"})
+    for provider, title in (("jira", "Jira"), ("github", "GitHub"), ("gitlab", "GitLab")):
+        config = trigger.get(provider)
+        if not isinstance(config, dict):
+            continue
+        for key, label in (("labels", "labels"), ("comment", "comment"), ("eligible_authors", "authors")):
+            values = config.get(key)
+            if isinstance(values, str):
+                values = [values]
+            if not isinstance(values, list):
+                continue
+            delimiter = "" if key == "comment" else "`"
+            text = ", ".join(
+                f"{delimiter}{' '.join(value.split()).translate(delimiters)}{delimiter}"
+                for value in values if isinstance(value, str) and value.strip()
+            )
+            if text:
+                repository_label = (
+                    " + repository label"
+                    if provider == "jira" and key == "labels" and trigger.get("use_repository_label") is True
+                    else ""
+                )
+                lines.append(f"{title} {label} {text}{repository_label}")
+    return CELL_LINE_BREAK.join(lines) or "—"
+
+
+def render_agent_catalog(catalog: dict) -> str:
+    agents = catalog["agents"]
     if not agents:
         return "The shared catalog has no agents."
-    rows = ["| Agent | Repositories |", "| --- | ---: |"]
-    for name, agent in sorted(agents.items()):
-        repositories = {
-            repo["name"] for repo in agent.get("repositories") or []
+    teams = catalog.get("teams", {})
+    rows = ["| Agent | Team | Role | Trigger | Repositories |", "| --- | --- | --- | --- | --- |"]
+    for name, entry in sorted(agents.items()):
+        agent = entry if isinstance(entry, dict) else {}
+        team_names = []
+        refs = agent.get("teams")
+        for ref in refs if isinstance(refs, list) else []:
+            team = teams.get(ref) if isinstance(teams, dict) and isinstance(ref, str) else None
+            if isinstance(team, dict) and isinstance(team.get("name"), str):
+                team_names.append(table_cell(team["name"]))
+        role = table_cell(agent["role"]) if isinstance(agent.get("role"), str) else "—"
+        configured_repos = agent.get("repositories")
+        repositories = sorted({
+            repo["name"] for repo in configured_repos
             if isinstance(repo, dict) and isinstance(repo.get("name"), str) and repo["name"]
-        }
-        rows.append(f"| {table_cell(name)} | {len(repositories)} |")
+        }) if isinstance(configured_repos, list) else []
+        # Keep the Markdown row on one line. The patched Jira converter turns
+        # these separators into ADF hard breaks inside the repository cell.
+        bullets = CELL_LINE_BREAK.join(f"• {table_cell(repo)}" for repo in repositories)
+        trigger = trigger_cell(agent.get("trigger"))
+        rows.append(f"| {table_cell(name)} | {', '.join(team_names) or '—'} | {role} | {trigger} | {bullets or '—'} |")
     return bounded_table(rows, "agents")
 
 

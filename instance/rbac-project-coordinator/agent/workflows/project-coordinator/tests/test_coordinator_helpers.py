@@ -225,7 +225,8 @@ def test_search_walks_cloud_cursor_and_server_offset(monkeypatch):
 
 
 @pytest.fixture
-def jira_store(monkeypatch):
+def jira_store(monkeypatch, tmp_path):
+    monkeypatch.setattr(actions, "IMPLEMENTATION_HANDOFF_STATE", tmp_path / "handoffs")
     monkeypatch.setattr(actions, "require_active_task", lambda _key: None)
     PLANNER_STATES.clear()
     planner_dir = Path(__file__).resolve().parents[1].parent / "project-planner"
@@ -396,6 +397,21 @@ def test_handoff_rechecks_team(jira_store):
     with pytest.raises(ValueError, match="current PLANNER plan"):
         actions.handoff({"control_key": "RHCLOUD-101", "ticket_key": "RHCLOUD-102", "repos": ["rbac-config"]}, CONFIG)
     assert len(writes) == write_count
+
+
+def test_repository_capacity_waits_until_another_epic_frees_a_slot(jira_store):
+    store, writes = jira_store
+    for index in range(4):
+        key = f"RHCLOUD-{200 + index}"
+        store[key] = issue(key, parent="RHCLOUD-199", labels=["repo:rbac-config", CONFIG[2]])
+    store["RHCLOUD-204"] = issue("RHCLOUD-204", parent="RHCLOUD-199", labels=["repo:turnpike", CONFIG[2]])
+    request = approved_handoff(store)
+    with pytest.raises(ValueError, match="4 unfinished implementation handoffs; limit 4"):
+        actions.handoff(request, CONFIG)
+    assert writes == []
+
+    store["RHCLOUD-200"]["fields"]["status"]["name"] = "Release Pending"
+    assert actions.handoff(request, CONFIG)["triggered"] is True
 
 
 @pytest.mark.parametrize("status", ["Closed", "Done", "Resolved", "Release Pending"])
@@ -831,8 +847,8 @@ def test_list_tickets_posts_the_live_epic_table_once(jira_store, monkeypatch):
     control = store["RHCLOUD-101"]
     first = store["RHCLOUD-102"]
     first["fields"]["description"] = (
-        "Document the v2 contract | rollout.\n\n"
-        "h3. Acceptance criteria: Specify error responses.\n"
+        "Document the v2 contract for role/(definitions|permissions).\n\n"
+        "h3. Acceptance criteria: Specify read|write errors.\n"
         "- Include one example.\n"
         "Background\n"
         "Check the draft locally."
@@ -862,22 +878,33 @@ def test_list_tickets_posts_the_live_epic_table_once(jira_store, monkeypatch):
     body = payload["comment"]
     assert "| Ticket | Short description | Acceptance criteria |" in body
     assert (
-        r"| RHCLOUD-102 | Document the v2 contract \| rollout. | "
-        "Cover authorization. • Specify error responses. • Include one example. |" in body
+        "| RHCLOUD-102 | Document the v2 contract for role/(definitions｜permissions). | "
+        "Cover authorization. • Specify read｜write errors. • Include one example. |" in body
     )
+    assert all(len(row.strip("|").split("|")) == 3 for row in body.split("\n") if row.startswith("|"))
     assert "| RHCLOUD-103 | Framework docs | Not specified |" in body
     assert "Check the draft locally." not in body
     assert "RHCLOUD-104" not in body and "RHCLOUD-105" not in body
 
 
-def test_list_agents_counts_only_the_active_catalog_repositories(jira_store, monkeypatch):
+def test_list_agents_shows_cross_team_catalog_and_repository_bullets(jira_store, monkeypatch):
     store, writes = jira_store
     monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
     monkeypatch.setattr(actions, "search_all", lambda *_args: pytest.fail("Agents needs no child search"))
-    monkeypatch.setattr(actions, "bot_registry", lambda: {"agents": {
-        "reviewer": {"repositories": [{"name": "notifications"}, {"name": "rbac"}, {"name": "rbac"}]},
-        "coordinator": {},
-    }})
+    monkeypatch.setattr(actions, "bot_registry", lambda: {
+        "teams": {"framework": {"name": "Console - Framework"}},
+        "agents": {
+            "reviewer": {
+                "repositories": [{"name": "notifications"}, {"name": "rbac"}, {"name": "rbac"}],
+                "trigger": {"github": {"comment": "/review", "eligible_authors": ["dependabot[bot]"]}},
+            },
+            "coordinator": {},
+            "framework-config": {
+                "teams": ["framework"], "role": "implementation", "repositories": [{"name": "insights-chrome"}],
+                "trigger": {"jira": {"labels": ["hcc-ai-bot"]}, "use_repository_label": True},
+            },
+        },
+    })
     control = store["RHCLOUD-101"]
     control["fields"]["comment"]["comments"].append({
         "id": "600", "author": {"account_id": "reviewer"}, "body": "/coord agents",
@@ -886,8 +913,37 @@ def test_list_agents_counts_only_the_active_catalog_repositories(jira_store, mon
     assert actions.dispatch({
         "action": "list", "control_key": control["key"], "request_comment_id": "600",
     })["commented"] is True
-    table = [line for line in writes[0][1]["comment"].splitlines() if line.startswith("|")]
-    assert table == ["| Agent | Repositories |", "| --- | ---: |", "| coordinator | 0 |", "| reviewer | 2 |"]
+    body = writes[0][1]["comment"]
+    rows = [line for line in body.split("\n") if line.startswith("|")]
+    assert rows == [
+        "| Agent | Team | Role | Trigger | Repositories |",
+        "| --- | --- | --- | --- | --- |",
+        "| coordinator | — | — | — | — |",
+        "| framework-config | Console - Framework | implementation | Jira labels `hcc-ai-bot` + repository label | • insights-chrome |",
+        "| reviewer | — | — | GitHub comment /review\u2028GitHub authors `dependabot[bot]` | • notifications\u2028• rbac |",
+    ]
+
+
+def test_plain_language_roster_reply_can_use_the_catalog_as_its_body(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    monkeypatch.setattr(actions, "bot_registry", lambda: {"agents": {
+        "framework-config": {"role": "implementation", "repositories": [{"name": "insights-chrome"}]},
+    }})
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"]["comments"].append({
+        "id": "600", "author": {"account_id": "reviewer"}, "body": "Which agents are available?",
+    })
+    request = {
+        "action": "comment", "control_key": control["key"], "action_id": "reply-600",
+        "include_agent_catalog": True, "next_steps": ["Check the current plan for ticket routing."],
+    }
+
+    assert actions.dispatch(request)["commented"] is True
+    assert actions.dispatch(request)["commented"] is False
+    [(tool, payload)] = writes
+    assert tool == "jira_add_comment"
+    assert "| framework-config | — | implementation | — | • insights-chrome |" in payload["comment"]
 
 
 def test_freeform_coord_question_remains_coordinator_feedback(jira_store):
@@ -983,10 +1039,13 @@ def test_coordinator_comment_appends_dynamic_next_steps_footer(jira_store):
     assert "### Possible next steps" in comment
     assert "- Confirm the insights-rbac repo choice." in comment
     assert "- Add the missing assignee before handoff." in comment
-    assert "`/coord plan`" in comment
-    assert "`approve all`" in comment
-    assert "`/coord status`" in comment
-    assert "`/coord complete`" in comment
+    action_help = comment.split("**Actions:**", 1)[1]
+    assert "`" not in action_help
+    assert "- /coord plan —" in action_help
+    assert "- /coord placement status —" in action_help
+    assert "- approve all or approve D1,D2 —" in action_help
+    assert "- /coord status —" in action_help
+    assert "- /coord complete —" in action_help
 
 
 def test_coordinator_comment_requires_footer_suggestions(jira_store):
@@ -1149,16 +1208,19 @@ def test_jira_identity_failure_surfaces_cause_without_leaking_secrets(monkeypatc
         coordinator.authenticated_jira_bot_id.cache_clear()
 
 
-@pytest.mark.parametrize("manual", [False, True])
-def test_placement_confirms_every_child_without_control_team_or_repo(jira_store, bot_memory, monkeypatch, manual):
+@pytest.mark.parametrize("verb", ["approve", "status", "check"])
+def test_placement_confirms_every_child_without_control_team_or_repo(jira_store, bot_memory, monkeypatch, verb):
     store, writes = jira_store
+    manual = verb != "approve"
+    catalog_header = "| Agent | Team | Role | Trigger | Repositories |"
     monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
     control, access = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"].pop(TEAM_FIELD)
     control["fields"]["labels"] = [CONFIG[0]]
     access["fields"].pop(TEAM_FIELD)
-    access["fields"]["summary"] = "Add a rule to rbac-config"
+    access["fields"]["summary"] = "Add ARCHITECTURE.md with pipeline diagram to rbac-config"
+    access["fields"]["description"] = "Document the pipeline from rbac-config through app-interface to insights-rbac."
     route = coordinator.delegated_implementations()["insights-chrome"]
     labels = ["track-progress"]
     framework = issue("RHCLOUD-103", team=route["team_id"], labels=labels, summary="Document the menu")
@@ -1176,6 +1238,10 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
     assert "Current Jira Team | Current repository | Proposed Jira Team" in items[-1]["body"]
     assert (
+        "| 1 | RHCLOUD-102 | — | — | Console - Access | rbac-config | Proposed change |"
+        in items[-1]["body"]
+    )
+    assert (
         "| 2 | RHCLOUD-103 | Console - Framework | — | Console - Framework | insights-chrome | Proposed change |"
         in items[-1]["body"]
     )
@@ -1185,7 +1251,8 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     assert initial["revision"] == 1
     assert set(initial["data"]["rows"]) == {access["key"], framework["key"]}
     assert "/coord placement approve" in items[-1]["body"]
-    assert "/coord placement check" in items[-1]["body"]
+    assert "/coord placement status" in items[-1]["body"]
+    assert catalog_header not in items[-1]["body"]
     assert [name for name, _ in writes] == ["jira_add_comment"]
 
     def command(command_id, body):
@@ -1193,8 +1260,8 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         return actions.placement.run(actions, {**request, "request_comment_id": command_id}, CONFIG)
 
     items.extend([
-        {"id": "1000", "author": {"account_id": "reviewer"}, "body": "/coord placement check"},
-        {"id": "1001", "author": {"account_id": "reviewer"}, "body": "/coord placement check\nThanks."},
+        {"id": "1000", "author": {"account_id": "reviewer"}, "body": "/coord placement status"},
+        {"id": "1001", "author": {"account_id": "reviewer"}, "body": "/coord placement status\nThanks."},
     ])
     older = actions.placement.run(actions, {**request, "request_comment_id": "1000"}, CONFIG)
     assert older["status"] == "placement_superseded"
@@ -1202,7 +1269,12 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     assert not any(name == "jira_update_issue" for name, _ in writes)
 
     if manual:
-        assert command("1100", "/coord placement check")["tickets"] == ["RHCLOUD-102", "RHCLOUD-103"]
+        assert command("1100", f"/coord placement {verb}")["tickets"] == ["RHCLOUD-102", "RHCLOUD-103"]
+        assert catalog_header in items[-1]["body"]
+        assert (
+            "| framework-config | Console - Framework | implementation | Jira labels `hcc-ai-bot`"
+            " + repository label | • insights-chrome |" in items[-1]["body"]
+        )
         assert not any(name == "jira_update_issue" for name, _ in writes)
         # A proposal written by the earlier version must not overwrite ownership.
         mismatched = initial["data"]
@@ -1214,15 +1286,18 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         access["fields"][TEAM_FIELD] = TEAM_ID
         access["fields"]["labels"].append("repo:rbac-config")
         framework["fields"]["labels"].append("repo:rbac-config")
-        assert command("1102", "/coord placement check")["tickets"] == [framework["key"]]
+        assert command("1102", f"/coord placement {verb}")["tickets"] == [framework["key"]]
         assert "repository supported by the selected Team" in items[-1]["body"]
         framework["fields"]["labels"].remove("repo:rbac-config")
         framework["fields"]["labels"].append("repo:insights-chrome")
         command_id = "1103"
     else:
         command_id = "1100"
-    verb = "check" if manual else "approve"
     assert command(command_id, f"/coord placement {verb}\nThanks.")["status"] == "placement_accepted"
+    assert (catalog_header in items[-1]["body"]) == manual
+    if manual:
+        assert "• app-interface\u2028• cloudwatch-aggregator" in items[-1]["body"]
+    assert items[-1]["body"].splitlines()[-1] == f"Coordinator action: placement-ready-500-{command_id}"
     assert coordinator.team_id(framework, TEAM_FIELD) == route["team_id"]
     assert coordinator.team_id(access, TEAM_FIELD) == TEAM_ID
     assert set(framework["fields"]["labels"]) == {"repo:insights-chrome", "track-progress"}
@@ -1246,9 +1321,40 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     assert len(writes) == write_count
 
 
+@pytest.mark.parametrize(("summary", "description", "labels", "hints", "expected"), [
+    ("Document the pipeline", "Put the diagram in RBAC-CONFIG.", [], set(), "rbac-config"),
+    ("Document the pipeline", {"type": "doc", "version": 1, "content": [
+        {"type": "paragraph", "content": [
+            {"type": "text", "text": "Add a diagram in "},
+            {"type": "text", "text": "rbac-", "marks": [{"type": "code"}]},
+            {"type": "text", "text": "config"},
+        ]},
+    ]}, [], set(), "rbac-config"),
+    ("Document the pipeline", {"type": "doc", "version": 1, "content": [
+        {"type": "paragraph", "content": [{
+            "type": "text", "text": "Add a diagram to this repository",
+            "marks": [{"type": "link", "attrs": {"href": "https://github.com/project-kessel/rbac-config"}}],
+        }]},
+    ]}, [], set(), "rbac-config"),
+    ("Document the pipeline", "This affects insights-rbac and rbac-config.", [], set(), "rbac-config"),
+    ("Document the pipeline", "Add a diagram.", [], set(), "rbac-config"),
+    ("Document the pipeline", "Add a diagram.", [], {"insights-rbac"}, "insights-rbac"),
+    ("Document rbac-config", "This affects rbac-config.", ["repo:insights-rbac"], set(), "insights-rbac"),
+    ("Document insights-rbac", "Add a diagram.", ["repo:rbac-config", "repo:insights-rbac"], set(), "insights-rbac"),
+    ("Document insights-rbac", "Add a diagram.", ["repo:insights-chrome"], set(), "insights-rbac"),
+])
+def test_placement_uses_child_repository_evidence(summary, description, labels, hints, expected):
+    child = issue("RHCLOUD-102", summary=summary, description=description, labels=labels)
+    pairs = {(TEAM_ID, repo): "Console - Access" for repo in ("rbac-config", "insights-rbac")}
+    pairs[("framework-team", "insights-chrome")] = "Console - Framework"
+    before = actions.placement.assignments([child], TEAM_FIELD)
+    rows = actions.placement.proposals([child], before, hints, pairs)
+    assert rows == {child["key"]: {"team": TEAM_ID, "repos": [expected]}}
+
+
 def test_information_tables_handle_empty_lists_and_media_only_descriptions():
     assert actions.ticket_table([]) == "The Epic has no direct work tickets."
-    assert actions.agent_table({}) == "The shared catalog has no agents."
+    assert actions.render_agent_catalog({"agents": {}}) == "The shared catalog has no agents."
     media = {"type": "doc", "version": 1, "content": [
         {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": "file-id"}}]},
     ]}

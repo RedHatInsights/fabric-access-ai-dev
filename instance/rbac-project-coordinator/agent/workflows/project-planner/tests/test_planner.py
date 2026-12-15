@@ -458,13 +458,16 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     assert posted[0]["issue_key"] == "RHCLOUD-101"
     assert "Technical plan for RHCLOUD-100" in posted[0]["comment"]
     next_steps = posted[0]["comment"].split("### Possible next steps", 1)[1].split("**Actions:**", 1)[0]
-    assert "`/coord triage all`" in next_steps
-    assert "`/coord triage RHCLOUD-102`" in next_steps
+    assert "/coord triage all" in next_steps
+    assert "/coord triage RHCLOUD-102" in next_steps
+    assert "`/coord" not in next_steps
+    assert "`implementation:" not in next_steps
+    assert "`review:" not in next_steps
     assert ("Start with tickets that have blocking questions" in next_steps) is (repository is None and not exempt)
     assert "**Implementation** defaults to `rbac-config`" in next_steps
     assert "**Review** defaults to `rbac-config-review`" in next_steps
-    assert ("`implementation: fullsend-implementation`" in next_steps) is (repository_form == "fullsend")
-    assert ("`review: rbac-config-review, fullsend-review`" in next_steps) is (repository_form == "fullsend")
+    assert ("implementation: fullsend-implementation" in next_steps) is (repository_form == "fullsend")
+    assert ("review: rbac-config-review, fullsend-review" in next_steps) is (repository_form == "fullsend")
     assert f"{coordinator.PLANNER_RECEIPT} 504" in posted[0]["comment"]
     saved = planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]
     assert saved["status"] == "published"
@@ -817,6 +820,18 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     }
 
     assert contract.validate_plan(plan, manifest) == []
+    for number in range(2, 6):
+        plan["tickets"].append({
+            **plan["tickets"][0], "id": f"P-{number}", "touched_modules": [f"rbac.module{number}"],
+        })
+        plan["diff"].append({**plan["diff"][0], "id": f"D{number}", "ticket_id": f"P-{number}"})
+    assert contract.validate_plan(plan, manifest) == []
+    [error] = contract.validate_plan(plan, manifest, enforce_phase_capacity=True)
+    assert "Move P-5 to a later phase with explicit dependencies" in error
+
+    plan["tickets"][-1]["dependencies"] = ["P-1", "P-2", "P-3", "P-4"]
+    assert contract.validate_plan(plan, manifest, enforce_phase_capacity=True) == []
+    assert "phase:02 · rbac-config · P-5" in contract.render_approval_sections(plan)
 
 
 def test_legacy_request_uses_deployment_settings_and_checks_parent(planner, jira, monkeypatch):
@@ -1075,7 +1090,7 @@ def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira
     items.extend([
         {"id": "505", "author": {"account_id": "jira-bot"},
          "body": "Placement proposal\n\nCoordinator action: placement-proposal-504"},
-        {"id": "506", "author": {"account_id": "human"}, "body": "/coord placement check\nThanks."},
+        {"id": "506", "author": {"account_id": "human"}, "body": "/coord placement status\nThanks."},
     ])
     with pytest.raises(ValueError, match="publish the placement confirmation"):
         planner.current_request(control["key"], "504", "RHCLOUD-100")
@@ -1093,7 +1108,7 @@ def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira
         planner.current_request(control["key"], "504", "RHCLOUD-100")
     assert len(replies) == 1
     assert replies[0]["action_id"] == "placement-result-504-506"
-    assert "/coord placement check" in replies[0]["body"]
+    assert "/coord placement status" in replies[0]["body"]
     items.append({
         "id": "508", "author": {"account_id": "jira-bot"},
         "body": "Child placement changed.\n\nCoordinator action: placement-result-504-506",

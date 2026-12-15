@@ -382,7 +382,7 @@ def comments(issue: dict) -> list[dict]:
     return items
 
 
-def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
+def comment_body(comment: dict, *, preserve_hard_breaks: bool = False, include_link_targets: bool = False) -> str:
     body = comment.get("body") or ""
     if isinstance(body, str):
         stripped = body.strip()
@@ -399,6 +399,7 @@ def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
             return body
 
     parts: list[str] = []
+    links: list[str] = []
 
     def collect(node) -> None:
         if isinstance(node, list):
@@ -408,6 +409,18 @@ def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
         if not isinstance(node, dict):
             return
         node_type = node.get("type")
+        if include_link_targets:
+            attrs = node.get("attrs")
+            if (
+                node_type in {"inlineCard", "blockCard"}
+                and isinstance(attrs, dict) and isinstance(attrs.get("url"), str)
+            ):
+                links.append(attrs["url"])
+            marks = node.get("marks")
+            for mark in marks if isinstance(marks, list) else []:
+                attrs = mark.get("attrs") if isinstance(mark, dict) and mark.get("type") == "link" else None
+                if isinstance(attrs, dict) and isinstance(attrs.get("href"), str):
+                    links.append(attrs["href"])
         if node_type == "text":
             text = node.get("text")
             if isinstance(text, str):
@@ -441,7 +454,7 @@ def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
             parts.append("\n")
 
     collect(body)
-    flattened = "".join(parts).strip()
+    flattened = "\n".join(["".join(parts).strip(), *links]).strip()
     return flattened if flattened else json.dumps(body, sort_keys=True)
 
 
@@ -1166,7 +1179,8 @@ def evaluate(
                         "prerequisite_history": prerequisite_history(ticket["key"]),
                     })
                 continue
-            if AGENT_READY_LABEL not in issue_labels or ticket["implementation_labeled"]:
+            if (AGENT_READY_LABEL not in issue_labels or ticket["implementation_labeled"]
+                    or ticket["phase_labels"] != [current_phase]):
                 continue
             child_repos = {label[5:] for label in ticket["repo_labels"]}
             blockers: list[str] = []

@@ -446,7 +446,7 @@ def current_request(
                         "action_id": f"placement-result-{comment_id}-{exc.command_id}",
                         "comment_type": "Ticket placement",
                         "body": str(exc),
-                        "next_steps": ["Review the Jira Team and repo labels, then post /coord placement check."],
+                        "next_steps": ["Review the Jira Team and repo labels, then post /coord placement status."],
                     }, require_config())
                 raise
         implementation_tickets = [
@@ -544,7 +544,7 @@ def current_request(
 def validate_draft(manifest_path: Path, plan_path: Path) -> dict:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     plan = load_plan(plan_path.read_text(encoding="utf-8"))
-    errors = validate_plan(plan, manifest)
+    errors = validate_plan(plan, manifest, enforce_phase_capacity=True)
     return {"status": "valid" if not errors else "invalid", "errors": errors}
 
 
@@ -829,10 +829,10 @@ def publish(manifest_path: Path) -> dict:
     if not plan_text.strip() or len(plan_text) > 24_000:
         raise ValueError("plan.vN.yaml must contain between 1 and 24,000 characters")
     plan_data = load_plan(plan_text)
-    errors = validate_plan(plan_data, manifest)
+    errors = validate_plan(plan_data, manifest, enforce_phase_capacity=True)
     if errors:
         raise ValueError("Plan validation failed: " + "; ".join(errors))
-    plan_body = render_approval_sections(plan_data)
+    plan_body = render_approval_sections(plan_data, manifest)
     team_suggestions = render_team_suggestions(manifest)
     if team_suggestions:
         plan_body += "\n\n" + team_suggestions
@@ -906,25 +906,25 @@ def publish(manifest_path: Path) -> dict:
         selection = ",".join(question_keys[:3] or existing_keys[:1])
         offer = "Start with tickets that have blocking questions" if question_keys else "Check a specific ticket"
         body += (
-            f"- {offer} with `/coord triage {selection}`. "
-            "Use `/coord triage all` to check every direct Epic child.\n"
+            f"- {offer} with /coord triage {selection}. "
+            "Use /coord triage all to check every direct Epic child.\n"
         )
     if plan_data.get("questions"):
         body += (
-            "- Answer blocking questions in one comment with a line like `answer Q-1: <answer>` "
-            "for each question. Then request `/coord plan` to publish the revised plan.\n"
+            "- Answer blocking questions in one comment with a line like answer Q-1: <answer> "
+            "for each question. Then request /coord plan to publish the revised plan.\n"
         )
     if plan_data.get("diff"):
         body += (
-            "- After all blocking questions are resolved, approve all proposed changes with `approve all`, "
-            "or approve selected diff IDs with `approve D1,D2`.\n"
+            "- After all blocking questions are resolved, approve all proposed changes with approve all, "
+            "or approve selected diff IDs with approve D1,D2.\n"
             "- The coordinator applies approved changes and dispatches unblocked agent tickets.\n"
         )
     elif not plan_data.get("questions"):
         if plan_data.get("tickets"):
-            body += "- Post `approve all` to apply the plan and start eligible implementation work.\n"
+            body += "- Post approve all to apply the plan and start eligible implementation work.\n"
         else:
-            body += "- Provide project scope and request `/coord plan` again.\n"
+            body += "- Provide project scope and request /coord plan again.\n"
     if plan_data.get("tickets"):
         catalog = bot_registry()
         implementations = alternative_agents(catalog, "implementation", plan_data["tickets"])
@@ -933,14 +933,14 @@ def publish(manifest_path: Path) -> dict:
         default_review = DEFAULT_AGENTS["review"]
         body += f"- **Implementation** defaults to `{default_implementation}` for the control Team's tickets."
         if implementations:
-            commands = ", ".join(f"`implementation: {name}`" for name in implementations)
+            commands = ", ".join(f"implementation: {name}" for name in implementations)
             body += f" Add {commands} below your approval to choose an alternative."
         body += f"\n- **Review** defaults to `{default_review}`."
         if reviewers:
-            commands = ", ".join(f"`review: {name}`" for name in reviewers)
+            commands = ", ".join(f"review: {name}" for name in reviewers)
             body += (
                 f" Add {commands} below your approval to choose another reviewer, "
-                f"or use `review: {default_review}, {reviewers[0]}` to run both on the same PR."
+                f"or use review: {default_review}, {reviewers[0]} to run both on the same PR."
             )
         body += "\n"
     body += "\n"

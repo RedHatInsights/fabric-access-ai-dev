@@ -8,6 +8,7 @@ authorization. Outputs one JSON object; failures exit nonzero.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -75,12 +76,14 @@ from coordinator_agent_routes import (  # noqa: E402
     stage_agents,
     stored_agent_choices,
 )
-from coordinator_tables import agent_table, ticket_table  # noqa: E402
+from coordinator_tables import render_agent_catalog, ticket_table  # noqa: E402
 
 import placement  # noqa: E402
+from plan_contract import IMPLEMENTATION_LIMIT_PER_REPO  # noqa: E402
 from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
 
 STATES = COORD_STATES
+IMPLEMENTATION_HANDOFF_STATE = Path("data/coordinator-handoffs")
 ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 SETUP_PROPOSAL_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
@@ -103,20 +106,20 @@ LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
 COMMAND_HELP_FOOTER = """---
 **Actions:**
-- `/coord plan` — start with a Team and repository placement proposal for the Epic's child tickets, then draft or refresh the technical plan. Add an optional focus after the command.
-- `/coord placement approve` — apply the Coordinator's current child-ticket placement proposal and resume the original plan request.
-- `/coord placement check` — after editing the child tickets in Jira, verify their Teams and repo labels and resume planning once every child is valid.
-- `answer Q-1: <answer>` — answer multiple Planner questions in one comment, one labeled answer per line. Then run `/coord plan`.
-- `/coord status` — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
-- `/coord tickets` — list direct Epic work tickets with a short description and acceptance criteria.
-- `/coord agents` — list the agents in the shared catalog and how many repositories each supports.
-- `/coord ask <question>` — ask about this Epic, its tickets, plan, blockers, or next steps.
-- `/coord triage all` or `/coord triage RHCLOUD-123,RHCLOUD-456` — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
-- Add `using fullsend-triage` to a triage request to send eligible tickets to Fullsend.
-- `approve all` or `approve D1,D2` — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
-- Add `implementation: <agent>` and `review: <agent[,agent]>` on separate lines below the approval to use the agents offered in the plan. Implementation choices apply to the control Team's tickets. Tickets with an owning-team route use the agent shown in the plan. You can choose multiple reviewers.
-- `/coord create plan`, `/coord create phase:01`, or `/coord create P-1,P-2` — create tickets from an applicable Coordinator proposal.
-- `/coord complete` — after verification, move the parent and control ticket to Release Pending."""
+- /coord plan — start with a Team and repository placement proposal for the Epic's child tickets, then draft or refresh the technical plan. Add an optional focus after the command.
+- /coord placement approve — apply the Coordinator's current child-ticket placement proposal and resume the original plan request.
+- /coord placement status — verify the child tickets' Teams and repo labels, show the shared agent catalog, and resume planning once every child is valid.
+- answer Q-1: <answer> — answer multiple Planner questions in one comment, one labeled answer per line. Then run /coord plan.
+- /coord status — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
+- /coord tickets — list direct Epic work tickets with a short description and acceptance criteria.
+- /coord agents — list the agents, their owning Teams, triggers, and repositories from the shared catalog.
+- /coord ask <question> — ask about this Epic, its tickets, plan, blockers, or next steps.
+- /coord triage all or /coord triage RHCLOUD-123,RHCLOUD-456 — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
+- To send eligible tickets to Fullsend, append using fullsend-triage to a triage request.
+- approve all or approve D1,D2 — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
+- Add implementation: <agent> and review: <agent[,agent]> on separate lines below the approval to use the agents offered in the plan. Implementation choices apply to the control Team's tickets. Tickets with an owning-team route use the agent shown in the plan. You can choose multiple reviewers.
+- /coord create plan, /coord create phase:01, or /coord create P-1,P-2 — create tickets from an applicable Coordinator proposal.
+- /coord complete — after verification, move the parent and control ticket to Release Pending."""
 
 
 def require_config() -> tuple[str, str, str]:
@@ -758,6 +761,40 @@ def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
     }
 
 
+def active_implementation_keys(project, repository, label_triggers, catalog, recent_keys):
+    """Count unfinished Jira handoffs for this repository across Epics."""
+    short_label = f"repo:{repository}"
+    search_labels = {short_label}
+    command_triggers = []
+    for agent in catalog["agents"]:
+        try:
+            command, required = comment_route(catalog, "implementation", agent, repository)
+        except ValueError:
+            continue
+        command_triggers.append((command, set(required)))
+        search_labels.update(required)
+    labels_jql = ", ".join(map(json.dumps, sorted(search_labels)))
+    issues = {
+        key_of(issue): issue for issue in search_all(
+            f'project = "{project}" AND labels IN ({labels_jql}) AND statusCategory != Done', "labels,status",
+        )
+    }
+    # Explicit reads cover launches that have not reached the Jira search index yet.
+    issues.update({key: get_issue(key) for key in recent_keys})
+    active = set()
+    for key, issue in issues.items():
+        if not key or is_complete(issue):
+            continue
+        issue_labels = set(labels(issue))
+        if short_label in issue_labels and issue_labels & label_triggers:
+            active.add(key)
+            continue
+        commands = {command for command, required in command_triggers if required <= issue_labels}
+        if commands and any(comment_body(item).strip() in commands for item in comments(get_issue(key))):
+            active.add(key)
+    return active
+
+
 def handoff(
     request: dict,
     config: tuple[str, str, str],
@@ -849,18 +886,37 @@ def handoff(
             raise ValueError("Plan inputs changed during handoff validation; refresh the PLANNER plan and request approval")
         child = next(item for item in current_children if key_of(item) == ticket_key)
     choices = stored_agent_choices(control, planner_plan["plan_digest"]) or {}
-    delegation = approved_delegation(child, planned_assignment, team_field_id, delegated_implementations())
+    repository = planned_assignment["repository"]
+    routes = delegated_implementations()
+    delegation = approved_delegation(child, planned_assignment, team_field_id, routes)
     agent = delegation.get("agent") or choices.get("implementation", DEFAULT_AGENTS["implementation"])
-    if delegation or agent == DEFAULT_AGENTS["implementation"]:
-        handoff_labels = (
-            delegated_handoff_labels(planned_assignment["repository"], delegation, bot_registry())
-            if delegation else repository_handoff_labels(selected_repos, implementation_label)
+    catalog = bot_registry()
+    label_triggers = {implementation_label, routes.get(repository, {}).get("label")}
+    IMPLEMENTATION_HANDOFF_STATE.mkdir(parents=True, exist_ok=True)
+    state_file = IMPLEMENTATION_HANDOFF_STATE / hashlib.sha256(repository.encode()).hexdigest()
+    with state_file.open("a+", encoding="utf-8") as state:
+        fcntl.flock(state, fcntl.LOCK_EX)
+        state.seek(0)
+        recent_keys = set(state.read().splitlines())
+        active = active_implementation_keys(
+            key_of(control).split("-", 1)[0], repository, label_triggers, catalog, recent_keys,
         )
-        set_labels(ticket_key, labels(child) + handoff_labels)
-        triggered = True
-    else:
-        command, handoff_labels = comment_route(bot_registry(), "implementation", agent, planned_assignment["repository"])
-        triggered = dispatch_jira_comment(ticket_key, command, handoff_labels)
+        if len(active - {ticket_key}) >= IMPLEMENTATION_LIMIT_PER_REPO and ticket_key not in active:
+            raise ValueError(f"{repository} has {len(active)} unfinished implementation handoffs; limit {IMPLEMENTATION_LIMIT_PER_REPO}")
+        if ticket_key not in recent_keys:
+            print(ticket_key, file=state, flush=True)
+        if delegation or agent == DEFAULT_AGENTS["implementation"]:
+            handoff_labels = (
+                delegated_handoff_labels(repository, delegation, catalog)
+                if delegation else repository_handoff_labels(selected_repos, implementation_label)
+            )
+            latest_labels = labels(get_issue(ticket_key))
+            triggered = not set(handoff_labels).issubset(latest_labels)
+            if triggered:
+                set_labels(ticket_key, latest_labels + handoff_labels)
+        else:
+            command, handoff_labels = comment_route(catalog, "implementation", agent, repository)
+            triggered = dispatch_jira_comment(ticket_key, command, handoff_labels)
     refreshed_control = get_issue(key_of(control))
     refreshed_children, _ = fresh_assessment(refreshed_control, config)
     return {
@@ -1057,20 +1113,20 @@ def list_control(request: dict, config: tuple[str, str, str]) -> dict:
     )
     selected = LIST_RE.fullmatch(coordinator_request_line(comment_body(command)))[1].lower()
     if selected == "agents":
-        body = agent_table(bot_registry()["agents"])
+        content = {"include_agent_catalog": True}
         next_step = "Use the agent options in the published plan to see which agents can work on this Epic."
     else:
         parent = parent_key(control)
         if not ISSUE_KEY_RE.fullmatch(parent):
             raise ValueError("Control ticket needs a valid parent issue to list tickets")
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
-        body = ticket_table(implementation_children(siblings, control, config[1], config[0]))
-        next_step = "Use `/coord triage all` to check the tickets for missing details and unclear acceptance criteria."
+        content = {"body": ticket_table(implementation_children(siblings, control, config[1], config[0]))}
+        next_step = "Use /coord triage all to check the tickets for missing details and unclear acceptance criteria."
     return comment_control({
         "control_key": key_of(control),
         "action_id": f"list-{selected}-{comment_id}",
         "comment_type": "Epic tickets" if selected == "tickets" else "Agent catalog",
-        "body": body,
+        **content,
         "next_steps": [next_step],
     }, config)
 
@@ -1165,7 +1221,7 @@ def setup_proposal(
         control,
         approval_comment_id,
         APPROVAL_RE,
-        requirement="an explicit approval (for example, `approve all`)",
+        requirement="an explicit approval such as approve all",
         legacy_approval=True,
     )
     if str(approved_comment.get("id") or "") != approval_comment_id:
@@ -1712,7 +1768,7 @@ def create_selection(control: dict, request_comment_id: str, config: tuple[str, 
     )
     match = CREATE_SELECTOR_RE.fullmatch(coordinator_request_line(comment_body(command)))
     if not match:
-        raise ValueError("Use `/coord create plan`, `/coord create phase:NN`, or comma-separated P-IDs")
+        raise ValueError("Use /coord create plan, /coord create phase:NN, or comma-separated P-IDs")
     selector = match[1].casefold()
     if any(
         is_plan_feedback(item) or planner_focus(item) is not None
@@ -1723,7 +1779,7 @@ def create_selection(control: dict, request_comment_id: str, config: tuple[str, 
     children, _ = fresh_assessment(control, config)
     planner_plan = current_planner_plan(control, children, config[1], set(load_project_repos()))
     if not planner_plan["current"]:
-        raise ValueError("A current PLANNER plan is required before creating proposed tickets; post `/coord plan` to initialize or refresh it")
+        raise ValueError("A current PLANNER plan is required before creating proposed tickets. Post /coord plan to initialize or refresh it")
     plan_positions = [
         index for index, item in enumerate(items)
         if str(item.get("id") or "") == str(planner_plan.get("comment_id") or "")
@@ -1961,8 +2017,11 @@ def comment_control(request: dict, config: tuple[str, str, str]) -> dict:
     comment_type = str(request.get("comment_type") or "Status update").strip()
     body = str(request.get("body") or "").strip()
     next_steps = request.get("next_steps")
-    if not action_id or not body:
-        raise ValueError("action_id and body are required")
+    include_agent_catalog = request.get("include_agent_catalog", False)
+    if not isinstance(include_agent_catalog, bool):
+        raise ValueError("include_agent_catalog must be a boolean")
+    if not action_id or not (body or include_agent_catalog):
+        raise ValueError("Provide action_id and either body or include_agent_catalog")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 /-]{0,39}", comment_type):
         raise ValueError("comment_type must be a short, single-line label")
     body_lines = body.splitlines()
@@ -1977,7 +2036,7 @@ def comment_control(request: dict, config: tuple[str, str, str]) -> dict:
         while body_lines and not body_lines[0].strip():
             body_lines.pop(0)
     body = "\n".join(body_lines).strip()
-    if not body:
+    if not body and not include_agent_catalog:
         raise ValueError("body must contain update text after the coordinator heading")
     if not isinstance(next_steps, list) or not 1 <= len(next_steps) <= 5:
         raise ValueError("next_steps must contain between one and five suggestions")
@@ -1996,6 +2055,8 @@ def comment_control(request: dict, config: tuple[str, str, str]) -> dict:
     existing_comments = comments(control)
     if any(is_own_comment(item) and marker in comment_body(item).splitlines() for item in existing_comments):
         return {"control_key": key_of(control), "commented": False, "action_id": action_id}
+    if include_agent_catalog:
+        body = "\n\n".join(filter(None, (body, render_agent_catalog(bot_registry()))))
     update_number = sum(1 for item in existing_comments if is_own_comment(item)) + 1
     footer = "### Possible next steps\n" + "\n".join(f"- {step.strip()}" for step in next_steps)
     heading = f"COORDINATOR: {OWN_COMMENT_PREFIX} - {comment_type} #{update_number}"

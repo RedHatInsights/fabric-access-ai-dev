@@ -185,7 +185,7 @@ Post these commands on the control ticket.
 
 - `/coord status` requests a fresh project status.
 - `/coord tickets` lists direct Epic work tickets with a short description and acceptance criteria. Large tables show how many rows were omitted.
-- `/coord agents` shows the agent names and repository counts from the active shared catalog.
+- `/coord agents` lists every agent in the active shared catalog with its Team, role, trigger, and one bullet per repository in the Repositories cell.
 - `/coord ask <question>` asks a project question, for example `/coord ask What’s blocking phase 01?`. The Coordinator uses the current project context to answer. Plain-language questions also work.
 
 Definition of Ready means the ticket has a clear goal and boundaries,

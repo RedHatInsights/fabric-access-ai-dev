@@ -15,6 +15,7 @@ JIRA_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
 PROPOSAL_ID_RE = re.compile(r"P-[1-9][0-9]*\Z")
 DIFF_ID_RE = re.compile(r"D[1-9][0-9]*\Z")
 QUESTION_ID_RE = re.compile(r"Q-[1-9][0-9]*\Z")
+IMPLEMENTATION_LIMIT_PER_REPO = 4
 
 
 def normalize_touched_path(value: object) -> str:
@@ -90,7 +91,13 @@ def load_plan(text: str) -> dict:
     return plan
 
 
-def validate_plan(plan: dict, manifest: dict, *, allow_legacy_completed_edits: bool = False) -> list[str]:
+def validate_plan(
+    plan: dict,
+    manifest: dict,
+    *,
+    allow_legacy_completed_edits: bool = False,
+    enforce_phase_capacity: bool = False,
+) -> list[str]:
     """Return all deterministic contract errors without mutating Jira."""
     errors: list[str] = []
     if plan.get("schema_version") != 1:
@@ -514,6 +521,13 @@ def validate_plan(plan: dict, manifest: dict, *, allow_legacy_completed_edits: b
                 for question in questions
             ):
                 errors.append(f"{ticket_id} covers no acceptance criterion and needs a blocking question")
+    if enforce_phase_capacity and not errors:
+        for (phase, repo), keys in implementation_phases(plan, manifest).items():
+            if len(keys) > IMPLEMENTATION_LIMIT_PER_REPO:
+                errors.append(
+                    f"{phase} has {len(keys)} implementation tickets for {repo}; limit {IMPLEMENTATION_LIMIT_PER_REPO}. "
+                    f"Move {', '.join(keys[IMPLEMENTATION_LIMIT_PER_REPO:])} to a later phase with explicit dependencies."
+                )
     return errors
 
 
@@ -582,7 +596,20 @@ def compatibility_assignments(plan: dict, current_keys: set[str]) -> dict[str, d
     return assignments
 
 
-def render_approval_sections(plan: dict) -> str:
+def implementation_phases(plan: dict, manifest: dict | None = None) -> dict[tuple[str, str], list[str]]:
+    completed = {
+        ticket["key"] for ticket in (manifest or {}).get("implementation_tickets", [])
+        if is_complete(ticket)
+    }
+    keys = {ticket["id"] for ticket in plan["tickets"] if ticket["action"] != "remove_from_epic"} - completed
+    phases = defaultdict(list)
+    for key, assignment in compatibility_assignments(plan, keys).items():
+        if assignment["lane"] == "agent" and assignment["repository"]:
+            phases[(assignment["phase"], assignment["repository"])].append(key)
+    return dict(phases)
+
+
+def render_approval_sections(plan: dict, manifest: dict | None = None) -> str:
     questions = plan.get("questions") or []
     lines = ["## Questions (blocking)", ""]
     lines.extend(
@@ -619,6 +646,10 @@ def render_approval_sections(plan: dict) -> str:
             lines.append(f"- [ ] **{item.get('id')}** `{item.get('operation')}` `{item.get('ticket_id')}` — {item.get('summary')}")
     else:
         lines.append("- No Jira changes proposed.")
+    phases = implementation_phases(plan, manifest)
+    if phases:
+        lines += ["", "## Implementation phases", ""]
+        lines.extend(f"- {phase} · {repo} · {', '.join(keys)}" for (phase, repo), keys in sorted(phases.items()))
     delegated = [
         (ticket["id"], ticket["routing"]["repository"], ticket["routing"]["agent"])
         for ticket in plan.get("tickets", [])
