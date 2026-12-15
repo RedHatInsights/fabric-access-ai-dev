@@ -1143,6 +1143,106 @@ def test_coordinator_comment_appends_dynamic_next_steps_footer(jira_store):
     assert "- /coord complete —" in action_help
 
 
+def test_coord_steps_persists_multiple_settings_per_control_ticket(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    control = store["RHCLOUD-101"]
+    other = store["RHCLOUD-199"] = issue("RHCLOUD-199", labels=[CONFIG[0]])
+    author = {"account_id": "reviewer"}
+
+    def steps(issue, ident, body):
+        issue["fields"].setdefault("comment", {"comments": []})["comments"].append({
+            "id": ident, "body": body, "author": author,
+        })
+        return actions.dispatch({"action": "steps", "control_key": issue["key"], "request_comment_id": ident})
+
+    initial = steps(control, "501", "/coord steps")
+    assert initial["settings"] == {"triage": "built-in", "review": "review", "verify": "review-bot"}
+    initial_comment = writes[-1][1]["comment"]
+    assert "| Step | Team | Current setting | Available settings | Trigger |" in initial_comment
+    assert "| Triage | Console - Access | built-in (coordinator) | built-in, fullsend |" in initial_comment
+    assert "| Review | Console - Access | review (rbac-config-review) | review, fullsend, both |" in initial_comment
+    assert "/review-bot verify on the PR" in initial_comment
+
+    changed = steps(control, "502", "/coord steps triage fullsend, review both")
+    assert changed["settings"] == {"triage": "fullsend", "review": "both", "verify": "review-bot"}
+    saved = writes[-1][1]["comment"]
+    assert 'Coordinator step settings: {"review": "both", "triage": "fullsend"}' in saved
+    assert "/coord steps triage fullsend, review both" in saved
+    assert "/fs-review" in saved and "dev-bot-review" in saved
+
+    # Settings belong to the verified Coordinator receipt, not quoted Jira text.
+    control["fields"]["comment"]["comments"].append({"id": "503", "body": saved.replace("both", "review").replace("reply-502", "reply-503"), "author": author})
+    snapshot = steps(control, "504", "/coord steps")
+    assert snapshot["settings"] == changed["settings"]
+    assert steps(other, "505", "/coord steps")["settings"] == initial["settings"]
+
+    # Earlier or retried commands cannot win over a newer update to the same step.
+    after = steps(control, "508", "/coord steps review fullsend")
+    earlier = steps(control, "507", "/coord steps review review")
+    assert after["settings"] == earlier["settings"] == {"triage": "fullsend", "review": "fullsend", "verify": "review-bot"}
+
+
+def test_coord_steps_rejects_an_unavailable_choice_without_saving_partial_changes(jira_store, monkeypatch):
+    store, writes = jira_store
+    catalog = actions.bot_registry()
+    catalog["agents"].pop("fullsend-review")
+    monkeypatch.setattr(actions, "bot_registry", lambda: catalog)
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"]["comments"].append({
+        "id": "501", "body": "/coord steps triage fullsend, review both", "author": {"account_id": "reviewer"},
+    })
+    request = {"control_key": control["key"], "request_comment_id": "501"}
+    result = actions.step_settings(request, CONFIG)
+    assert result["settings"] == {"triage": "built-in", "review": "review", "verify": "review-bot"}
+    assert result["available_settings"]["review"] == ["review"]
+    assert "both is unavailable for review" in writes[-1][1]["comment"]
+    assert "Coordinator step settings:" not in writes[-1][1]["comment"]
+    assert actions.step_settings(request, CONFIG)["commented"] is False
+    assert len(writes) == 1
+
+
+def test_step_settings_route_triage_and_review_without_plan_approval(jira_store, monkeypatch):
+    store, writes = jira_store
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["labels"].append("repo:insights-rbac")
+    child["fields"]["labels"].append("repo:insights-rbac")
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    entries = control["fields"]["comment"]["comments"]
+    entries.append({
+        "id": "501", "body": "/coord steps triage fullsend, review both", "author": {"account_id": "reviewer"},
+    })
+    actions.step_settings({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+    assert [name for name, _ in writes] == ["jira_add_comment"]
+
+    entries.append({"id": "502", "body": "/coord triage RHCLOUD-102", "author": {"account_id": "reviewer"}})
+    triaged = actions.triage_tickets({"control_key": control["key"], "request_comment_id": "502"}, CONFIG)
+    assert triaged["agent"] == "fullsend-triage"
+    assert triaged["queued"] == [{"key": child["key"], "triggered": True}]
+
+    child["fields"]["status"] = {"name": "Code Review"}
+    pr_labels = []
+    requests = []
+    def gh(args):
+        if args[:2] == ["pr", "list"]:
+            return json.dumps([{"number": 9, "title": "[RHCLOUD-102] Test", "labels": pr_labels}])
+        if args[0] == "api":
+            return json.dumps([requests])
+        if args[:2] == ["pr", "edit"]:
+            pr_labels.extend({"name": label} for label in args[-1].split(","))
+            return ""
+        if args[:2] == ["pr", "view"]:
+            return json.dumps({"labels": pr_labels})
+        assert args[:2] == ["pr", "comment"]
+        requests.append({"body": args[-1]})
+        return ""
+    monkeypatch.setattr(actions, "run_gh", gh)
+    result = actions.label_review_prs({"control_key": control["key"], "ticket_key": child["key"]}, CONFIG)
+    assert result["review_failures"] == []
+    assert {"name": "dev-bot-review"} in pr_labels
+    assert requests == [{"body": "/fs-review"}]
+
+
 def test_coord_status_posts_steps_current_phases_and_ticket_lists(jira_store, monkeypatch):
     store, writes = jira_store
     monkeypatch.setattr(actions, "require_config", lambda: CONFIG)

@@ -938,6 +938,7 @@ def publish(manifest_path: Path) -> dict:
             commands = ", ".join(f"implementation: {name}" for name in implementations)
             body += f" Add {commands} below your approval to choose an alternative."
         body += f"\n- **Review** defaults to `{default_review}`."
+        body += " Use /coord steps to view or change this control ticket’s Review setting."
         if reviewers:
             commands = ", ".join(f"review: {name}" for name in reviewers)
             body += (

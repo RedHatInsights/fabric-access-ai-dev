@@ -72,13 +72,17 @@ from coordinator_helpers import (  # noqa: E402
 from coordinator_agent_routes import (  # noqa: E402
     APPLYING_HEADING,
     DEFAULT_AGENTS,
+    STEP_SETTINGS_MARKER,
     agent_selection_marker,
     approval_choices,
     comment_route,
+    effective_step_settings,
+    parse_step_changes,
     stage_agents,
+    step_options,
     stored_agent_choices,
 )
-from coordinator_tables import project_status_table, render_agent_catalog, ticket_table  # noqa: E402
+from coordinator_tables import project_status_table, render_agent_catalog, table_cell, ticket_table  # noqa: E402
 
 import placement  # noqa: E402
 from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
@@ -103,6 +107,7 @@ TRIAGE_SELECTOR_RE = re.compile(
     r"(?:[ \t]+using[ \t]+([a-z0-9][a-z0-9-]*))?",
     re.IGNORECASE,
 )
+STEPS_RE = re.compile(r"/coord[ \t]+steps(?:[ \t]+(.+))?", re.IGNORECASE)
 STATUS_RE = re.compile(r"/coord[ \t]+status", re.IGNORECASE)
 ASK_RE = re.compile(r"/coord[ \t]+ask[ \t]+.+", re.IGNORECASE)
 LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
@@ -114,13 +119,14 @@ COMMAND_HELP_FOOTER = """---
 - /coord placement status — verify the child tickets' Teams and repo labels, show the shared agent catalog, and resume planning once every child is valid.
 - answer Q-1: <answer> — answer multiple Planner questions in one comment, one labeled answer per line. Then run /coord plan.
 - /coord status — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
+- /coord steps — show or change this control ticket's Triage, Review, and Verify settings.
 - /coord tickets — list direct Epic work tickets with a short description and acceptance criteria.
 - /coord agents — list the agents, their owning Teams, triggers, and repositories from the shared catalog.
 - /coord ask <question> — ask about this Epic, its tickets, plan, blockers, or next steps.
 - /coord triage all or /coord triage RHCLOUD-123,RHCLOUD-456 — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
 - To send eligible tickets to Fullsend, append using fullsend-triage to a triage request.
 - /coord plan approve all or /coord plan approve D1,D2 — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
-- Add implementation: <agent> and review: <agent[,agent]> on separate lines below the approval to use the agents offered in the plan. Implementation choices apply to the control Team's tickets. Tickets with an owning-team route use that Team’s configured agent. You can choose multiple reviewers.
+- Add implementation: <agent> below the approval to use an implementation agent offered in the plan. Use /coord steps to set Triage and Review for this control ticket. Implementation choices apply to the control Team's tickets. Tickets with an owning-team route use that Team’s configured agent. You can choose multiple reviewers.
 - /coord create plan, /coord create phase:01, or /coord create P-1,P-2 — create tickets from an applicable Coordinator proposal.
 - /coord complete — after verification, move the parent and control ticket to Release Pending."""
 
@@ -538,7 +544,7 @@ def is_plan_feedback(comment: dict) -> bool:
         return False
     body = comment_body(comment)
     first = coordinator_request_line(body)
-    if any(pattern.fullmatch(first) for pattern in (TRIAGE_SELECTOR_RE, LIST_RE, ASK_RE, STATUS_RE)):
+    if any(pattern.fullmatch(first) for pattern in (TRIAGE_SELECTOR_RE, LIST_RE, ASK_RE, STATUS_RE, STEPS_RE)):
         return False
     return body.lstrip().casefold().startswith(COORDINATOR_ROLE_PREFIX.casefold()) or any(
         pattern.fullmatch(first) for pattern in (APPROVAL_RE, CREATE_SELECTOR_RE, COMPLETE_RE)
@@ -964,11 +970,6 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     delegations = delegated_implementations()
     route = delegated_implementation(child, team_field_id, delegations)
     released = implementation_label in child_labels or route.get("label") in child_labels
-    choices = stored_agent_choices(control) or {}
-    default_reviewer = DEFAULT_AGENTS["review"]
-    reviewers = stage_agents("review", choices.get("review", default_reviewer))
-    comment_reviewers = [agent for agent in reviewers if agent != default_reviewer]
-
     allowed_repos = {label[5:] for label in labels(control) if is_plan_repo_label(label)}
     selected_repos = {label[5:] for label in child_labels if is_plan_repo_label(label)}
     if not code_review and (not released or not selected_repos):
@@ -983,6 +984,12 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     elif selected_repos - allowed_repos:
         raise ValueError("Ticket repo labels must be present on the control ticket allowlist")
 
+    catalog = bot_registry()
+    options = step_options(catalog)
+    settings, explicit = effective_step_settings(control, options)
+    default_reviewer = DEFAULT_AGENTS["review"]
+    reviewers = options["review"].get(settings["review"], ())
+    comment_reviewers = [agent for agent in reviewers if agent != default_reviewer]
     project_repos = load_project_repos()
     labeled: list[dict] = []
     already_labeled: list[dict] = []
@@ -1021,7 +1028,7 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
                 continue
             desired = {followup_label} if followup_label else set()
             if default_reviewer in reviewers:
-                if released or (code_review and "review" in choices):
+                if released or (code_review and "review" in explicit):
                     desired.add(review_label_for(repo_name))
                 elif code_review:
                     author = pr.get("author")
@@ -1037,7 +1044,7 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
             if code_review:
                 for agent in comment_reviewers:
                     try:
-                        review_command, _ = comment_route(bot_registry(), "review", agent, repo_name)
+                        review_command, _ = comment_route(catalog, "review", agent, repo_name)
                         if dispatch_github_comment(upstream, pr["number"], review_command):
                             reviews_requested.append({**entry, "agent": agent, "command": review_command})
                     except (OSError, RuntimeError, ValueError) as error:
@@ -1119,6 +1126,68 @@ def request_comment(
     ):
         raise ValueError(f"User comment does not contain {requirement}")
     return item
+
+
+def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
+    """List or update the agents selected for this Jira control ticket."""
+    control = checked_control(request["control_key"], config, require_parent=False)
+    comment_id = str(request.get("request_comment_id") or "")
+    if not re.fullmatch(r"[1-9]\d*", comment_id):
+        raise ValueError("A valid request_comment_id is required")
+    command = request_comment(
+        control, comment_id, STEPS_RE, requirement="an explicit /coord steps request", single_line=True,
+    )
+    selection = STEPS_RE.fullmatch(coordinator_request_line(comment_body(command)))[1]
+    catalog = bot_registry()
+    options = step_options(catalog)
+    changes = {}
+    issue = None
+    if selection:
+        try:
+            changes = parse_step_changes(selection, options)
+        except ValueError as error:
+            issue = str(error)
+    settings, _ = effective_step_settings(control, options, changes=changes, request_id=int(comment_id))
+    team = table_cell(bot_team_config("rbac-project-coordinator")["name"])
+    rows = ["| Step | Team | Current setting | Available settings | Trigger |",
+            "| --- | --- | --- | --- | --- |"]
+    for stage, available in options.items():
+        value = settings[stage]
+        agents = available.get(value, ())
+        current = f"{value} ({', '.join(agents)})" if agents else "Unavailable"
+        triggers = []
+        for agent in agents:
+            if stage == "verify":
+                triggers.append("/review-bot verify on the PR")
+            elif agent == DEFAULT_AGENTS["triage"]:
+                triggers.append("/coord triage")
+            elif agent == DEFAULT_AGENTS["review"]:
+                triggers.extend(catalog["agents"][agent]["trigger"]["github"]["labels"])
+            else:
+                triggers.append(comment_route(catalog, stage, agent)[0])
+        rows.append(
+            f"| {stage.capitalize()} | {team} | {table_cell(current)} | "
+            f"{', '.join(available) or '—'} | {table_cell(', '.join(triggers)) or '—'} |"
+        )
+    next_steps = [
+        "Use /coord steps to show the current settings. Combine different steps in one comment with commas.",
+    ]
+    if options["review"]:
+        review = "fullsend" if "fullsend" in options["review"] else next(iter(options["review"]))
+        next_steps.insert(0, f"Use /coord steps review {review} to change Review.")
+        both = "both" if "both" in options["review"] else review
+        triage = "fullsend" if "fullsend" in options["triage"] else "built-in"
+        next_steps.insert(1, f"Use /coord steps triage {triage}, review {both} to set both steps together.")
+    if settings["verify"]:
+        next_steps.append("Post /review-bot verify on the pull request to recheck existing findings.")
+    body = "\n".join(rows)
+    if issue:
+        body = f"{issue}\n\n{body}"
+    result = comment_control({
+        "control_key": key_of(control), "action_id": f"reply-{comment_id}", "comment_type": "Step settings",
+        "body": body, "next_steps": next_steps,
+    }, config, step_changes=changes)
+    return {**result, "settings": settings, "available_settings": {key: list(values) for key, values in options.items()}}
 
 
 def project_status(request: dict, config: tuple[str, str, str]) -> dict:
@@ -1253,13 +1322,15 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
             for key in selected
         ],
     }
-    choices = stored_agent_choices(control) or {}
-    agent = (requested_agent or choices.get("triage") or DEFAULT_AGENTS["triage"]).lower()
+    catalog = bot_registry()
+    options = step_options(catalog)
+    settings, _ = effective_step_settings(control, options)
+    (selected_agent,) = options["triage"][settings["triage"]]
+    agent = (requested_agent or selected_agent).lower()
     result["agent"] = agent
     if agent == DEFAULT_AGENTS["triage"]:
         return result
 
-    catalog = bot_registry()
     comment_route(catalog, "triage", agent)
     project_repos = set(load_project_repos())
     allowed = project_repos if placement.enabled() else coordinator_repositories() & project_repos
@@ -2104,7 +2175,9 @@ def create_ticket(request: dict, config: tuple[str, str, str]) -> dict:
     return {**ticket, "request_comment_id": result["request_comment_id"]}
 
 
-def comment_control(request: dict, config: tuple[str, str, str]) -> dict:
+def comment_control(
+    request: dict, config: tuple[str, str, str], *, step_changes: dict[str, str] | None = None,
+) -> dict:
     control = checked_control(request["control_key"], config, require_parent=False, require_team=False)
     action_id = str(request.get("action_id") or "")
     comment_type = str(request.get("comment_type") or "Status update").strip()
@@ -2118,6 +2191,8 @@ def comment_control(request: dict, config: tuple[str, str, str]) -> dict:
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 /-]{0,39}", comment_type):
         raise ValueError("comment_type must be a short, single-line label")
     body_lines = body.splitlines()
+    if any(line.strip().startswith(STEP_SETTINGS_MARKER) for line in body_lines):
+        raise ValueError("Use /coord steps to change step settings")
     while body_lines:
         heading = body_lines[0].strip().lstrip("#").strip().casefold()
         if heading.startswith("coordinator:"):
@@ -2153,7 +2228,8 @@ def comment_control(request: dict, config: tuple[str, str, str]) -> dict:
     update_number = sum(1 for item in existing_comments if is_own_comment(item)) + 1
     footer = "### Possible next steps\n" + "\n".join(f"- {step.strip()}" for step in next_steps)
     heading = f"COORDINATOR: {OWN_COMMENT_PREFIX} - {comment_type} #{update_number}"
-    comment = f"{heading}\n\n{body}\n\n{footer}\n\n{COMMAND_HELP_FOOTER}\n\n{marker}"
+    receipt = f"{STEP_SETTINGS_MARKER} {json.dumps(step_changes, sort_keys=True)}\n" if step_changes else ""
+    comment = f"{heading}\n\n{body}\n\n{footer}\n\n{COMMAND_HELP_FOOTER}\n\n{receipt}{marker}"
     call_write("jira_add_comment", {"issue_key": key_of(control), "comment": comment})
     return {"control_key": key_of(control), "commented": True, "action_id": action_id}
 
@@ -2247,6 +2323,8 @@ def dispatch(request: dict) -> dict:
         return handoff(request, config)
     if action == "label-review-prs":
         return label_review_prs(request, config)
+    if action == "steps":
+        return step_settings(request, config)
     if action == "status":
         return project_status(request, config)
     if action == "list":
