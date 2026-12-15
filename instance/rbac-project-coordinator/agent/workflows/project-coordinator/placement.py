@@ -5,6 +5,7 @@ import re
 import sys
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from coordinator_helpers import (
     comment_body, comments, coordinator_request_line, is_bot_authored, is_complete,
@@ -124,7 +125,37 @@ def catalog_pairs(catalog, repositories, field, project):
     }
 
 
-def proposals(children, before, hints, pairs):
+def qualified_repo_aliases(repositories):
+    aliases = {}
+    for name, configured in repositories.items():
+        upstream = configured.get("upstream") if isinstance(configured, dict) else None
+        if not isinstance(upstream, str) or not upstream:
+            continue
+        path = urlsplit(upstream).path.strip("/").removesuffix(".git")
+        if "/" in path:
+            aliases[f"repo:{path.casefold()}"] = name
+    return aliases
+
+
+def qualified_repository(issue, aliases):
+    candidates = {label.casefold() for label in labels(issue) if label.startswith("repo:") and "/" in label}
+    return aliases.get(next(iter(candidates))) if len(candidates) == 1 else None
+
+
+def matches_placement_approval(issue, current, original, approved, aliases):
+    if current in (original, approved):
+        return True
+    # The implementation trigger can retain the configured upstream label
+    # after the short placement label is removed. Restore the approved short
+    # label below while preserving the trigger and the confirmed Jira Team.
+    return (
+        not current["repos"]
+        and current["team"] == approved["team"]
+        and approved["repos"] == [qualified_repository(issue, aliases)]
+    )
+
+
+def proposals(children, before, hints, pairs, aliases=None):
     repositories = {repo for _, repo in pairs}
 
     def mentioned_repositories(issue, field):
@@ -140,18 +171,20 @@ def proposals(children, before, hints, pairs):
         current = before[key]
         team = current["team"]
         eligible_pairs = [pair for pair in pairs if not team or pair[0] == team]
+        qualified = qualified_repository(child, aliases or {}) if not current["repos"] else None
+        existing_repos = current["repos"] or ([qualified] if qualified else [])
         title_repos = mentioned_repositories(child, "summary")
         description_repos = mentioned_repositories(child, "description")
         if team and eligible_pairs:
             # min keeps the first catalog entry when the evidence is tied.
             _, repo = min(eligible_pairs, key=lambda pair: (
-                pair[1] not in current["repos"], pair[1] not in title_repos,
+                pair[1] not in existing_repos, pair[1] not in title_repos,
                 pair[1] not in description_repos, pair[1] not in hints,
             ))
             rows[key] = {"team": team, "repos": [repo]}
             continue
 
-        preferred = current["repos"] or title_repos or description_repos or hints
+        preferred = existing_repos or title_repos or description_repos or hints
         candidates = [pair for pair in eligible_pairs if not preferred or pair[1] in preferred]
         if len(candidates) == 1:
             team, repo = candidates[0]
@@ -335,8 +368,11 @@ def run(actions, request, config):
         return {"status": "placement_incomplete"}
     children = actions.implementation_children(siblings, control, team_field, control_label)
     live = assignments(children, team_field)
+    children_by_key = {key_of(child): child for child in children}
     try:
-        pairs = catalog_pairs(actions.bot_registry(), actions.load_project_repos(), team_field, control_key.split("-", 1)[0])
+        repositories = actions.load_project_repos()
+        pairs = catalog_pairs(actions.bot_registry(), repositories, team_field, control_key.split("-", 1)[0])
+        aliases = qualified_repo_aliases(repositories)
     except (ValueError, KeyError, TypeError):
         return failed("The Coordinator could not load the Team and repository catalog.")
     try:
@@ -351,7 +387,7 @@ def run(actions, request, config):
             except Exception:
                 return failed("The Coordinator could not read the Epic from Jira.")
             hints = {label[5:] for issue in (epic, control) for label in labels(issue) if is_plan_repo_label(label)}
-            rows = proposals([child for child in children if key_of(child) in live], live, hints, pairs)
+            rows = proposals([children_by_key[key] for key in live], live, hints, pairs, aliases)
             previous = {
                 "control": control_key, "parent": epic_key, "request": request_id,
                 "command": None, "accepted": False, "before": live, "rows": rows,
@@ -377,9 +413,19 @@ def run(actions, request, config):
             return {"status": "placement_incomplete"}
         rows = previous["rows"]
         before = previous["before"]
-        if set(rows) != set(live) or any(live[key] not in (previous["before"][key], rows[key]) for key in rows):
-            post(reject, "Child assignments or Epic membership changed after the proposal. Review the current Jira tickets before continuing.", manual_steps)
-            return {"status": "placement_incomplete"}
+        added = sorted(live.keys() - rows.keys())
+        removed = sorted(rows.keys() - live.keys())
+        changed = sorted(
+            key for key in rows.keys() & live.keys()
+            if not matches_placement_approval(children_by_key[key], live[key], before[key], rows[key], aliases)
+        )
+        if added or removed or changed:
+            details = ["Placement needs another review. Check these tickets against the proposal:"]
+            details.extend(f"- {key}: now requires placement." for key in added)
+            details.extend(f"- {key}: no longer in the placement scope." for key in removed)
+            details.extend(f"- {key}: current Team or repository differs from the proposal." for key in changed)
+            post(reject, "\n".join(details), manual_steps)
+            return {"status": "placement_incomplete", "tickets": sorted(added + removed + changed)}
     missing = gaps(rows, pairs)
     if verb == "approve":
         for key, row in rows.items():
@@ -401,7 +447,7 @@ def run(actions, request, config):
             current = assignments([child], team_field)[key]
             if current == row:
                 continue
-            if current != previous["before"][key]:
+            if not matches_placement_approval(child, current, before[key], row, aliases):
                 post(reject, f"{key} changed while applying placement.", manual_steps)
                 return {"status": "placement_incomplete"}
             new_labels = [label for label in labels(child) if not is_plan_repo_label(label)]

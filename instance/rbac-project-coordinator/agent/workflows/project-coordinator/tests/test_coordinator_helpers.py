@@ -1321,6 +1321,53 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     assert len(writes) == write_count
 
 
+
+@pytest.mark.parametrize(("remaining_label", "accepted"), [
+    ("repo:project-kessel/insights-rbac", True),
+    ("repo:another-owner/insights-rbac", False),
+    ("repo:project-kessel/rbac-config", False),
+    (None, False),
+])
+def test_placement_approval_repairs_short_label_only_for_the_configured_repository(
+    jira_store, monkeypatch, remaining_label, accepted,
+):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    short_label = "repo:insights-rbac"
+    labels = child["fields"]["labels"] = [short_label, "track-progress"]
+    comments = control["fields"]["comment"]["comments"]
+    comments[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    request = {"control_key": control["key"], "plan_comment_id": "500"}
+    saved = {}
+
+    def save(_control, data, _previous):
+        saved["data"] = data
+
+    monkeypatch.setattr(actions.placement, "read", lambda *_args: saved or None)
+    monkeypatch.setattr(actions.placement, "save", save)
+    assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
+    assert saved["data"]["rows"][child["key"]]["repos"] == ["insights-rbac"]
+
+    labels.remove(short_label)
+    if remaining_label:
+        labels.append(remaining_label)
+    comments.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord placement approve"})
+    approval = {**request, "request_comment_id": "501"}
+    result = actions.placement.run(actions, approval, CONFIG)
+    updates = [payload for name, payload in writes if name == "jira_update_issue"]
+    if accepted:
+        assert result["status"] == "placement_accepted"
+        assert len(updates) == 1
+        assert json.loads(updates[0]["fields"]) == {"labels": sorted([*labels, short_label])}
+        assert comments[-1]["body"].splitlines()[-1] == "Coordinator action: placement-ready-500-501"
+        assert actions.placement.run(actions, approval, CONFIG)["status"] == "placement_already_handled"
+    else:
+        assert result == {"status": "placement_incomplete", "tickets": [child["key"]]}
+        assert child["key"] in comments[-1]["body"]
+        assert not updates
+
 @pytest.mark.parametrize(("summary", "description", "labels", "hints", "expected"), [
     ("Document the pipeline", "Put the diagram in RBAC-CONFIG.", [], set(), "rbac-config"),
     ("Document the pipeline", {"type": "doc", "version": 1, "content": [
@@ -1340,6 +1387,7 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     ("Document the pipeline", "Add a diagram.", [], set(), "rbac-config"),
     ("Document the pipeline", "Add a diagram.", [], {"insights-rbac"}, "insights-rbac"),
     ("Document rbac-config", "This affects rbac-config.", ["repo:insights-rbac"], set(), "insights-rbac"),
+    ("Document rbac-config", "", ["repo:project-kessel/insights-rbac"], set(), "insights-rbac"),
     ("Document insights-rbac", "Add a diagram.", ["repo:rbac-config", "repo:insights-rbac"], set(), "insights-rbac"),
     ("Document insights-rbac", "Add a diagram.", ["repo:insights-chrome"], set(), "insights-rbac"),
 ])
@@ -1348,7 +1396,8 @@ def test_placement_uses_child_repository_evidence(summary, description, labels, 
     pairs = {(TEAM_ID, repo): "Console - Access" for repo in ("rbac-config", "insights-rbac")}
     pairs[("framework-team", "insights-chrome")] = "Console - Framework"
     before = actions.placement.assignments([child], TEAM_FIELD)
-    rows = actions.placement.proposals([child], before, hints, pairs)
+    aliases = actions.placement.qualified_repo_aliases(coordinator.load_project_repos())
+    rows = actions.placement.proposals([child], before, hints, pairs, aliases)
     assert rows == {child["key"]: {"team": TEAM_ID, "repos": [expected]}}
 
 
