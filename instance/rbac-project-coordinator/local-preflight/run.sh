@@ -1,0 +1,184 @@
+#!/bin/bash
+set -euo pipefail
+
+mode=${1:-dispatch}
+case "$mode" in
+    dispatch|preflight) ;;
+    *) printf 'Usage: %s [dispatch|preflight]\n' "$0" >&2; exit 2 ;;
+esac
+
+runner_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+rehor_checkout=${REHOR_CHECKOUT:-"$HOME/Projects/rehor"}
+export LOCAL_COORDINATOR_LABEL="${LOCAL_COORDINATOR_LABEL:-dev-bot-coordinator-test}"
+if [ ! -f "$rehor_checkout/packages/agent-dispatcher/src/preflight-engine-ts.ts" ]; then
+    printf 'Set REHOR_CHECKOUT to a Rehor checkout with the TypeScript preflight engine.\n' >&2
+    exit 1
+fi
+
+JIRA_USERNAME=$(locauthn --context=tokens:JIRA_USER_REHOR)
+JIRA_API_TOKEN=$(locauthn --context=tokens:JIRA_API_TOKEN_REHOR)
+JIRA_URL=$(locauthn --context=tokens:JIRA_URL)
+GH_TOKEN=$(locauthn --context=tokens:GITHUB_TOKEN)
+export JIRA_USERNAME JIRA_API_TOKEN JIRA_URL GH_TOKEN
+
+if [ "$mode" = dispatch ]; then
+    AGENTS_CONFIG_PATH=${AGENTS_CONFIG_PATH:-https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml}
+    OPENAI_API_KEY=$(locauthn --context=tokens:OPENAI_API_KEY)
+    GITLAB_TOKEN=$(locauthn --context=tokens:GITLAB_TOKEN_DDR)
+    GL_USERNAME=$(locauthn --context=tokens:GITLAB_USERNAME)
+    export OPENAI_API_KEY GITLAB_TOKEN GL_USERNAME
+fi
+
+build_dir=$(mktemp -d)
+catalog_dir=
+starting_services=false
+compose_files=(-f compose.yaml)
+if [ "$mode" = dispatch ]; then
+    compose_files+=(-f compose.dispatch.yaml)
+fi
+compose() {
+    podman compose "${compose_files[@]}" "$@"
+}
+build_images() {
+    # Buildah needs space to stage layers while committing them.
+    local service
+    for service in "$@"; do
+        compose build "$service" || return
+    done
+}
+cleanup() {
+    if [ "$starting_services" = true ]; then
+        compose down >&2 || true
+    fi
+    rm -rf -- "$build_dir"
+    if [ -n "$catalog_dir" ]; then
+        rm -rf -- "$catalog_dir"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cp "$runner_dir/Containerfile" "$runner_dir/preflight.mjs" "$runner_dir/dispatcher.mjs" "$runner_dir/local-profile.mjs" \
+    "$runner_dir/gateway.mjs" "$build_dir/"
+cp "$rehor_checkout/package.json" "$rehor_checkout/package-lock.json" "$build_dir/"
+for package in agent-dispatcher preflights memory-server; do
+    source_dir="$rehor_checkout/packages/$package"
+    target_dir="$build_dir/packages/$package"
+    mkdir -p "$target_dir"
+    cp "$source_dir/package.json" "$source_dir/tsconfig.json" "$target_dir/"
+    cp -R "$source_dir/src" "$target_dir/"
+done
+# Use the same interval for the local poll and Rehor's per-profile cooldown.
+patch -s -t -F 0 "$build_dir/packages/agent-dispatcher/src/dispatcher-cycle.ts" >&2 <<'PATCH'
+--- dispatcher-cycle.ts
++++ dispatcher-cycle.ts
+@@ -87,7 +87,7 @@
+ // Per-agent check cooldowns. Preflight runs are per agent and in-process
+ // (the TS engine), so one agent's preflight never blocks another's.
+ const lastChecks = new WeakMap<SessionDispatcher, Map<string, number>>();
+-const intervalMs = 5 * 60_000;
++export const intervalMs = 2 * 60_000;
+
+ /** Best-effort per-profile preflight error log; isolated from logger failures. */
+ const defaultLogger = isolateLifecycleLogger(createLifecycleLogger());
+PATCH
+# Rehor checkouts can already contain either of the local preflight fixes.
+apply_rehor_patch() {
+    local patch_file="$1"
+    if ! patch -s -f -C -R -F 0 -d "$build_dir" -p1 < "$patch_file" >/dev/null 2>&1; then
+        patch -s -f -F 0 -d "$build_dir" -p1 < "$patch_file" >&2
+    fi
+}
+apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
+apply_rehor_patch "$runner_dir/fabric-project-state.patch"
+sdk_dir="$rehor_checkout/packages/openshell-sdk"
+mkdir -p "$build_dir/packages/openshell-sdk"
+cp -R "$sdk_dir/package.json" "$sdk_dir/dist" "$build_dir/packages/openshell-sdk/"
+memory_package="$rehor_checkout/packages/memory-server"
+mkdir -p "$build_dir/packages/memory-server/scripts" "$build_dir/memory-server/bot_memory_server"
+cp "$memory_package/scripts/fetch-model.mjs" "$memory_package/scripts/model-manifest.json" \
+    "$build_dir/packages/memory-server/scripts/"
+# Rehor moved the schema when it removed the Python memory server. Stage both
+# paths so the TypeScript server can resolve the path used by its own revision.
+memory_schema="$memory_package/schema.sql"
+if [ ! -f "$memory_schema" ]; then
+    memory_schema="$rehor_checkout/memory-server/bot_memory_server/schema.sql"
+fi
+cp "$memory_schema" "$build_dir/packages/memory-server/schema.sql"
+cp "$memory_schema" "$build_dir/memory-server/bot_memory_server/schema.sql"
+
+if [ "$mode" = dispatch ]; then
+    catalog_dir=$(mktemp -d "$runner_dir/.catalog.XXXXXX")
+    export REHOR_LOCAL_CATALOG_FILE="$catalog_dir/shared-agents.yaml"
+    catalog_loader="$runner_dir/../agent/workflows/project-coordinator"
+    PYTHONPATH="$catalog_loader" python3 -B - "$AGENTS_CONFIG_PATH" "$REHOR_LOCAL_CATALOG_FILE" <<'PYTHON'
+import sys
+from pathlib import Path
+
+from fabric_agent_catalog import CatalogError, fetch_gitlab_catalog_over_ssh
+
+try:
+    content = fetch_gitlab_catalog_over_ssh(sys.argv[1])
+except CatalogError as error:
+    raise SystemExit(f"Cannot load the shared agent catalog over host SSH: {error}") from None
+
+path = Path(sys.argv[2])
+path.write_bytes(content)
+path.chmod(0o644)
+PYTHON
+    mkdir -p "$build_dir/dev-bot" "$build_dir/instance/rbac-project-coordinator"
+    mkdir -p "$build_dir/dashboard"
+    dashboard_dir="$rehor_checkout/dashboard"
+    cp "$dashboard_dir/package.json" "$dashboard_dir/package-lock.json" "$dashboard_dir/index.html" \
+        "$dashboard_dir/tsconfig.json" "$dashboard_dir/vite.config.ts" "$build_dir/dashboard/"
+    cp -R "$dashboard_dir/src" "$dashboard_dir/e2e" "$dashboard_dir/public" "$build_dir/dashboard/"
+    cp -R "$rehor_checkout/shared" "$build_dir/"
+    tar -C "$rehor_checkout" --exclude=node_modules --exclude=dist --exclude=.env \
+        --exclude=__pycache__ --exclude=proxy/executor/server -cf - \
+        coordinator proxy bot dev-proxy presets .claude .mcp.json config.json pyproject.toml uv.lock \
+        Dockerfile.runner scripts/package-sandbox-runtime.py scripts/sandbox-bootstrap.py |
+        tar -C "$build_dir/dev-bot" -xf -
+    cp "$rehor_checkout/entrypoint.sh" "$build_dir/dev-bot/"
+    cp -R "$runner_dir/../agent" "$runner_dir/../opencode-deployment.json" \
+        "$build_dir/instance/rbac-project-coordinator/"
+    # The Planner imports the sibling review workflow and reads its repository configuration.
+    tar -C "$runner_dir/../../.." --exclude=__pycache__ --exclude=tests -cf - \
+        instance/rbac-config-review/agent/workflows/review-only \
+        instance/rbac-config-review/agent/{project-repos.json,review-context.yaml,skills/dimensional-review/dimensions.yaml} |
+        tar -C "$build_dir" -xf -
+    cp "$runner_dir/coordinator-entrypoint.sh" "$runner_dir/coordinator-service.mjs" "$build_dir/"
+    cp "$runner_dir/patch_atlassian_table_cells.py" "$build_dir/dev-bot/proxy/"
+    cat >> "$build_dir/dev-bot/proxy/Dockerfile" <<'DOCKERFILE'
+
+USER root
+COPY patch_atlassian_table_cells.py /tmp/
+RUN python3.11 /tmp/patch_atlassian_table_cells.py && rm /tmp/patch_atlassian_table_cells.py
+USER squid
+DOCKERFILE
+    printf '#!/bin/sh\n' > "$build_dir/setup.sh"
+    cat >> "$build_dir/dev-bot/Dockerfile.runner" <<'DOCKERFILE'
+
+COPY coordinator-service.mjs /local/coordinator-service.mjs
+COPY coordinator-entrypoint.sh /opt/rehor/app/entrypoint.sh
+DOCKERFILE
+fi
+
+cd "$runner_dir"
+export REHOR_PREFLIGHT_BUILD_CONTEXT="$build_dir"
+BOT_MEMORY_TOKEN=$(openssl rand -hex 32)
+export BOT_MEMORY_TOKEN
+if [ "$mode" = preflight ]; then
+    build_images coordinator-preflight memory-server >&2
+    starting_services=true
+    compose run --rm -T coordinator-preflight
+else
+    BOT_MEMORY_DASHBOARD_PORT=${BOT_MEMORY_DASHBOARD_PORT:-18080}
+    export BOT_MEMORY_DASHBOARD_PORT
+    log_file="$runner_dir/coordinator-$(date -u +%Y%m%dT%H%M%S)-$$.log"
+    (umask 077; touch "$log_file")
+    printf 'Dashboard http://127.0.0.1:%s/\nLog file %s\n' "$BOT_MEMORY_DASHBOARD_PORT" "$log_file" >&2
+    build_images coordinator-preflight memory-server runtime-proxy coordinator 2>&1 | tee -a "$log_file"
+    starting_services=true
+    compose up --no-build --no-color --exit-code-from dispatcher dispatcher coordinator 2>&1 | tee -a "$log_file"
+fi

@@ -1,0 +1,184 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/packages/preflights/src/preflights/fabric-project-state/index.ts
+index 79bb122..3dcdf5b 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -77,6 +77,12 @@ function newCoordinationComments(
+     throw new Error(`Invalid processed comment IDs on task for ${controlKey}`);
+   }
+   const processedIds = new Set(Array.isArray(processed) ? processed : []);
++  for (const comment of comments) {
++    if (comment.botAuthor !== true) continue;
++    const lastLine = comment.body.trim().split(/\r?\n/).at(-1)?.trim() ?? "";
++    const receipt = /^Coordinator action: (?:reply|triage|list-(?:agents|tickets))-([1-9][0-9]*)$/.exec(lastLine);
++    if (receipt) processedIds.add(receipt[1]);
++  }
+   return comments
+     .filter(isCoordinationFeedback)
+     .filter(({ id }) => !processedIds.has(id))
+@@ -118,25 +124,28 @@ function planRoute(
+   return { placement: { ...placement, request_comment_id: command.id } };
+ }
+
+-// Placement offers can fail before either Jira or Bot Memory records the outcome.
+-const placementOffers = new Map<string, number>();
++// A run can fail before Jira or Bot Memory records its outcome.
++const requestOffers = new Map<string, number>();
+
+-function placementRetry(
++function requestRetry(
+   instanceId: string,
+   route: PlanRoute,
++  comments: readonly CommentRecord[],
+   minutes: number | undefined,
+ ): { waiting: boolean; onSandboxProvisioned?: () => void } {
+-  if (!("placement" in route) || minutes === undefined) return { waiting: false };
+-  const { control_key, plan_comment_id, request_comment_id } = route.placement;
+-  const key = JSON.stringify([instanceId, control_key, plan_comment_id, request_comment_id]);
++  if (minutes === undefined) return { waiting: false };
++  const humanComments = "planner" in route
++    ? comments.filter((comment) => comment.botAuthor === false && comment.authorId).map(({ id }) => id).sort()
++    : [];
++  const key = JSON.stringify([instanceId, route, humanComments]);
+   const now = Date.now();
+-  for (const [offer, expiry] of placementOffers) {
+-    if (expiry <= now) placementOffers.delete(offer);
++  for (const [offer, expiry] of requestOffers) {
++    if (expiry <= now) requestOffers.delete(offer);
+   }
+-  if (placementOffers.has(key)) return { waiting: true };
++  if (requestOffers.has(key)) return { waiting: true };
+   return {
+     waiting: false,
+-    onSandboxProvisioned: () => placementOffers.set(key, Date.now() + minutes * 60_000),
++    onSandboxProvisioned: () => requestOffers.set(key, Date.now() + minutes * 60_000),
+   };
+ }
+
+@@ -450,13 +459,14 @@ export const fabricProjectState = definePreflight({
+           // comment, same recorded task blockers) for the configured window,
+           // while a new human comment or changed blockers still wakes
+           // immediately through a different fingerprint.
+-          const { waiting, onSandboxProvisioned } = placementRetry(
++          const { waiting, onSandboxProvisioned } = requestRetry(
+             ctx.instanceId,
+             route,
+-            params.blocked_retry_minutes,
++            comments,
++            params.placement_required ? params.blocked_retry_minutes : undefined,
+           );
+           let paced = waiting;
+-          if ("planner" in route && blockedRetry) {
++          if (!paced && "planner" in route && blockedRetry) {
+             paced =
+               task !== undefined &&
+               blockedRetry.check(
+@@ -490,6 +500,7 @@ export const fabricProjectState = definePreflight({
+         comments: CommentRecord[];
+         task: Awaited<ReturnType<typeof ctx.memory.getTaskByKey>>;
+         plannerDocument: Awaited<ReturnType<typeof ctx.memory.getTaskDocument>>;
++        newComments: ReturnType<typeof newCoordinationComments>;
+       }[] = [];
+       for (const { control, comments, task } of scannedControls) {
+         const controlKey = issueKey(control);
+@@ -548,10 +559,11 @@ export const fabricProjectState = definePreflight({
+         if (planner) {
+           const route = planRoute(planner, comments, params.placement_required);
+           if (route) {
+-            const { waiting, onSandboxProvisioned } = placementRetry(
++            const { waiting, onSandboxProvisioned } = requestRetry(
+               ctx.instanceId,
+               route,
+-              params.blocked_retry_minutes,
++              comments,
++              params.placement_required ? params.blocked_retry_minutes : undefined,
+             );
+             if (!waiting)
+               return {
+@@ -565,20 +577,23 @@ export const fabricProjectState = definePreflight({
+         const coordinationComments = params.placement_required
+           ? comments.filter((comment) => !isPlacementCommand(comment))
+           : comments;
++        const newComments = newCoordinationComments(
++          controlKey,
++          coordinationComments,
++          taskMetadata?.processed_comment_ids,
++        );
++        const hasPublishedPlan =
++          record(plannerDocument?.data)?.status === "published" ||
++          !!taskMetadata?.approved_plan_snapshot_hash ||
++          comments.some((comment) => plannerReceipt(comment) !== null);
+         if (
+-          !planner &&
+-          blockedRequestCommentId &&
+-          newCoordinationComments(
+-            controlKey,
+-            coordinationComments,
+-            taskMetadata?.processed_comment_ids,
+-          ).length === 0
+-        )
+-          continue;
+-        controls.push({ control, comments: coordinationComments, task, plannerDocument });
++          !newComments.length &&
++          ((!planner && blockedRequestCommentId) || (params.placement_required && !hasPublishedPlan))
++        ) continue;
++        controls.push({ control, comments: coordinationComments, task, plannerDocument, newComments });
+       }
+       const projects: RecordData[] = [];
+-      for (const { control, comments, task, plannerDocument } of controls) {
++      for (const { control, comments, task, plannerDocument, newComments } of controls) {
+         const controlKey = issueKey(control);
+         operation = `assess Jira control ${controlKey}`;
+         requireFields(control, ["summary", "description", "status", "parent", teamFieldId]);
+@@ -605,11 +620,7 @@ export const fabricProjectState = definePreflight({
+               ...identity,
+               snapshot_hash,
+               error: "Control ticket has no parent issue",
+-              new_comments: newCoordinationComments(
+-                controlKey,
+-                comments,
+-                metadata?.processed_comment_ids,
+-              ),
++              new_comments: newComments,
+             });
+           continue;
+         }
+@@ -776,7 +787,12 @@ export const fabricProjectState = definePreflight({
+           typeof approvedHash === "string" && approvedHash !== plan_snapshot_hash;
+         const plan_change_required =
+           plan_approval_pending || approved_plan_snapshot_changed || has_ticket_delta;
+-        if (previous !== snapshot_hash || !assessment.state || planner_reinitialization_required) {
++        if (
++          previous !== snapshot_hash ||
++          (params.placement_required && newComments.length > 0) ||
++          (!params.placement_required && !assessment.state) ||
++          planner_reinitialization_required
++        ) {
+           projects.push({
+             ...identity,
+             parent_key: parent,
+@@ -792,11 +808,7 @@ export const fabricProjectState = definePreflight({
+             plan_change_required,
+             plan_approval_pending,
+             first_run: !previous,
+-            new_comments: newCoordinationComments(
+-              controlKey,
+-              comments,
+-              metadata?.processed_comment_ids,
+-            ),
++            new_comments: newComments,
+             open_pull_requests: pullRequests.tickets,
+             github_pr_errors: pullRequests.errors,
+             ...assessment,
+diff --git a/packages/preflights/src/preflights/fabric-project-state/snapshot.ts b/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
+index 1a0a73d..2940b1f 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
+@@ -366,7 +366,7 @@ export function isPlacementCommand(comment: CommentRecord): boolean {
+     .trim()
+     .replace(/^coordinator:/i, "")
+     .trim();
+-  return /^\/coord[ \t]+placement[ \t]+(?:approve|check)$/i.test(command);
++  return /^\/coord[ \t]+placement[ \t]+(?:approve|status|check)$/i.test(command);
+ }
+
+ /** Placement receipts are the last line of a verified Coordinator comment. */

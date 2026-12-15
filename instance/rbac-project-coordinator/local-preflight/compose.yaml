@@ -1,0 +1,84 @@
+name: rbac-coordinator-preflight
+
+services:
+  coordinator-preflight:
+    image: localhost/rbac-coordinator-preflight:local
+    build:
+      context: ${REHOR_PREFLIGHT_BUILD_CONTEXT:?Run ./run.sh to stage the Rehor checkout}
+      dockerfile: Containerfile
+      target: preflight
+    environment:
+      BOT_LABEL: ${LOCAL_COORDINATOR_LABEL:?Run ./run.sh to configure the local label}
+      AGENT_DISPATCHER_SERVICE_GATEWAY_URL: http://services-gateway:8080
+      BOT_MEMORY_URL: http://services-gateway:8080/memory/mcp
+      BOT_MEMORY_TOKEN: ${BOT_MEMORY_TOKEN:?Run ./run.sh to generate the local bearer}
+    depends_on:
+      services-gateway:
+        condition: service_healthy
+    volumes:
+      - ../agent:/config/instance/rbac-project-coordinator/agent:ro
+    read_only: true
+
+  services-gateway:
+    image: localhost/rbac-coordinator-preflight:local
+    command: ["node", "gateway.mjs"]
+    environment:
+      BOT_MEMORY_TOKEN: ${BOT_MEMORY_TOKEN:?Run ./run.sh to generate the local bearer}
+      JIRA_URL: ${JIRA_URL:?locauthn must supply tokens:JIRA_URL}
+      JIRA_USERNAME: ${JIRA_USERNAME:?locauthn must supply tokens:JIRA_USER_REHOR}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:?locauthn must supply tokens:JIRA_API_TOKEN_REHOR}
+      GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
+      GH_TOKEN: ${GH_TOKEN:?locauthn must supply tokens:GITHUB_TOKEN}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r => process.exit(r.ok ? 0 : 1))"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    depends_on:
+      memory-server:
+        condition: service_healthy
+    networks:
+      - default
+      - memory
+    read_only: true
+
+  memory-server:
+    build:
+      context: ${REHOR_PREFLIGHT_BUILD_CONTEXT:?Run ./run.sh to stage the Rehor checkout}
+      dockerfile: Containerfile
+      target: memory
+    environment:
+      DATABASE_URL: postgresql://bot:local-preflight@postgres:5432/bot_memory
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r => process.exit(r.ok ? 0 : 1))"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - memory
+
+  postgres:
+    image: docker.io/pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: bot_memory
+      POSTGRES_USER: bot
+      POSTGRES_PASSWORD: local-preflight
+    volumes:
+      - memory-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bot", "-d", "bot_memory"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      - memory
+
+networks:
+  memory:
+    internal: true
+
+volumes:
+  memory-data:
