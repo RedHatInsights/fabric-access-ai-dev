@@ -41,6 +41,12 @@ The runner loads these values through `locauthn` when you invoke it.
 
 Use the coordinator's Jira account if you want `/myself` to identify the same bot account that wrote existing coordinator comments. The local gateway supplies the Jira and GitHub credentials. `GITHUB_API_URL` defaults to `https://api.github.com` and can be overridden in `.env`.
 
+The runner checks the GitHub token with a read-only GitHub API request before
+it starts the stack. If GitHub returns HTTP 401, replace the credential in
+`tokens:GITHUB_TOKEN` or set `REHOR_GITHUB_TOKEN_CONTEXT` to the locauthn
+context for a working GitHub bot credential. The token also needs access to
+the repositories and documentation the Planner reads.
+
 The runtime proxy uses the GitLab credentials for private repositories and planner documents. Set `FABRIC_PLANNER_DOCS_BASE_URL` when the project declares relative Git document paths. The full coordinator can make changes in Jira and post PR comments using its Jira and GitHub credentials.
 
 ## Logs
