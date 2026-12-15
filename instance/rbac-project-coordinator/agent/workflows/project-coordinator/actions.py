@@ -126,7 +126,6 @@ COMMAND_HELP_FOOTER = """---
 - /coord triage all or /coord triage RHCLOUD-123,RHCLOUD-456 — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
 - To send eligible tickets to Fullsend, append using fullsend-triage to a triage request.
 - /coord plan approve all or /coord plan approve D1,D2 — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
-- Add implementation: <agent> below the approval to use an implementation agent offered in the plan. Use /coord steps to set Triage and Review for this control ticket. Implementation choices apply to the control Team's tickets. Tickets with an owning-team route use that Team’s configured agent. You can choose multiple reviewers.
 - /coord create plan, /coord create phase:01, or /coord create P-1,P-2 — create tickets from an applicable Coordinator proposal.
 - /coord complete — after verification, move the parent and control ticket to Release Pending."""
 

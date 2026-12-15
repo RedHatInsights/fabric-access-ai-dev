@@ -1140,6 +1140,9 @@ def test_coordinator_comment_appends_dynamic_next_steps_footer(jira_store):
     assert "- /coord placement status —" in action_help
     assert "- /coord plan approve all or /coord plan approve D1,D2 —" in action_help
     assert "- /coord status —" in action_help
+    assert "- /coord steps —" in action_help
+    assert "Add implementation:" not in action_help
+    assert "review: <agent" not in action_help
     assert "- /coord complete —" in action_help
 
 
