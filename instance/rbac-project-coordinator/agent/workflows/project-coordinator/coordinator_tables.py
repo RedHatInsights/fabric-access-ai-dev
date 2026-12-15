@@ -5,7 +5,7 @@ import re
 import textwrap
 from collections import defaultdict
 
-from coordinator_helpers import acceptance_criteria_fields, comment_body, is_complete, key_of, value
+from coordinator_helpers import REVIEW_STATUSES, acceptance_criteria_fields, comment_body, is_complete, key_of, value
 
 MARKDOWN_HEADING = re.compile(r"^(?:#{1,6}[ \t]+|h[1-6]\.[ \t]+)", re.IGNORECASE)
 AC_HEADING = re.compile(r"(?:acceptance criteria|ac|definition of done)(?:\s*:\s*(.*))?", re.IGNORECASE)
@@ -111,7 +111,7 @@ def project_status_table(
         status = ticket["status"].strip().casefold()
         if is_complete(ticket):
             step = "Release pending"
-        elif status in {"code review", "in review", "review"}:
+        elif status in REVIEW_STATUSES:
             step = "Review"
         elif phase or ticket["implementation_labeled"] or status in implementation_statuses:
             step = "Implementation"
@@ -129,7 +129,7 @@ def project_status_table(
             active = step == "Review"
             if step == "Implementation":
                 active = phase in running_phases or (
-                    not plan_pending and phase == assessment["current_phase"] and not ready_keys.isdisjoint(keys)
+                    not plan_pending and not ready_keys.isdisjoint(keys)
                 )
             elif step == "Release pending":
                 active = release_pending

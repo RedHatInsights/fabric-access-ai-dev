@@ -544,7 +544,7 @@ def current_request(
 def validate_draft(manifest_path: Path, plan_path: Path) -> dict:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     plan = load_plan(plan_path.read_text(encoding="utf-8"))
-    errors = validate_plan(plan, manifest, enforce_phase_capacity=True)
+    errors = validate_plan(plan, manifest)
     return {"status": "valid" if not errors else "invalid", "errors": errors}
 
 
@@ -831,7 +831,7 @@ def publish(manifest_path: Path) -> dict:
     if not plan_text.strip() or len(plan_text) > 24_000:
         raise ValueError("plan.vN.yaml must contain between 1 and 24,000 characters")
     plan_data = load_plan(plan_text)
-    errors = validate_plan(plan_data, manifest, enforce_phase_capacity=True)
+    errors = validate_plan(plan_data, manifest)
     if errors:
         raise ValueError("Plan validation failed: " + "; ".join(errors))
     plan_body = render_approval_sections(plan_data, manifest)

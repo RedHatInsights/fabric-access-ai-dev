@@ -27,11 +27,13 @@ from coordinator_helpers import (  # noqa: E402
     coordinator_request_line,
     COORD_STATES,
     COMPLETED_TICKET_EDIT_ACTIONS,
+    HUMAN_ONLY_LABEL,
     HUMAN_READY_LABEL,
     JQL_VALUE_RE,
     OWN_COMMENT_PREFIX,
     NEEDS_INFO_LABEL,
     PHASE_RE,
+    REVIEW_STATUSES,
     START_STATUSES,
     comments,
     comment_body,
@@ -79,11 +81,11 @@ from coordinator_agent_routes import (  # noqa: E402
 from coordinator_tables import project_status_table, render_agent_catalog, ticket_table  # noqa: E402
 
 import placement  # noqa: E402
-from plan_contract import IMPLEMENTATION_LIMIT_PER_REPO  # noqa: E402
 from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
 
 STATES = COORD_STATES
 IMPLEMENTATION_HANDOFF_STATE = Path("data/coordinator-handoffs")
+IMPLEMENTATION_LIMIT_PER_AGENT_REPO = 4
 ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 SETUP_PROPOSAL_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
@@ -775,37 +777,30 @@ def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
     }
 
 
-def active_implementation_keys(project, repository, label_triggers, catalog, recent_keys):
-    """Count unfinished Jira handoffs for this repository across Epics."""
-    short_label = f"repo:{repository}"
-    search_labels = {short_label}
-    command_triggers = []
-    for agent in catalog["agents"]:
-        try:
-            command, required = comment_route(catalog, "implementation", agent, repository)
-        except ValueError:
-            continue
-        command_triggers.append((command, set(required)))
-        search_labels.update(required)
-    labels_jql = ", ".join(map(json.dumps, sorted(search_labels)))
+def active_implementation_keys(project, repository, handoff_labels, trigger_label, command, recent_keys):
+    """Find the selected agent's implementation handoffs that still occupy a slot."""
+    required = set(handoff_labels)
+    repo_labels = {f"repo:{repository}", *(label for label in required if label.startswith("repo:"))}
+    labels_jql = ", ".join(map(json.dumps, sorted(repo_labels)))
     issues = {
         key_of(issue): issue for issue in search_all(
             f'project = "{project}" AND labels IN ({labels_jql}) AND statusCategory != Done', "labels,status",
         )
     }
-    # Explicit reads cover launches that have not reached the Jira search index yet.
-    issues.update({key: get_issue(key) for key in recent_keys})
+    # Direct reads include handoffs that have not propagated to Jira search yet.
+    issues.update({key: get_issue(key) for key in recent_keys if key.startswith(f"{project}-")})
     active = set()
     for key, issue in issues.items():
-        if not key or is_complete(issue):
+        if not key or is_complete(issue) or status_name(issue).strip().casefold() in REVIEW_STATUSES:
             continue
         issue_labels = set(labels(issue))
-        if short_label in issue_labels and issue_labels & label_triggers:
-            active.add(key)
+        if issue_labels & {HUMAN_ONLY_LABEL, HUMAN_READY_LABEL} or not (issue_labels & repo_labels):
             continue
-        commands = {command for command, required in command_triggers if required <= issue_labels}
-        if commands and any(comment_body(item).strip() in commands for item in comments(get_issue(key))):
+        if trigger_label and trigger_label in issue_labels:
             active.add(key)
+        elif command and required <= issue_labels:
+            if any(comment_body(item).strip() == command for item in comments(get_issue(key))):
+                active.add(key)
     return active
 
 
@@ -871,7 +866,7 @@ def handoff(
             raise ValueError(f"{ticket_key} is waiting on unresolved transitive prerequisites: {detail}")
         if ticket and ticket["implementation_labeled"]:
             raise ValueError(f"{ticket_key} is already released to the implementation bot")
-        raise ValueError(f"{ticket_key} is not a runnable ticket in the lowest incomplete phase")
+        raise ValueError(f"{ticket_key} is not a runnable implementation ticket")
     child = checked_child(control, ticket_key, team_field_id)
     planned_assignment = planner_plan["assignments"].get(ticket_key)
     if not planned_assignment:
@@ -905,7 +900,17 @@ def handoff(
     delegation = approved_delegation(child, planned_assignment, team_field_id, routes)
     agent = delegation.get("agent") or choices.get("implementation", DEFAULT_AGENTS["implementation"])
     catalog = bot_registry()
-    label_triggers = {implementation_label, routes.get(repository, {}).get("label")}
+    command = None
+    trigger_label = None
+    if delegation:
+        handoff_labels = delegated_handoff_labels(repository, delegation, catalog)
+        trigger_label = delegation["label"]
+    elif agent == DEFAULT_AGENTS["implementation"]:
+        handoff_labels = repository_handoff_labels(selected_repos, implementation_label)
+        trigger_label = implementation_label
+    else:
+        command, handoff_labels = comment_route(catalog, "implementation", agent, repository)
+
     IMPLEMENTATION_HANDOFF_STATE.mkdir(parents=True, exist_ok=True)
     state_file = IMPLEMENTATION_HANDOFF_STATE / hashlib.sha256(repository.encode()).hexdigest()
     with state_file.open("a+", encoding="utf-8") as state:
@@ -913,24 +918,22 @@ def handoff(
         state.seek(0)
         recent_keys = set(state.read().splitlines())
         active = active_implementation_keys(
-            key_of(control).split("-", 1)[0], repository, label_triggers, catalog, recent_keys,
+            key_of(control).split("-", 1)[0], repository, handoff_labels, trigger_label, command, recent_keys,
         )
-        if len(active - {ticket_key}) >= IMPLEMENTATION_LIMIT_PER_REPO and ticket_key not in active:
-            raise ValueError(f"{repository} has {len(active)} unfinished implementation handoffs; limit {IMPLEMENTATION_LIMIT_PER_REPO}")
+        if ticket_key not in active and len(active) >= IMPLEMENTATION_LIMIT_PER_AGENT_REPO:
+            raise ValueError(
+                f"{agent} has {len(active)} implementation tickets for {repository}. "
+                f"The limit is {IMPLEMENTATION_LIMIT_PER_AGENT_REPO} per agent per repository."
+            )
         if ticket_key not in recent_keys:
             print(ticket_key, file=state, flush=True)
-        if delegation or agent == DEFAULT_AGENTS["implementation"]:
-            handoff_labels = (
-                delegated_handoff_labels(repository, delegation, catalog)
-                if delegation else repository_handoff_labels(selected_repos, implementation_label)
-            )
+        if command:
+            triggered = dispatch_jira_comment(ticket_key, command, handoff_labels)
+        else:
             latest_labels = labels(get_issue(ticket_key))
             triggered = not set(handoff_labels).issubset(latest_labels)
             if triggered:
                 set_labels(ticket_key, latest_labels + handoff_labels)
-        else:
-            command, handoff_labels = comment_route(catalog, "implementation", agent, repository)
-            triggered = dispatch_jira_comment(ticket_key, command, handoff_labels)
     refreshed_control = get_issue(key_of(control))
     refreshed_children, _ = fresh_assessment(refreshed_control, config)
     return {
@@ -1764,8 +1767,9 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
 
     already_released = [
         ticket["key"] for ticket in assessment["tickets"]
-        if ticket["implementation_labeled"] and ticket["phase_labels"] == [assessment["current_phase"]]
-    ] if assessment["current_phase"] else []
+        if ticket["implementation_labeled"] and not is_complete(ticket)
+        and ticket["status"].strip().casefold() not in REVIEW_STATUSES
+    ]
     if not assessment["gaps"]:
         snapshot_hash = ticket_plan_digest(ticket_plan_snapshot(assessed_children, team_field_id, implementation_label))
         applied_marker = f"Coordinator plan applied: {planner_plan['plan_digest']} {snapshot_hash}"

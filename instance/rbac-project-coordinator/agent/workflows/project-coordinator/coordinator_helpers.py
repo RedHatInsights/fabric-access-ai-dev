@@ -73,6 +73,7 @@ PHASE_RE = re.compile(r"^phase:(\d{2})$")
 JQL_VALUE_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 COMPLETE_STATUSES = frozenset({"done", "closed", "resolved", "release pending"})
 COMPLETED_TICKET_EDIT_ACTIONS = frozenset({"refine", "split", "remove_from_epic"})
+REVIEW_STATUSES = frozenset({"code review", "in review", "review"})
 START_STATUSES = frozenset({"new", "backlog", "refinement", "to do"})
 UNASSIGNED_MARKERS = frozenset({"", "unassigned", "unassigned user"})
 PLANNER_COMMAND = re.compile(r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?![ \t]+approve(?:[ \t]|$))(?:[ \t]+(.+))?", re.IGNORECASE)
@@ -1183,8 +1184,7 @@ def evaluate(
                         "prerequisite_history": prerequisite_history(ticket["key"]),
                     })
                 continue
-            if (AGENT_READY_LABEL not in issue_labels or ticket["implementation_labeled"]
-                    or ticket["phase_labels"] != [current_phase]):
+            if AGENT_READY_LABEL not in issue_labels or ticket["implementation_labeled"]:
                 continue
             child_repos = {label[5:] for label in ticket["repo_labels"]}
             blockers: list[str] = []

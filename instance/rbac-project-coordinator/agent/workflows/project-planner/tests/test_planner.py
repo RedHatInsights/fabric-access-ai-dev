@@ -864,11 +864,10 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
         })
         plan["diff"].append({**plan["diff"][0], "id": f"D{number}", "ticket_id": f"P-{number}"})
     assert contract.validate_plan(plan, manifest) == []
-    [error] = contract.validate_plan(plan, manifest, enforce_phase_capacity=True)
-    assert "Move P-5 to a later phase with explicit dependencies" in error
+    assert "| phase:01 | rbac-config | P-1, P-2, P-3, P-4, P-5 |" in contract.render_approval_sections(plan)
 
     plan["tickets"][-1]["dependencies"] = ["P-1", "P-2", "P-3", "P-4"]
-    assert contract.validate_plan(plan, manifest, enforce_phase_capacity=True) == []
+    assert contract.validate_plan(plan, manifest) == []
     assert "| phase:02 | rbac-config | P-5 |" in contract.render_approval_sections(plan)
 
 

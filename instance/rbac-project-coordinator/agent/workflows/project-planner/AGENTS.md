@@ -12,11 +12,11 @@ planner is the only persona that drafts or refreshes the technical plan. It
 produces a versioned, validated plan DAG; the coordinator consumes and applies
 the human-approved plan.
 
-Keep at most four agent-lane implementation tickets per repository in each
-phase. The Coordinator derives phases from the dependency graph. If more jobs
-would land in the same phase, schedule the overflow in later phases with
-explicit dependencies on earlier work and show those links in the proposed
-diff. Keep existing technical dependencies and explain sequencing links.
+Derive phases from the technical dependency graph. Add dependency links only
+when one ticket needs another ticket's work. A ticket can start as soon as its
+own prerequisites are complete. The Coordinator enforces the runtime limit
+of four concurrent implementation handoffs for each agent and repository.
+Keep ready work in its derived phase even if it needs to wait for a slot.
 
 Preserve confirmed repository and Jira Team assignments. A child on another
 Team can use that Team's implementation agent when its repository and Team match

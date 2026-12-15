@@ -271,10 +271,12 @@ state loss.
    inventory and have no phase, handoff, review routing, or completion requirement.
 3. For each unblocked `dev-bot-agent-ready` ticket that is not in progress,
    confirm the placed repository and Team, then call `handoff`. The action
-   uses the catalog's trigger for that placement. Release agent work from the
-   lowest incomplete phase, with at most four unfinished handoffs per
-   repository across the Jira project. Wait for a slot to open when at capacity. Do
-   not assign tickets or change sprints. Report a per-ticket status, assignee,
+   uses the catalog's trigger for that placement. A ticket in any phase can
+   start once its own dependencies are complete. Allow up to four concurrent
+   implementation handoffs per agent and repository across the Jira project.
+   A handoff occupies a slot until review or completion. Human work and tickets
+   in review use no implementation slots. Wait for the selected agent and
+   repository to have capacity. Do not assign tickets or change sprints. Report a per-ticket status, assignee,
    dependency, repository, or access blocker and continue with other tickets.
    For a ticket with an approved owning-team route, the action matches the
    live Jira Team and repository to the route and rechecks the shared catalog.

@@ -154,22 +154,28 @@ def add_planner_comment(control: dict, children: list[dict], assignments: dict, 
     return snapshot_hash
 
 
-def test_parallel_first_tickets_and_release_pending_unblock_next_phase():
+def test_a_later_phase_ticket_waits_only_for_its_own_dependencies():
     control = issue("RHCLOUD-101", labels=["dev-bot-coordinator", "repo:rbac-config"])
-    first = issue("RHCLOUD-102", labels=["phase:01", "dev-bot-agent-ready"], links=[relates("RHCLOUD-101")])
-    parallel = issue("RHCLOUD-103", labels=["phase:01", "dev-bot-agent-ready"], links=[relates("RHCLOUD-101")])
+    first = issue("RHCLOUD-102", labels=["phase:01", "dev-bot-agent-ready"])
+    parallel = issue("RHCLOUD-103", labels=["phase:01", "dev-bot-agent-ready"])
     later = issue("RHCLOUD-104", labels=["phase:02", "dev-bot-agent-ready"], links=[blocked_by("RHCLOUD-102"), blocked_by("RHCLOUD-103")])
+    independent = issue("RHCLOUD-105", labels=["phase:02", "dev-bot-agent-ready"], links=[blocked_by("RHCLOUD-102")])
+    children = [first, parallel, later, independent]
 
-    result = coordinator.evaluate(control, [first, parallel, later], {"rbac-config"}, CONFIG[2])
+    result = coordinator.evaluate(control, children, {"rbac-config"}, CONFIG[2])
     assert result["gaps"] == []
-    assert result["current_phase"] == "phase:01"
     assert {item["key"] for item in result["ready"]} == {"RHCLOUD-102", "RHCLOUD-103"}
 
     first["fields"]["status"]["name"] = "Release Pending"
+    result = coordinator.evaluate(control, children, {"rbac-config"}, CONFIG[2])
+    assert result["current_phase"] == "phase:01"
+    assert {item["key"] for item in result["ready"]} == {"RHCLOUD-103", "RHCLOUD-105"}
+    assert result["waiting"] == ["RHCLOUD-104"]
+
     parallel["fields"]["status"]["name"] = "Release Pending"
-    result = coordinator.evaluate(control, [first, parallel, later], {"rbac-config"}, CONFIG[2])
+    result = coordinator.evaluate(control, children, {"rbac-config"}, CONFIG[2])
     assert result["current_phase"] == "phase:02"
-    assert result["ready"] == [{"key": "RHCLOUD-104", "repo_candidates": ["rbac-config"]}]
+    assert {item["key"] for item in result["ready"]} == {"RHCLOUD-104", "RHCLOUD-105"}
 
 
 def test_control_phase_stops_handoff_without_a_relation_link():
@@ -406,12 +412,42 @@ def test_repository_capacity_waits_until_another_epic_frees_a_slot(jira_store):
         store[key] = issue(key, parent="RHCLOUD-199", labels=["repo:rbac-config", CONFIG[2]])
     store["RHCLOUD-204"] = issue("RHCLOUD-204", parent="RHCLOUD-199", labels=["repo:turnpike", CONFIG[2]])
     request = approved_handoff(store)
-    with pytest.raises(ValueError, match="4 unfinished implementation handoffs; limit 4"):
+    with pytest.raises(ValueError, match="rbac-config has 4 implementation tickets for rbac-config"):
         actions.handoff(request, CONFIG)
     assert writes == []
 
-    store["RHCLOUD-200"]["fields"]["status"]["name"] = "Release Pending"
+    store["RHCLOUD-200"]["fields"]["status"]["name"] = "Code Review"
     assert actions.handoff(request, CONFIG)["triggered"] is True
+
+
+def test_implementation_capacity_counts_only_the_selected_agent_and_repository(jira_store):
+    store, _ = jira_store
+    repo = "insights-rbac"
+    short, qualified = "repo:insights-rbac", "repo:project-kessel/insights-rbac"
+    assigned = [
+        ("210", [short, CONFIG[2]], "In Progress", None),
+        ("211", [qualified, CONFIG[2]], "New", None),
+        ("212", [short, qualified], "In Progress", "/fs-code"),
+        ("213", [qualified], "New", "/fs-code"),
+        ("214", [qualified], "Code Review", "/fs-code"),
+        ("215", [short, CONFIG[2]], "Release Pending", None),
+        ("216", [short, CONFIG[2], coordinator.HUMAN_READY_LABEL], "In Progress", None),
+        ("217", ["repo:rbac-config", CONFIG[2]], "In Progress", None),
+    ]
+    for number, labels, status, command in assigned:
+        key = f"RHCLOUD-{number}"
+        child = store[key] = issue(key, parent="RHCLOUD-199", labels=labels, status=status)
+        if command:
+            child["fields"]["comment"] = {
+                "comments": [{"id": number, "author": {"account_id": "jira-bot"}, "body": command}],
+            }
+
+    assert actions.active_implementation_keys(
+        "RHCLOUD", repo, [qualified, CONFIG[2]], CONFIG[2], None, set(),
+    ) == {"RHCLOUD-210", "RHCLOUD-211"}
+    assert actions.active_implementation_keys(
+        "RHCLOUD", repo, [qualified], None, "/fs-code", set(),
+    ) == {"RHCLOUD-212", "RHCLOUD-213"}
 
 
 @pytest.mark.parametrize("status", ["Closed", "Done", "Resolved", "Release Pending"])

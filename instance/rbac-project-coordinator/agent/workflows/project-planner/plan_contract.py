@@ -15,7 +15,6 @@ JIRA_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
 PROPOSAL_ID_RE = re.compile(r"P-[1-9][0-9]*\Z")
 DIFF_ID_RE = re.compile(r"D[1-9][0-9]*\Z")
 QUESTION_ID_RE = re.compile(r"Q-[1-9][0-9]*\Z")
-IMPLEMENTATION_LIMIT_PER_REPO = 4
 
 
 def normalize_touched_path(value: object) -> str:
@@ -113,7 +112,6 @@ def validate_plan(
     manifest: dict,
     *,
     allow_legacy_completed_edits: bool = False,
-    enforce_phase_capacity: bool = False,
 ) -> list[str]:
     """Return all deterministic contract errors without mutating Jira."""
     errors: list[str] = []
@@ -559,13 +557,6 @@ def validate_plan(
                 for question in questions
             ):
                 errors.append(f"{ticket_id} covers no acceptance criterion and needs a blocking question")
-    if enforce_phase_capacity and not errors:
-        for (phase, repo), keys in implementation_phases(plan, manifest).items():
-            if len(keys) > IMPLEMENTATION_LIMIT_PER_REPO:
-                errors.append(
-                    f"{phase} has {len(keys)} implementation tickets for {repo}; limit {IMPLEMENTATION_LIMIT_PER_REPO}. "
-                    f"Move {', '.join(keys[IMPLEMENTATION_LIMIT_PER_REPO:])} to a later phase with explicit dependencies."
-                )
     return errors
 
 
