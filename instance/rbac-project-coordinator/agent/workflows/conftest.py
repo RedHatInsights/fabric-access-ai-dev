@@ -20,6 +20,13 @@ def bot_memory(monkeypatch):
         task_key = (arguments.get("source_type"), arguments.get("external_key"))
         if tool == "task_get":
             return tasks.get(task_key)
+        if tool == "task_list":
+            instance = arguments.get("instance_id")
+            return [
+                task for task in tasks.values()
+                if (instance is None or task.get("instance_id") in (None, instance))
+                and (arguments.get("include_archived") or task.get("status") != "archived")
+            ]
         if tool == "task_check_capacity":
             return {"has_capacity": True}
         if tool == "task_add":

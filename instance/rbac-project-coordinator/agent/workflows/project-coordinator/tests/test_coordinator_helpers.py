@@ -226,6 +226,7 @@ def test_search_walks_cloud_cursor_and_server_offset(monkeypatch):
 
 @pytest.fixture
 def jira_store(monkeypatch):
+    monkeypatch.setattr(actions, "require_active_task", lambda _key: None)
     PLANNER_STATES.clear()
     planner_dir = Path(__file__).resolve().parents[1].parent / "project-planner"
     if str(planner_dir) not in sys.path:
@@ -286,6 +287,31 @@ def jira_store(monkeypatch):
     monkeypatch.setattr(actions, "jira_call", jira_call)
     monkeypatch.setenv("BOT_LABEL", CONFIG[0])
     return store, writes
+
+
+@pytest.mark.parametrize("state", [
+    {"status": "paused"},
+    {"status": "archived"},
+    {"status": "active", "paused_reason": "Paused via dashboard"},
+])
+def test_dispatch_skips_inactive_control_before_jira_access(jira_store, monkeypatch, state):
+    from planner_memory_tools import require_active_task
+
+    control_key = "RHCLOUD-101"
+    task = {"external_key": control_key, "source_type": "jira", "instance_id": "test", **state}
+
+    def memory_call(tool, arguments):
+        assert tool == "task_get"
+        assert arguments == {"external_key": control_key, "source_type": "jira"}
+        return task
+
+    monkeypatch.setenv("BOT_INSTANCE_ID", "test")
+    monkeypatch.setattr(actions, "require_active_task", require_active_task)
+    monkeypatch.setattr("planner_memory_tools.resolve_memory_tools", lambda: (memory_call, lambda: None))
+    monkeypatch.setattr(actions, "get_issue", lambda *_args: pytest.fail("Accessed Jira for an inactive control"))
+    result = actions.dispatch({"action": "comment", "control_key": control_key})
+    assert result == {"status": "skipped", "control_key": control_key, "reason": "inactive_task"}
+    assert jira_store[1] == []
 
 
 def approved_handoff(store):
