@@ -90,7 +90,10 @@ apply_rehor_patch() {
         patch -s -f -F 0 -d "$build_dir" -p1 < "$patch_file" >&2
     fi
 }
-apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
+state_preflight="$build_dir/packages/preflights/src/preflights/fabric-project-state/index.ts"
+if ! grep -Fq 'if (task?.status === "archived" || isPausedTask(task)) continue;' "$state_preflight"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
+fi
 apply_rehor_patch "$runner_dir/fabric-project-state.patch"
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"
