@@ -18,31 +18,8 @@ fi
 JIRA_USERNAME=$(locauthn --context=tokens:JIRA_USER_REHOR)
 JIRA_API_TOKEN=$(locauthn --context=tokens:JIRA_API_TOKEN_REHOR)
 JIRA_URL=$(locauthn --context=tokens:JIRA_URL)
-github_token_context="${REHOR_GITHUB_TOKEN_CONTEXT:-tokens:GITHUB_TOKEN}"
-GH_TOKEN=$(locauthn --context="$github_token_context")
+GH_TOKEN=$(locauthn --context=tokens:GITHUB_TOKEN)
 export JIRA_USERNAME JIRA_API_TOKEN JIRA_URL GH_TOKEN
-
-# Check the credential at GitHub before creating containers or starting a model.
-# Read a public repository because installation tokens cannot use /user.
-if [[ ! "$GH_TOKEN" =~ ^[A-Za-z0-9_-]+$ ]]; then
-    printf 'locauthn context %s did not return a GitHub token.\n' "$github_token_context" >&2
-    exit 1
-fi
-if github_status=$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
-    curl --disable --silent --show-error --config - --max-time 15 --output /dev/null \
-        --write-out '%{http_code}' https://api.github.com/repos/RedHatInsights/fabric-access-ai-dev); then
-    case "$github_status" in
-        200) ;;
-        401)
-            printf 'GitHub returned HTTP 401 for locauthn context %s. Update that credential or set REHOR_GITHUB_TOKEN_CONTEXT to a working locauthn context.\n' \
-                "$github_token_context" >&2
-            exit 1
-            ;;
-        *) printf 'GitHub credential check returned HTTP %s.\n' "$github_status" >&2 ;;
-    esac
-else
-    printf 'Could not verify the GitHub credential. Check network access to api.github.com.\n' >&2
-fi
 
 if [ "$mode" = dispatch ]; then
     AGENTS_CONFIG_PATH=${AGENTS_CONFIG_PATH:-https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml}
