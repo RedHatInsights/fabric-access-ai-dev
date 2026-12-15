@@ -457,7 +457,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     assert result["status"] == "published"
     assert posted[0]["issue_key"] == "RHCLOUD-101"
     assert "Technical plan for RHCLOUD-100" in posted[0]["comment"]
-    next_steps = posted[0]["comment"].split("### Possible next steps", 1)[1].split("**Actions:**", 1)[0]
+    next_steps = posted[0]["comment"].split("### Possible next steps", 1)[1].split("**Commands**", 1)[0]
     assert "/coord triage all" in next_steps
     assert "/coord triage RHCLOUD-102" in next_steps
     assert "`/coord" not in next_steps

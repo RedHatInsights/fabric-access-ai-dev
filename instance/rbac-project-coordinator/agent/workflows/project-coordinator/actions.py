@@ -113,21 +113,36 @@ ASK_RE = re.compile(r"/coord[ \t]+ask[ \t]+.+", re.IGNORECASE)
 LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
 COMMAND_HELP_FOOTER = """---
-**Actions:**
+**Commands**
+
+**Jira · Planning and placement**
+
 - /coord plan — verify Team and repository placement, then draft or refresh the technical plan. Add an optional focus after the command.
 - /coord placement approve — apply the Coordinator's current child-ticket placement proposal and resume the original plan request.
 - /coord placement status — verify the child tickets' Teams and repo labels, show the shared agent catalog, and resume planning once every child is valid.
 - answer Q-1: <answer> — answer multiple Planner questions in one comment, one labeled answer per line. Then run /coord plan.
-- /coord status — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
-- /coord steps — show or change this control ticket's Triage, Review, and Verify settings.
-- /coord tickets — list direct Epic work tickets with a short description and acceptance criteria.
-- /coord agents — list the agents, their owning Teams, triggers, and repositories from the shared catalog.
-- /coord ask <question> — ask about this Epic, its tickets, plan, blockers, or next steps.
-- /coord triage all or /coord triage RHCLOUD-123,RHCLOUD-456 — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
-- To send eligible tickets to Fullsend, append using fullsend-triage to a triage request.
 - /coord plan approve all or /coord plan approve D1,D2 — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
 - /coord create plan, /coord create phase:01, or /coord create P-1,P-2 — create tickets from an applicable Coordinator proposal.
-- /coord complete — after verification, move the parent and control ticket to Release Pending."""
+
+**Jira · Status and triage**
+
+- /coord status — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
+- /coord tickets — list direct Epic work tickets with a short description and acceptance criteria.
+- /coord ask <question> — ask about this Epic, its tickets, plan, blockers, or next steps.
+- /coord triage all or /coord triage RHCLOUD-123,RHCLOUD-456 — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
+- /coord triage all using fullsend-triage — use Fullsend for eligible tickets when it is available in the shared catalog.
+- /coord complete — after verification, move the parent and control ticket to Release Pending.
+
+**Jira · Agent settings**
+
+- /coord steps — show or change this control ticket's Triage, Review, and Verify settings.
+- /coord agents — list the agents, their owning Teams, triggers, and repositories from the shared catalog.
+
+**GitHub · Review bot**
+
+- /review-bot verify — recheck existing findings on the PR.
+- /review-bot re-review — request a full review for approval.
+- /review-bot <question or request> — ask about the PR or its review."""
 
 
 def require_config() -> tuple[str, str, str]:

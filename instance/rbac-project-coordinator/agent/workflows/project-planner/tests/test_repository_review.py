@@ -85,7 +85,7 @@ def test_unknown_mapping_is_visible_but_plan_can_continue(modules, monkeypatch, 
     assert "planner will still draft a plan" in body
     assert f"\n\n---\n{COORDINATOR_FOLLOW_UP}\n\n" in body
     assert "### Possible next steps" not in body
-    assert "**Actions:**" not in body
+    assert "**Commands**" not in body
     assert "/coord plan" not in body
     assert body.splitlines()[-1] == "Repository review request: 504"
     assert "Planner request comment: 504" not in body
@@ -124,7 +124,7 @@ def test_resolved_mapping_is_required_and_bound_to_plan(modules, monkeypatch, tm
     assert len(control["comments"]) == 1
     body = control["comments"][0]["body"]
     assert COORDINATOR_FOLLOW_UP in body
-    assert "**Actions:**" not in body
+    assert "**Commands**" not in body
     plan = {"tickets": [
         {"id": "RHCLOUD-102", "routing": {"lane": "agent", "repository": "insights-rbac"}},
         {"id": "RHCLOUD-103", "routing": {"lane": "agent", "repository": "rbac-config"}},

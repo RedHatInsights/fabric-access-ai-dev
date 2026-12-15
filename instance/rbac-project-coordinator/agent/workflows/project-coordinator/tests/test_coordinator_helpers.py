@@ -1134,7 +1134,7 @@ def test_coordinator_comment_appends_dynamic_next_steps_footer(jira_store):
     assert "### Possible next steps" in comment
     assert "- Confirm the insights-rbac repo choice." in comment
     assert "- Add the missing assignee before handoff." in comment
-    action_help = comment.split("**Actions:**", 1)[1]
+    action_help = comment.split("**Commands**", 1)[1]
     assert "`" not in action_help
     assert "- /coord plan —" in action_help
     assert "- /coord placement status —" in action_help
@@ -1144,6 +1144,7 @@ def test_coordinator_comment_appends_dynamic_next_steps_footer(jira_store):
     assert "Add implementation:" not in action_help
     assert "review: <agent" not in action_help
     assert "- /coord complete —" in action_help
+    assert "- /review-bot verify —" in action_help.split("**GitHub · Review bot**", 1)[1]
 
 
 def test_coord_steps_persists_multiple_settings_per_control_ticket(jira_store, monkeypatch):
