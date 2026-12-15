@@ -3,8 +3,9 @@
 import json
 import re
 import textwrap
+from collections import defaultdict
 
-from coordinator_helpers import acceptance_criteria_fields, comment_body, key_of, value
+from coordinator_helpers import acceptance_criteria_fields, comment_body, is_complete, key_of, value
 
 MARKDOWN_HEADING = re.compile(r"^(?:#{1,6}[ \t]+|h[1-6]\.[ \t]+)", re.IGNORECASE)
 AC_HEADING = re.compile(r"(?:acceptance criteria|ac|definition of done)(?:\s*:\s*(.*))?", re.IGNORECASE)
@@ -77,6 +78,64 @@ def ticket_table(tickets: list[dict]) -> str:
         if len(acceptance) > 800:
             acceptance = acceptance[:799].rstrip() + "…"
         rows.append(f"| {table_cell(key_of(ticket))} | {table_cell(short_description)} | {table_cell(acceptance)} |")
+    return bounded_table(rows, "tickets")
+
+
+def project_status_table(
+    assessment: dict,
+    placement_needed: list[str],
+    plan_pending: bool,
+    triage_needed: list[str],
+    release_pending: bool,
+) -> str:
+    rows = ["| Step | Phase | Tickets |", "| --- | --- | --- |"]
+
+    def add_row(step, phase="", keys=(), *, active=False):
+        name = f"**{step} · Active**" if active else step
+        tickets = ", ".join(sorted(keys, key=lambda key: ticket_key_order({"key": key})))
+        rows.append(f"| {name} | {phase or '—'} | {tickets or '—'} |")
+
+    add_row("Jira ticket placement", keys=placement_needed, active=bool(placement_needed))
+    add_row("Plan draft", active=plan_pending and not placement_needed and not triage_needed)
+    add_row("Triage (partial)", keys=triage_needed, active=bool(triage_needed))
+
+    phases = defaultdict(list)
+    step_tickets = {step: defaultdict(list) for step in ("Implementation", "Review", "Release pending")}
+    running_phases = set()
+    implementation_statuses = {"in progress", "implementing"}
+    ready_keys = {ticket["key"] for section in ("ready", "human_ready") for ticket in assessment[section]}
+    for ticket in assessment["tickets"]:
+        phase_labels = ticket["phase_labels"]
+        phase = phase_labels[0] if len(phase_labels) == 1 else ""
+        phases[phase].append(ticket)
+        status = ticket["status"].strip().casefold()
+        if is_complete(ticket):
+            step = "Release pending"
+        elif status in {"code review", "in review", "review"}:
+            step = "Review"
+        elif phase or ticket["implementation_labeled"] or status in implementation_statuses:
+            step = "Implementation"
+            if ticket["implementation_labeled"] or status in implementation_statuses:
+                running_phases.add(phase)
+        else:
+            continue
+        step_tickets[step][phase].append(ticket["key"])
+
+    for step, groups in step_tickets.items():
+        if not groups:
+            add_row(step, active=step == "Release pending" and release_pending)
+        for phase, keys in sorted(groups.items()):
+            display_phase = phase
+            active = step == "Review"
+            if step == "Implementation":
+                active = phase in running_phases or (
+                    not plan_pending and phase == assessment["current_phase"] and not ready_keys.isdisjoint(keys)
+                )
+            elif step == "Release pending":
+                active = release_pending
+                if phase and all(is_complete(ticket) for ticket in phases[phase]):
+                    display_phase = f"{phase} (complete)"
+            add_row(step, display_phase, keys, active=active)
     return bounded_table(rows, "tickets")
 
 

@@ -76,7 +76,7 @@ from coordinator_agent_routes import (  # noqa: E402
     stage_agents,
     stored_agent_choices,
 )
-from coordinator_tables import render_agent_catalog, ticket_table  # noqa: E402
+from coordinator_tables import project_status_table, render_agent_catalog, ticket_table  # noqa: E402
 
 import placement  # noqa: E402
 from plan_contract import IMPLEMENTATION_LIMIT_PER_REPO  # noqa: E402
@@ -101,6 +101,7 @@ TRIAGE_SELECTOR_RE = re.compile(
     r"(?:[ \t]+using[ \t]+([a-z0-9][a-z0-9-]*))?",
     re.IGNORECASE,
 )
+STATUS_RE = re.compile(r"/coord[ \t]+status", re.IGNORECASE)
 ASK_RE = re.compile(r"/coord[ \t]+ask[ \t]+.+", re.IGNORECASE)
 LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
@@ -535,7 +536,7 @@ def is_plan_feedback(comment: dict) -> bool:
         return False
     body = comment_body(comment)
     first = coordinator_request_line(body)
-    if any(pattern.fullmatch(first) for pattern in (TRIAGE_SELECTOR_RE, LIST_RE, ASK_RE)):
+    if any(pattern.fullmatch(first) for pattern in (TRIAGE_SELECTOR_RE, LIST_RE, ASK_RE, STATUS_RE)):
         return False
     return body.lstrip().casefold().startswith(COORDINATOR_ROLE_PREFIX.casefold()) or any(
         pattern.fullmatch(first) for pattern in (APPROVAL_RE, CREATE_SELECTOR_RE, COMPLETE_RE)
@@ -1115,6 +1116,76 @@ def request_comment(
     ):
         raise ValueError(f"User comment does not contain {requirement}")
     return item
+
+
+def project_status(request: dict, config: tuple[str, str, str]) -> dict:
+    """Post the current Jira placement, planning, and execution steps."""
+    control = checked_control(request["control_key"], config)
+    control_key = key_of(control)
+    comment_id = str(request.get("request_comment_id") or "")
+    if not re.fullmatch(r"[1-9]\d*", comment_id):
+        raise ValueError("A valid request_comment_id is required")
+    request_comment(
+        control, comment_id, STATUS_RE, requirement="an explicit /coord status request", single_line=True,
+    )
+    action_id = f"reply-{comment_id}"
+    history = comments(control)
+    if any(is_own_comment(item) and f"Coordinator action: {action_id}" in comment_body(item).splitlines()
+           for item in history):
+        return {"control_key": control_key, "commented": False, "action_id": action_id}
+
+    children, assessment = fresh_assessment(control, config)
+    planned = assessment["planner_plan"]
+    excluded = set(assessment["excluded_ticket_keys"])
+    work = [child for child in children if key_of(child) not in excluded]
+    placement_needed = []
+    if placement.enabled():
+        pairs = placement.catalog_pairs(bot_registry(), load_project_repos(), config[1], control_key.split("-", 1)[0])
+        placement_needed = sorted(placement.gaps(placement.assignments(work, config[1]), pairs))
+
+    by_key = {key_of(child): child for child in work if not is_complete(child)}
+    questions = planned.get("questions", []) if planned["current"] else []
+    needs_info = {key for key, child in by_key.items() if NEEDS_INFO_LABEL in labels(child)}
+    needs_info.update(
+        ticket_id for question in questions for ticket_id in question.get("ticket_ids", [])
+        if ticket_id in by_key
+    )
+    latest_request = next((str(item["id"]) for item in reversed(history)
+                           if item.get("id") and planner_focus(item) is not None), None)
+    drafting = latest_request is not None and not any(planner_receipt(item) == latest_request for item in history)
+    applied = planned.get("application_started") and any(
+        is_bot_authored(item) and any(
+            line.startswith(f"Coordinator plan applied: {planned['plan_digest']} ")
+            for line in comment_body(item).splitlines()
+        )
+        for item in history
+    )
+    plan_pending = drafting or not planned["current"] or not applied
+    release_pending = is_complete(control) or (
+        not plan_pending and bool(children) and all(is_complete(child) for child in work)
+    )
+    if placement_needed:
+        next_step = "Confirm the missing Jira assignments, then post /coord placement status."
+    elif needs_info or questions:
+        next_step = "Review the open Planner questions, then post /coord plan after providing the needed details."
+    elif drafting:
+        next_step = "Wait for the Planner to publish the technical plan."
+    elif plan_pending:
+        next_step = (
+            "Post /coord plan approve all to apply the current plan."
+            if planned["current"] else "Post /coord plan to request a current technical plan."
+        )
+    elif release_pending and not is_complete(control):
+        next_step = "Post /coord complete after verifying the Epic acceptance criteria."
+    else:
+        next_step = "Use /coord status to refresh the project progress."
+    return comment_control({
+        "control_key": control_key,
+        "action_id": action_id,
+        "comment_type": "Project status",
+        "body": project_status_table(assessment, placement_needed, plan_pending, sorted(needs_info), release_pending),
+        "next_steps": [next_step],
+    }, config)
 
 
 def list_control(request: dict, config: tuple[str, str, str]) -> dict:
@@ -2172,6 +2243,8 @@ def dispatch(request: dict) -> dict:
         return handoff(request, config)
     if action == "label-review-prs":
         return label_review_prs(request, config)
+    if action == "status":
+        return project_status(request, config)
     if action == "list":
         return list_control(request, config)
     if action == "triage-tickets":

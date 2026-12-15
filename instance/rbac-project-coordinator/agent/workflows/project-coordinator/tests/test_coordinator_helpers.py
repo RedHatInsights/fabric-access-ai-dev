@@ -1107,6 +1107,62 @@ def test_coordinator_comment_appends_dynamic_next_steps_footer(jira_store):
     assert "- /coord complete —" in action_help
 
 
+def test_coord_status_posts_steps_current_phases_and_ticket_lists(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control = store["RHCLOUD-101"]
+    status_request = {"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord status"}
+    control["fields"]["comment"]["comments"] = [status_request]
+    fixture = [
+        ("102", "phase:02", "In Progress", []),
+        ("103", "phase:02", "Code Review", []),
+        ("104", "phase:01", "Release Pending", []),
+        ("105", "phase:02", "Release Pending", []),
+        ("106", "phase:03", "New", [coordinator.NEEDS_INFO_LABEL]),
+    ]
+    for number, phase, status, extra in fixture:
+        key = f"RHCLOUD-{number}"
+        store[key] = issue(key, status=status, labels=[phase, "repo:rbac-config", *extra])
+
+    request = {"action": "status", "control_key": control["key"], "request_comment_id": "501"}
+    assert actions.dispatch(request)["commented"]
+    [reply] = [args["comment"] for name, args in writes if name == "jira_add_comment"]
+    for row in (
+        "| Step | Phase | Tickets |",
+        "| Jira ticket placement | — | — |",
+        "| Plan draft | — | — |",
+        "| **Triage (partial) · Active** | — | RHCLOUD-106 |",
+        "| **Implementation · Active** | phase:02 | RHCLOUD-102 |",
+        "| Implementation | phase:03 | RHCLOUD-106 |",
+        "| **Review · Active** | phase:02 | RHCLOUD-103 |",
+        "| Release pending | phase:01 (complete) | RHCLOUD-104 |",
+        "| Release pending | phase:02 | RHCLOUD-105 |",
+    ):
+        assert row in reply
+    assert actions.dispatch(request)["commented"] is False
+    assert len(writes) == 1
+
+
+def test_coord_status_marks_placement_then_draft(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    child["fields"]["labels"] = []
+    comments = control["fields"]["comment"]["comments"] = []
+    request = {"control_key": control["key"]}
+    for comment_id in ("501", "502"):
+        comments.append({"id": comment_id, "author": {"account_id": "reviewer"}, "body": "/coord status"})
+        assert actions.project_status({**request, "request_comment_id": comment_id}, CONFIG)["commented"]
+        if comment_id == "501":
+            child["fields"]["labels"] = ["repo:rbac-config"]
+    first, second = [args["comment"] for name, args in writes if name == "jira_add_comment"]
+    assert "| **Jira ticket placement · Active** | — | RHCLOUD-102 |" in first
+    assert "| **Plan draft · Active** | — | — |" in second
+
+
 def test_coordinator_comment_requires_footer_suggestions(jira_store):
     _, writes = jira_store
     with pytest.raises(ValueError, match="next_steps"):
