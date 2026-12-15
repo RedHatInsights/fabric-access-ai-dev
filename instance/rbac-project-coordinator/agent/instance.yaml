@@ -12,7 +12,6 @@ env:
   BOT_INCLUDE_BACKLOG: 'true'
   BOT_CONFIG_PATH: instance/rbac-project-coordinator
   BOT_EXECUTION_ENGINE: coordinator
-  BOT_COORDINATOR_PLACEMENT_REQUIRED: "true"
 # Jira Team, project, labels, and agent routing come from the shared catalog.
 sandbox:
   env:

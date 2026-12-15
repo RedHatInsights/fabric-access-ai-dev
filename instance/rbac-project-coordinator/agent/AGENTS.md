@@ -10,7 +10,8 @@ contains review guidance only and is not the handoff registry.
 Follow the `teams` reference in the `rbac-project-coordinator` entry to the
 top-level team in the configured catalog and read its `name`, `jira_team_id`, and
 `jira_team_field_id`. Require the catalog's Jira project and control label.
-When placement is enabled, validate Team and repository placement for all
-direct work tickets before planning. Use their confirmed placement and the
-catalog to determine implementation routing. Without placement, require the
+When placement is enabled, validate Team and repository placement before
+planning for open direct children that need repository work. Keep completed
+children and open children labeled `dev-bot-human-only` in the plan inventory.
+Use confirmed placement and the catalog to determine implementation routing. Without placement, require the
 control ticket's Team ID to match the catalog.
