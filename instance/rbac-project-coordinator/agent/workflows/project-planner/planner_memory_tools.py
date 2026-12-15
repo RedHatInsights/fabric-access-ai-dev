@@ -16,3 +16,40 @@ def resolve_memory_tools():
     except ImportError as exc:
         raise RuntimeError(f"Bot Memory MCP client is unavailable: {exc}") from exc
     return memory_call, memory_cleanup
+
+
+class InactiveCoordinatorTask(RuntimeError):
+    """The control task no longer accepts work."""
+
+
+def require_active_task(control_key: str) -> None:
+    """Allow a new control and stop work for a paused or archived task."""
+    instance = os.environ.get("BOT_INSTANCE_ID", "")
+    if not instance:
+        raise RuntimeError("BOT_INSTANCE_ID is required to check the Coordinator task")
+    memory_call, cleanup = resolve_memory_tools()
+    try:
+        task = memory_call("task_get", {"external_key": control_key, "source_type": "jira"})
+        if task is None:
+            # The MCP wrapper also returns None on errors. Verify absence with
+            # a successful list before treating this as a new control.
+            tasks = memory_call("task_list", {"instance_id": instance, "include_archived": True})
+            if not isinstance(tasks, list):
+                raise RuntimeError("Could not verify the Coordinator task state")
+            task = next((
+                item for item in tasks
+                if item.get("external_key") == control_key and item.get("source_type") == "jira"
+            ), None)
+            if task is None:
+                return
+        if (
+            not isinstance(task, dict)
+            or task.get("external_key") != control_key
+            or task.get("source_type") != "jira"
+            or task.get("instance_id") != instance
+        ):
+            raise RuntimeError("Bot Memory returned a task outside this Coordinator instance")
+        if task.get("status") in {"paused", "archived"} or task.get("paused_reason"):
+            raise InactiveCoordinatorTask(f"{control_key} is paused or archived in Bot Memory")
+    finally:
+        cleanup()

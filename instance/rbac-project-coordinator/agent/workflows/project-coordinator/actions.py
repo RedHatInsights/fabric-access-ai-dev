@@ -76,6 +76,7 @@ from coordinator_agent_routes import (  # noqa: E402
 from coordinator_tables import agent_table, ticket_table  # noqa: E402
 
 import placement  # noqa: E402
+from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
 
 STATES = COORD_STATES
 ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
@@ -2051,6 +2052,13 @@ def report_events(request: dict, config: tuple[str, str, str]) -> dict:
 
 
 def dispatch(request: dict) -> dict:
+    control_key = request.get("control_key")
+    if not isinstance(control_key, str) or not ISSUE_KEY_RE.fullmatch(control_key):
+        raise ValueError("Invalid control issue key")
+    try:
+        require_active_task(control_key)
+    except InactiveCoordinatorTask:
+        return {"status": "skipped", "control_key": control_key, "reason": "inactive_task"}
     config = require_config()
     action = request.get("action")
     if action == "placement":

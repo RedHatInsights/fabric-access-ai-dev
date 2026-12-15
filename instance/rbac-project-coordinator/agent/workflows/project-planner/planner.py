@@ -51,6 +51,7 @@ from coordinator_helpers import (  # noqa: E402
 )
 from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
 from plan_contract import load_plan, render_approval_sections, validate_plan  # noqa: E402
+from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
 import placement  # noqa: E402
 from repository_review import render_review, render_team_suggestions, validate_review  # noqa: E402
@@ -278,6 +279,7 @@ def current_request(
             )
         if not PARENT_KEY_RE.fullmatch(expected_parent):
             raise ValueError("Invalid parent issue key for the planner handoff")
+    require_active_task(control_key)
     control = get_issue(control_key, comments=True)
     parent = parent_key(control)
     control_label = coordinator_trigger_label()
@@ -997,6 +999,8 @@ def main() -> None:
                 print(json.dumps(result))
                 raise SystemExit(2)
         print(json.dumps(result))
+    except InactiveCoordinatorTask:
+        print(json.dumps({"status": "skipped", "reason": "inactive_task"}))
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         parser.exit(1, f"Planner: {exc}\n")
     finally:

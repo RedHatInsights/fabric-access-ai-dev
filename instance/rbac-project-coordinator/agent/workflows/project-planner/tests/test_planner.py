@@ -1005,6 +1005,18 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
                    for item in following["prior_questions"])
 
 
+def test_pending_planner_request_stops_when_control_is_archived(planner, jira, monkeypatch):
+    from bot.memory_mcp import memory_call
+
+    memory_call("task_add", {
+        "external_key": "RHCLOUD-101", "source_type": "jira",
+        "instance_id": "planner-test-instance", "status": "archived",
+    })
+    monkeypatch.setattr(planner, "get_issue", lambda *_args, **_kwargs: pytest.fail("Accessed Jira"))
+    with pytest.raises(planner.InactiveCoordinatorTask, match="paused or archived"):
+        planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+
+
 def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):
     store, _ = jira
     monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")

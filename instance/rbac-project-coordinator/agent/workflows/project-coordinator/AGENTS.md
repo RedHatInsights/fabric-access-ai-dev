@@ -1,5 +1,7 @@
 # Jira project coordinator workflow
 
+If an action returns status skipped with reason inactive_task, stop processing that control. Leave Jira, GitHub, and Bot Memory state as it is.
+
 The coordinator executes a human-approved planner DAG for one parent and all
 its direct Epic children. Team ownership controls bot routing, not plan scope.
 Jira is the source of truth for tickets, links, labels, and

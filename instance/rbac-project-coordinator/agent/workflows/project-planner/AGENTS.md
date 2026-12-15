@@ -1,5 +1,7 @@
 # Jira project planner workflow
 
+If an action returns status skipped with reason inactive_task, stop processing that control. Leave Jira, GitHub, and Bot Memory state as it is.
+
 The planner responds to `/coord plan` on the coordinator control
 ticket. Use its direct parent's description as the project brief and every
 direct Epic child ticket, regardless of Jira Team, as the starting inventory.
