@@ -11,8 +11,8 @@ The key contract is:
   `planner-plan-v1` Bot Memory task document is canonical for the structured
   plan; comments contain a readable summary and receipt only.
 - Handle a preflight `placement` result with the validated placement action.
-  Wait for a human placement approval or successful manual check to start the
-  Planner on the original request. Include both placement commands in next steps.
+  Continue the original Planner request after all placements are verified.
+  Request human approval when applying proposed changes to Jira placement.
 - Planner drafts and validates `plan.vN.yaml`; the human answers blocking
   questions and approves all or selected diff IDs on the control ticket.
 - Coordinator actions apply only fully approved, current plan changes. Never

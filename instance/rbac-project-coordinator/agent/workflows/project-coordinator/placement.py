@@ -12,7 +12,7 @@ from coordinator_helpers import (
     is_coordination_feedback, is_plan_repo_label, key_of, labels, parent_key, planner_focus,
     requires_placement, team_id, value,
 )
-from coordinator_tables import jira_field_text
+from coordinator_tables import jira_field_text, table_cell
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project-planner"))
 from planner_memory_tools import resolve_memory_tools  # noqa: E402
@@ -258,7 +258,14 @@ class PlacementConfirmationError(ValueError):
 
 def require_accepted(control, request_id, children, field, pairs):
     items = comments(control)
-    command = latest_command(items, receipt(control, f"placement-proposal-{request_id}"))
+    auto_receipt = receipt(control, f"placement-ready-{request_id}-{request_id}")
+    anchor = receipt(control, f"placement-proposal-{request_id}") or auto_receipt
+    command = latest_command(items, anchor)
+    if command is None and auto_receipt is not None:
+        command = next((
+            item for item in items
+            if str(item.get("id") or "") == request_id and planner_focus(item) is not None
+        ), None)
     if command is None or latest_result(items, request_id, command) != "ready":
         raise PlacementConfirmationError("Wait for the Coordinator to publish the placement confirmation")
     command_id = str(command["id"])
@@ -303,6 +310,17 @@ def proposal_table(before, rows, pairs):
     return "\n".join(lines)
 
 
+def assignment_table(rows, pairs):
+    if not rows:
+        return "The Epic has no open child tickets that require placement."
+    lines = ["| Ticket | Jira Team | Repository |", "| --- | --- | --- |"]
+    for key, row in sorted(rows.items()):
+        repository, = row["repos"]
+        team = pairs[(row["team"], repository)]
+        lines.append(f"| {key} | {table_cell(team)} | {table_cell(repository)} |")
+    return "\n".join(lines)
+
+
 def run(actions, request, config):
     control = actions.checked_control(request["control_key"], config)
     control_label, team_field, _ = config
@@ -317,8 +335,10 @@ def run(actions, request, config):
         raise ValueError("Placement requires the latest human /coord plan on an open control ticket")
     proposal_id = f"placement-proposal-{request_id}"
     reject = f"placement-result-{request_id}-{command_id}" if command_id else proposal_id
-    ready = f"placement-ready-{request_id}-{command_id}"
+    ready = f"placement-ready-{request_id}-{command_id or request_id}"
     proposal_receipt = receipt(control, proposal_id)
+    auto_receipt = receipt(control, f"placement-ready-{request_id}-{request_id}")
+    placement_anchor = proposal_receipt or auto_receipt
     verb = None
 
     def post(marker, body, steps):
@@ -335,16 +355,18 @@ def run(actions, request, config):
 
     if command_id:
         command = actions.request_comment(control, command_id, COMMAND, requirement="a placement command")
-        if not proposal_receipt or items.index(command) <= items.index(proposal_receipt):
-            raise ValueError("Post the placement command after the current proposal")
+        if placement_anchor is None or items.index(command) <= items.index(placement_anchor):
+            raise ValueError("Post the placement command after the current placement update")
         verb = COMMAND.fullmatch(coordinator_request_line(comment_body(command)))[1].lower()
         if latest_result(items, request_id, command):
             return {"status": "placement_already_handled"}
-        if latest_command(items, proposal_receipt) != command:
+        if latest_command(items, placement_anchor) != command:
             post(reject, "A newer human placement command superseded this request.", [
                 "Wait for the Coordinator to process the latest placement command.",
             ])
             return {"status": "placement_superseded"}
+    elif auto_receipt is not None:
+        return {"status": "placement_already_handled"}
     elif proposal_receipt:
         return {"status": "waiting_for_placement"}
 
@@ -380,7 +402,7 @@ def run(actions, request, config):
     except Exception:
         return failed("Bot Memory could not read the saved placement. The Planner is waiting for a successful check.")
     previous = stored["data"] if stored else None
-    if not command_id:
+    if not command_id and gaps(live, pairs):
         if not previous or previous["request"] != request_id or set(previous["rows"]) != set(live):
             try:
                 epic = actions.get_issue(epic_key)
@@ -405,7 +427,7 @@ def run(actions, request, config):
         return {"status": "waiting_for_placement"}
 
     before = live
-    if verb in ("status", "check"):
+    if verb in (None, "status", "check"):
         rows = live
     else:
         if not previous or previous["request"] != request_id:
@@ -470,14 +492,17 @@ def run(actions, request, config):
         return {"status": "placement_incomplete"}
     data = {
         "control": control_key, "parent": epic_key, "request": request_id,
-        "command": command_id, "accepted": True, "before": before, "rows": rows,
+        "command": command_id or request_id, "accepted": True, "before": before, "rows": rows,
     }
     if previous != data:
         try:
             save(control, data, stored)
         except Exception:
             return failed("Bot Memory could not save the verified placement. The Planner is waiting for a successful check.")
-    post(ready, f"Verified placement for {len(rows)} child ticket(s). Planning will continue from your original request.", [
-        "Wait for the Planner to publish the technical plan.",
-    ])
+    post(
+        ready,
+        f"Verified placement for {len(rows)} child ticket(s). Planning will continue from your original request."
+        + "\n\n" + assignment_table(rows, pairs),
+        ["Wait for the Planner to publish the technical plan."],
+    )
     return {"status": "placement_accepted", "plan_comment_id": request_id}

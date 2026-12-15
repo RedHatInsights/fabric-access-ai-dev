@@ -88,7 +88,7 @@ ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 SETUP_PROPOSAL_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
 APPROVAL_RE = re.compile(
-    r"(?:approve(?:[ \t]+(all|D[1-9][0-9]*(?:[ \t]*,[ \t]*D[1-9][0-9]*)*))?|approved)",
+    r"(?:(?:/coord[ \t]+plan[ \t]+(?=approve[ \t]+\S))?approve(?:[ \t]+(all|D[1-9][0-9]*(?:[ \t]*,[ \t]*D[1-9][0-9]*)*))?|approved)",
     re.IGNORECASE,
 )
 LEGACY_SETUP_APPROVAL_RE = re.compile(r"I(?:[ \t]+have)?[ \t]+approv(?:e|ed)\b[^?]*", re.IGNORECASE)
@@ -106,7 +106,7 @@ LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
 COMMAND_HELP_FOOTER = """---
 **Actions:**
-- /coord plan — start with a Team and repository placement proposal for the Epic's child tickets, then draft or refresh the technical plan. Add an optional focus after the command.
+- /coord plan — verify Team and repository placement, then draft or refresh the technical plan. Add an optional focus after the command.
 - /coord placement approve — apply the Coordinator's current child-ticket placement proposal and resume the original plan request.
 - /coord placement status — verify the child tickets' Teams and repo labels, show the shared agent catalog, and resume planning once every child is valid.
 - answer Q-1: <answer> — answer multiple Planner questions in one comment, one labeled answer per line. Then run /coord plan.
@@ -116,8 +116,8 @@ COMMAND_HELP_FOOTER = """---
 - /coord ask <question> — ask about this Epic, its tickets, plan, blockers, or next steps.
 - /coord triage all or /coord triage RHCLOUD-123,RHCLOUD-456 — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
 - To send eligible tickets to Fullsend, append using fullsend-triage to a triage request.
-- approve all or approve D1,D2 — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
-- Add implementation: <agent> and review: <agent[,agent]> on separate lines below the approval to use the agents offered in the plan. Implementation choices apply to the control Team's tickets. Tickets with an owning-team route use the agent shown in the plan. You can choose multiple reviewers.
+- /coord plan approve all or /coord plan approve D1,D2 — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
+- Add implementation: <agent> and review: <agent[,agent]> on separate lines below the approval to use the agents offered in the plan. Implementation choices apply to the control Team's tickets. Tickets with an owning-team route use that Team’s configured agent. You can choose multiple reviewers.
 - /coord create plan, /coord create phase:01, or /coord create P-1,P-2 — create tickets from an applicable Coordinator proposal.
 - /coord complete — after verification, move the parent and control ticket to Release Pending."""
 
@@ -602,10 +602,10 @@ def set_state(
     if state == "dev-bot-coordinator:active":
         if not approved_plan and state not in labels(control):
             raise ValueError("Activation requires an approved planner package")
-        children, assessment = fresh_assessment(control, config)
+        _, assessment = fresh_assessment(control, config)
         if assessment["gaps"]:
             raise ValueError("Plan gate failed: " + "; ".join(assessment["gaps"]))
-        planner_plan = current_planner_plan(control, children, team_field_id, set(load_project_repos()))
+        planner_plan = assessment["planner_plan"]
         if not planner_plan["current"]:
             raise ValueError("A current PLANNER plan is required before activating coordination")
     if state == "dev-bot-coordinator:complete":
@@ -614,7 +614,10 @@ def set_state(
             raise ValueError("Completion requires an explicit control comment ID")
         request_comment(control, comment_id, COMPLETE_RE, single_line=True)
         children, assessment = fresh_assessment(control, config)
-        if assessment["gaps"] or any(not is_complete(child) for child in children):
+        excluded = set(assessment["excluded_ticket_keys"])
+        if assessment["gaps"] or any(
+            not is_complete(child) for child in children if key_of(child) not in excluded
+        ):
             raise ValueError("In-scope implementation tickets are not all complete")
         transition_to_release_pending(parent_key(control))
         transition_to_release_pending(key_of(control))
@@ -670,26 +673,35 @@ def fresh_assessment(control: dict, config: tuple[str, str, str]) -> tuple[list[
     parent = parent_key(control)
     siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
     children = implementation_children(siblings, control, team_field_id, control_label)
+    repositories = set(load_project_repos())
+    planner_plan = current_planner_plan(control, children, team_field_id, repositories)
+    excluded = set(planner_plan.get("excluded_ticket_keys", [])) if (
+        planner_plan.get("current") and planner_plan.get("application_started") and not planner_plan.get("questions")
+    ) else set()
+    work = [child for child in children if key_of(child) not in excluded]
     assessment = evaluate(
         control,
-        children,
-        set(load_project_repos()),
+        work,
+        repositories,
         implementation_label,
         team_field_id,
         delegated_implementations(),
         placement_team_id=configured_team_id if placement.enabled() else None,
+        allow_empty_work=bool(excluded),
     )
     if has_active_team_control(siblings, control, team_field_id, control_label):
         assessment["gaps"].append("Parent has multiple same-Team control tickets")
         assessment["ready"] = []
+    assessment["planner_plan"] = planner_plan
+    assessment["excluded_ticket_keys"] = sorted(excluded)
     return children, assessment
 
 
 def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
     """Mirror the latest planner's unanswered ticket questions into Jira labels."""
     control = checked_control(request["control_key"], config)
-    children, _ = fresh_assessment(control, config)
-    planner_plan = current_planner_plan(control, children, config[1], set(load_project_repos()))
+    children, assessment = fresh_assessment(control, config)
+    planner_plan = assessment["planner_plan"]
     review = None
     planner_dir = Path(__file__).resolve().parents[1] / "project-planner"
     if str(planner_dir) not in sys.path:
@@ -739,7 +751,8 @@ def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
     )
     # Only existing direct Epic children can carry this Jira label. P-N
     # proposals remain in the question package until clarification is resolved.
-    open_children = [child for child in children if not is_complete(child)]
+    retained = set(planner_plan.get("excluded_ticket_keys", []))
+    open_children = [child for child in children if key_of(child) not in retained and not is_complete(child)]
     needs_info = question_targets & {key_of(child) for child in open_children}
     updated = []
     for child in open_children:
@@ -816,7 +829,7 @@ def handoff(
     children, assessment = fresh_assessment(control, config)
     if assessment["gaps"]:
         raise ValueError("Plan gate failed: " + "; ".join(assessment["gaps"]))
-    planner_plan = current_planner_plan(control, children, team_field_id, set(load_project_repos()))
+    planner_plan = assessment["planner_plan"]
     if latest_request and not any(
         planner_receipt_input(item) is None or str(item.get("id") or "") == planner_plan["comment_id"]
         for item in receipts
@@ -955,6 +968,9 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     allowed_repos = {label[5:] for label in labels(control) if is_plan_repo_label(label)}
     selected_repos = {label[5:] for label in child_labels if is_plan_repo_label(label)}
     if not code_review and (not released or not selected_repos):
+        return {"ticket_key": ticket_key, "labeled": [], "already_labeled": []}
+    _, assessment = fresh_assessment(control, config)
+    if ticket_key in assessment["excluded_ticket_keys"]:
         return {"ticket_key": ticket_key, "labeled": [], "already_labeled": []}
     if placement.enabled():
         if len(selected_repos) != 1:
@@ -1221,7 +1237,7 @@ def setup_proposal(
         control,
         approval_comment_id,
         APPROVAL_RE,
-        requirement="an explicit approval such as approve all",
+        requirement="an explicit approval such as /coord plan approve all",
         legacy_approval=True,
     )
     if str(approved_comment.get("id") or "") != approval_comment_id:
@@ -1493,18 +1509,6 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             if ticket_key in phase_by_ticket:
                 raise ValueError(f"{ticket_key} appears in more than one proposed phase")
             phase_by_ticket[ticket_key] = phase
-    if not phase_by_ticket or "phase:01" not in assignments:
-        raise ValueError("Setup proposal must assign at least one phase:01 ticket")
-    parent = parent_key(control)
-    child_keys = {key_of(item) for item in children}
-    if set(phase_by_ticket) != child_keys:
-        missing = child_keys - set(phase_by_ticket)
-        unknown = set(phase_by_ticket) - child_keys
-        raise ValueError(
-            "Setup proposal must assign every direct Epic child implementation ticket"
-            + (f"; missing {', '.join(sorted(missing))}" if missing else "")
-            + (f"; out of scope {', '.join(sorted(unknown))}" if unknown else "")
-        )
     current_ticket_snapshot_hash = ticket_plan_digest(
         ticket_plan_snapshot(children, team_field_id, implementation_label)
     )
@@ -1518,14 +1522,28 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     if (proposal.get("planner_comment_id") != planner_plan["comment_id"]
             or proposal.get("planner_input_snapshot_hash") != planner_plan["input_snapshot_hash"]):
         raise ValueError("Setup proposal does not reference the latest current PLANNER plan")
+    parent = parent_key(control)
+    child_keys = {key_of(item) for item in children}
+    excluded = set(planner_plan.get("excluded_ticket_keys", []))
+    execution_keys = child_keys - excluded
+    if execution_keys and (not phase_by_ticket or "phase:01" not in assignments):
+        raise ValueError("Setup proposal must assign at least one phase:01 ticket")
+    if set(phase_by_ticket) != execution_keys:
+        missing = execution_keys - set(phase_by_ticket)
+        unknown = set(phase_by_ticket) - execution_keys
+        raise ValueError(
+            "Setup proposal must assign every direct Epic child implementation ticket"
+            + (f"; missing {', '.join(sorted(missing))}" if missing else "")
+            + (f"; out of scope {', '.join(sorted(unknown))}" if unknown else "")
+        )
     ticket_repositories = proposal.get("ticket_repositories")
     if ticket_repositories is None:
         default_repository = proposal.get("repository")
         if not isinstance(default_repository, str) or default_repository not in repo_names:
             raise ValueError("Setup proposal must include configured ticket_repositories or a configured repository")
-        repo_by_ticket = {key: default_repository for key in child_keys}
+        repo_by_ticket = {key: default_repository for key in execution_keys}
     else:
-        if not isinstance(ticket_repositories, dict) or set(ticket_repositories) != child_keys:
+        if not isinstance(ticket_repositories, dict) or set(ticket_repositories) != execution_keys:
             raise ValueError("Setup proposal must assign a configured repository to every implementation ticket")
         if any(not isinstance(repo, str) or (repo and repo not in repo_names) for repo in ticket_repositories.values()):
             raise ValueError("Setup proposal contains an unconfigured ticket repository")
@@ -1645,7 +1663,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             continue
         plan_id = str(planned_ticket.get("id") or "")
         ticket_key = plan_ticket_to_issue.get(plan_id, plan_id)
-        if ticket_key in current_keys and not is_complete(fresh_children[ticket_key]):
+        if ticket_key in current_keys - excluded and not is_complete(fresh_children[ticket_key]):
             if write_definition_of_done(ticket_key, planner_plan.get("plan_version"), planned_ticket):
                 definitions_written.append(ticket_key)
     refreshed_control = get_issue(key_of(control))
@@ -1776,8 +1794,8 @@ def create_selection(control: dict, request_comment_id: str, config: tuple[str, 
     ):
         raise ValueError("A newer coordinator request exists; process the latest comment")
 
-    children, _ = fresh_assessment(control, config)
-    planner_plan = current_planner_plan(control, children, config[1], set(load_project_repos()))
+    children, assessment = fresh_assessment(control, config)
+    planner_plan = assessment["planner_plan"]
     if not planner_plan["current"]:
         raise ValueError("A current PLANNER plan is required before creating proposed tickets. Post /coord plan to initialize or refresh it")
     plan_positions = [
@@ -2071,7 +2089,7 @@ def report_events(request: dict, config: tuple[str, str, str]) -> dict:
     children, assessment = fresh_assessment(control, config)
     if assessment["gaps"]:
         raise ValueError("Cannot report plan events: " + "; ".join(assessment["gaps"]))
-    current_plan = current_planner_plan(control, children, config[1], set(load_project_repos()))
+    current_plan = assessment["planner_plan"]
     if not current_plan["current"] or current_plan.get("questions"):
         raise ValueError("A current planner plan with resolved questions is required to report plan events")
 

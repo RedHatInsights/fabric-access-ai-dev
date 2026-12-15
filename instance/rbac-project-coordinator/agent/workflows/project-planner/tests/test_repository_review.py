@@ -222,8 +222,7 @@ def test_clarification_label_follows_current_repository_review(modules, monkeypa
         "author": {"account_id": "jira-bot"},
     }]}
     monkeypatch.setattr(actions, "checked_control", lambda *_args: control)
-    monkeypatch.setattr(actions, "fresh_assessment", lambda *_args: (children, {}))
-    monkeypatch.setattr(actions, "current_planner_plan", lambda *_args: {"current": False})
+    monkeypatch.setattr(actions, "fresh_assessment", lambda *_args: (children, {"planner_plan": {"current": False}}))
     monkeypatch.setattr(state_module, "read_state", lambda *_args: {"data": saved_state})
     updates = {}
     monkeypatch.setattr(actions, "set_labels", lambda key, labels: updates.update({key: labels}))

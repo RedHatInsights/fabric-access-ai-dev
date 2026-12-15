@@ -105,8 +105,8 @@ Once questions are resolved, approve the full diff or selected lines on the
 control ticket:
 
 ```text
-approve all
-approve D1,D2
+/coord plan approve all
+/coord plan approve D1,D2
 ```
 
 Approvals accumulate against the latest plan version. The writer waits until

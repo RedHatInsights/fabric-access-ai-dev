@@ -137,6 +137,16 @@ agent. Treat any new proposed ticket's repository as a recommendation for a
 later placement step. If placement was changed during drafting, ask the user
 to verify the live assignments with `/coord placement status`.
 
+When a human asks to retain an administrative ticket on the Epic and ignore it
+during execution, keep its Jira key, summary, and description in the inventory.
+Use `action: keep` and `routing: {lane: excluded, reason: ...}`, and set
+`criterion_ids` and `dependencies` to empty lists. Leave repository, agent,
+readiness, Definition of Done, and verification unset. Excluded tickets have
+no execution phase and cannot satisfy criteria or block other planned work.
+Cite the existing human resolution when applicable. If a prior question only
+asked the workflow maintainer to add exclusion support for that ticket, omit
+it once the ticket uses the excluded lane.
+
 ## Coverage mapping
 
 Use one planning mode: reconcile every Epic criterion with every existing

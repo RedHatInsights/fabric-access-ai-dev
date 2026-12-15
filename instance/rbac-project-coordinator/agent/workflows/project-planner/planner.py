@@ -50,7 +50,7 @@ from coordinator_helpers import (  # noqa: E402
     value,
 )
 from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
-from plan_contract import load_plan, render_approval_sections, validate_plan  # noqa: E402
+from plan_contract import excluded_from_execution, load_plan, render_approval_sections, validate_plan  # noqa: E402
 from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
 import placement  # noqa: E402
@@ -804,6 +804,8 @@ def require_repository_review(manifest: dict, plan: dict | None) -> dict:
         ticket = plan_tickets.get(ticket_id)
         if not ticket:
             raise ValueError(f"Plan omits repository-reviewed ticket {ticket_id}")
+        if excluded_from_execution(ticket):
+            continue
         routing = ticket.get("routing") or {}
         if repository is not None and routing.get("repository") != repository:
             raise ValueError(f"{ticket_id} repository differs from the published repository review; request a new plan")
@@ -916,13 +918,13 @@ def publish(manifest_path: Path) -> dict:
         )
     if plan_data.get("diff"):
         body += (
-            "- After all blocking questions are resolved, approve all proposed changes with approve all, "
-            "or approve selected diff IDs with approve D1,D2.\n"
+            "- After all blocking questions are resolved, approve all proposed changes with /coord plan approve all, "
+            "or approve selected diff IDs with /coord plan approve D1,D2.\n"
             "- The coordinator applies approved changes and dispatches unblocked agent tickets.\n"
         )
     elif not plan_data.get("questions"):
         if plan_data.get("tickets"):
-            body += "- Post approve all to apply the plan and start eligible implementation work.\n"
+            body += "- Post /coord plan approve all to apply the plan and start eligible implementation work.\n"
         else:
             body += "- Provide project scope and request /coord plan again.\n"
     if plan_data.get("tickets"):

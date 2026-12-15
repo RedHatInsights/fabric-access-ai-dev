@@ -75,7 +75,7 @@ COMPLETE_STATUSES = frozenset({"done", "closed", "resolved", "release pending"})
 COMPLETED_TICKET_EDIT_ACTIONS = frozenset({"refine", "split", "remove_from_epic"})
 START_STATUSES = frozenset({"new", "backlog", "refinement", "to do"})
 UNASSIGNED_MARKERS = frozenset({"", "unassigned", "unassigned user"})
-PLANNER_COMMAND = re.compile(r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?:[ \t]+(.+))?", re.IGNORECASE)
+PLANNER_COMMAND = re.compile(r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?![ \t]+approve(?:[ \t]|$))(?:[ \t]+(.+))?", re.IGNORECASE)
 PLANNER_ANSWER = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?(?:PLANNER:[ \t]*)?(?:(answer)[ \t]+)?(Q-[1-9][0-9]*)[ \t]*:",
     re.IGNORECASE | re.MULTILINE,
@@ -868,8 +868,9 @@ def current_planner_plan(
         }
     plan_tickets = plan.get("tickets", [])
     plan_ids = {str(item.get("id") or "") for item in plan_tickets if isinstance(item, dict)}
-    from plan_contract import compatibility_assignments
+    from plan_contract import compatibility_assignments, excluded_from_execution
 
+    excluded = {ticket["id"] for ticket in plan_tickets if excluded_from_execution(ticket)}
     assignments = compatibility_assignments(plan, plan_ids)
     planned_by_id = {
         str(item.get("id") or ""): item for item in plan_tickets if isinstance(item, dict)
@@ -919,7 +920,7 @@ def current_planner_plan(
         original_keys = set(original_by_key)
         live_snapshot = planner_ticket_snapshot(original_children, team_field_id)
         current_hash = ticket_plan_digest(live_snapshot)
-        expected_plan_ids = original_keys | proposals | removed
+        expected_plan_ids = (original_keys | proposals | removed) - excluded
         source_snapshot = proposal.get("input_ticket_snapshot")
         valid = (
             isinstance(assignments, dict)
@@ -951,12 +952,13 @@ def current_planner_plan(
                 if live_text not in allowed_text or any(source.get(field) != live.get(field) for field in stable_fields):
                     valid = False
                 issue = original_by_key[key]
-                if placement_required and HUMAN_ONLY_LABEL in labels(issue) and (assignment or {}).get("lane") != "human":
-                    valid = False
-                if placement_required and requires_placement(issue):
-                    expected_repo = (assignment or {}).get("repository")
-                    if {label[5:] for label in labels(issue) if is_plan_repo_label(label)} != {expected_repo}:
+                if key not in excluded and placement_required:
+                    if HUMAN_ONLY_LABEL in labels(issue) and (assignment or {}).get("lane") != "human":
                         valid = False
+                    if requires_placement(issue):
+                        expected_repo = (assignment or {}).get("repository")
+                        if {label[5:] for label in labels(issue) if is_plan_repo_label(label)} != {expected_repo}:
+                            valid = False
                 original_blockers = set(source.get("blockers", []))
                 actual_blockers = set(live.get("blockers", []))
                 if actual_blockers != original_blockers and not (
@@ -998,6 +1000,7 @@ def current_planner_plan(
             "placement_required": placement_required,
             "input_ticket_snapshot": source_snapshot,
             "assignments": mapped_assignments,
+            "excluded_ticket_keys": sorted(excluded),
             "current": bool(valid),
             "input_snapshot_hash": proposal.get("input_snapshot_hash"),
             "current_snapshot_hash": proposal.get("input_snapshot_hash") if isinstance(source_snapshot, dict) else current_hash,
@@ -1033,6 +1036,7 @@ def evaluate(
     delegated_routes: dict[str, dict] | None = None,
     *,
     placement_team_id: str | None = None,
+    allow_empty_work: bool = False,
 ) -> dict:
     """Mechanical plan checks. The agent still judges requirement quality."""
     control_labels = labels(control)
@@ -1047,7 +1051,7 @@ def evaluate(
 
     repo_issues = [issue for issue in children if requires_placement(issue)] if placement_team_id is not None else [control]
     allowed_repos = {label[5:] for issue in repo_issues for label in labels(issue) if is_plan_repo_label(label)}
-    if not allowed_repos and (placement_team_id is None or repo_issues):
+    if not allowed_repos and (children or not allow_empty_work) and (placement_team_id is None or repo_issues):
         gaps.append("Control ticket needs one or more allowed repo: labels")
     unknown = allowed_repos - repo_names
     if unknown:
@@ -1075,7 +1079,7 @@ def evaluate(
         if len(phase_labels) == 1:
             phases[phase_labels[0]].append(ticket)
 
-    if not phases.get("phase:01") and (
+    if (tickets or not allow_empty_work) and not phases.get("phase:01") and (
         placement_team_id is None or not any(ticket["status"].lower() in COMPLETE_STATUSES for ticket in tickets)
     ):
         gaps.append("No direct Epic child has phase:01")

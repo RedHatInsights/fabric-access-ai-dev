@@ -154,13 +154,13 @@ uses `BOT_JIRA_PROJECT` / `FABRIC_JIRA_PROJECT`.
    current diff with:
 
    ~~~text
-   approve all
+   /coord plan approve all
    ~~~
 
    or approve selected diff IDs:
 
    ~~~text
-   approve D1,D2
+   /coord plan approve D1,D2
    ~~~
 
    Selected approvals accumulate; the coordinator applies changes only after

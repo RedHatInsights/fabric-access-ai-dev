@@ -820,6 +820,44 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     }
 
     assert contract.validate_plan(plan, manifest) == []
+    retained = {
+        "id": "RHCLOUD-103",
+        "action": "keep",
+        "summary": "Administrative record",
+        "description": "Retain for reference.",
+        "routing": {"lane": "excluded", "reason": "A human requested retention outside execution."},
+        "criterion_ids": [],
+        "dependencies": [],
+    }
+    legacy_question = {
+        "id": "Q-2",
+        "question": "Retain and ignore RHCLOUD-103. Should the workflow maintainer add exclusion support?",
+        "ticket_ids": ["RHCLOUD-103"],
+    }
+    retained_plan = {**plan, "tickets": [*plan["tickets"], retained]}
+    retained_manifest = {
+        **manifest,
+        "implementation_tickets": [{"key": retained["id"]}],
+        "prior_questions": [legacy_question],
+    }
+    assert contract.validate_plan(retained_plan, retained_manifest) == []
+    assert retained["id"] not in contract.compatibility_assignments(retained_plan, {retained["id"]})
+    retained_plan["tickets"][0]["routing"]["agent"] = "test-owner-agent"
+    rendered = contract.render_approval_sections(retained_plan)
+    del retained_plan["tickets"][0]["routing"]["agent"]
+    assert "Retained on the Epic outside execution" in rendered
+    assert "| Phase | Repository | Tickets |" in rendered
+    assert "| phase:01 | rbac-config | P-1 |" in rendered
+    assert "Owning-team implementation" not in rendered
+    assert "| `AC-1` — The requested endpoint behavior is available." in rendered
+    retained_plan["tickets"][0]["dependencies"] = [retained["id"]]
+    assert any("excluded from execution" in error for error in contract.validate_plan(retained_plan, retained_manifest))
+    retained_plan["tickets"][0]["dependencies"] = []
+    product_question = {**legacy_question, "question": "Should RHCLOUD-103 be visible to customers?"}
+    assert any("must remain open" in error for error in contract.validate_plan(
+        retained_plan, {**retained_manifest, "prior_questions": [product_question]},
+    ))
+
     for number in range(2, 6):
         plan["tickets"].append({
             **plan["tickets"][0], "id": f"P-{number}", "touched_modules": [f"rbac.module{number}"],
@@ -831,7 +869,7 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
 
     plan["tickets"][-1]["dependencies"] = ["P-1", "P-2", "P-3", "P-4"]
     assert contract.validate_plan(plan, manifest, enforce_phase_capacity=True) == []
-    assert "phase:02 · rbac-config · P-5" in contract.render_approval_sections(plan)
+    assert "| phase:02 | rbac-config | P-5 |" in contract.render_approval_sections(plan)
 
 
 def test_legacy_request_uses_deployment_settings_and_checks_parent(planner, jira, monkeypatch):
