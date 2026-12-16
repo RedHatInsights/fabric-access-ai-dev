@@ -160,7 +160,7 @@ Planner, apply plan changes, or post a duplicate status in this cycle.
    give no clear match, use the first eligible repository in catalog order.
    For an unplaced ticket, propose a Team and repository only when the
    evidence identifies one supported pair. Preserve any existing Jira Team
-   and repository labels.
+   and repository labels. Skip tickets that already have a Jira assignee.
 2. `/coord placement approve` applies the proposal. If a row is unclear or
    a suggestion is wrong, edit the child Teams or labels in Jira and post
    `/coord placement status`. The Coordinator shows the next steps and a
@@ -168,8 +168,12 @@ Planner, apply plan changes, or post a duplicate status in this cycle.
    After a failed approval, review the reported ticket and earlier writes
    before posting a new placement status request. After a failed proposal,
    use `/coord plan` to request a fresh proposal.
-3. When every child passes, wait for the next scheduled scan to hand off the
-   original `/coord plan` command, including its optional focus.
+3. A Team on the control ticket limits placement and planning to that Team.
+   A control with no Team covers all Teams. Placement can confirm part of
+   that scope. After confirmation, the next scan hands off the original
+   `/coord plan` for the verified tickets. Tickets
+   waiting for placement stay outside this plan and its handoffs. Use a new
+   `/coord plan` after assigning them in Jira to include them.
 4. Placement is the source for Team and repository ownership. Planner
    summaries and plan approvals preserve those Jira fields. Agent handoff
    uses the confirmed Team and repo to find the applicable catalog trigger.

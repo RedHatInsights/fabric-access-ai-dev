@@ -345,18 +345,18 @@ def delegated_implementation(issue: dict, team_field_id: str, routes: dict[str, 
     return route if route.get("team_id") == team_id(issue, team_field_id) else {}
 
 
-def implementation_children(siblings: list[dict], control: dict, field_id: str, control_label: str) -> list[dict]:
-    """Return every direct Epic child except control tickets.
-
-    Team ownership is planning context, not a scope filter. The coordinator
-    uses it later to keep work outside its Team human-routed.
-    """
+def implementation_children(
+    siblings: list[dict], control: dict, field_id: str, control_label: str, *, team_scoped: bool = True,
+) -> list[dict]:
+    """Return direct Epic work for the control Team, or all Teams when unset."""
     parent = parent_key(control)
+    control_team = team_id(control, field_id) if team_scoped else ""
     return [
         issue for issue in siblings
         if key_of(issue) != key_of(control)
         and parent_key(issue) == parent
         and not is_control_ticket(issue, control_label)
+        and (not control_team or team_id(issue, field_id) == control_team)
     ]
 
 
@@ -387,6 +387,17 @@ def is_planning_ticket(issue: dict) -> bool:
 
 def requires_placement(issue: dict) -> bool:
     return not is_complete(issue) and HUMAN_ONLY_LABEL not in labels(issue)
+
+
+def has_planning_placement(issue: dict, field: str, repositories: set[str], teams: dict | None) -> bool:
+    if not requires_placement(issue):
+        return True
+    repos = {label[5:] for label in labels(issue) if is_plan_repo_label(label)}
+    team = team_id(issue, field)
+    if not team or len(repos) != 1:
+        return False
+    repository, = repos
+    return repository in repositories and (teams is None or team in teams.get(repository, {}))
 
 
 class IncompleteJiraHistory(RuntimeError):
@@ -619,6 +630,14 @@ def plan_application_started(items: list[dict], comment_id: str, plan_digest: st
     return any(is_bot_authored(item) and marker in comment_body(item).splitlines() for item in items)
 
 
+def applied_plan_hashes(items: list[dict], plan_digest: str) -> set[str]:
+    marker = re.compile(rf"Coordinator plan applied: {re.escape(plan_digest)} ([0-9a-f]{{64}})")
+    return {
+        match[1] for item in items if is_bot_authored(item)
+        for line in comment_body(item).splitlines() if (match := marker.fullmatch(line))
+    }
+
+
 def search_all(jql: str, requested_fields: str = "*all") -> list[dict]:
     """Walk both Jira Cloud cursor pages and Server/DC offset pages."""
     issues: list[dict] = []
@@ -747,11 +766,15 @@ def ticket_plan_snapshot(
     children: list[dict],
     team_field_id: str,
     implementation_label: str,
+    *, planner_plan: dict | None = None,
 ) -> dict[str, dict]:
     """Capture direct-child ticket fields that can change the approved plan."""
     routes = delegated_implementations()
     snapshot = {}
+    deferred = set((planner_plan or {}).get("deferred_placement_keys", []))
     for issue in sorted(children, key=key_of):
+        if key_of(issue) in deferred:
+            continue
         blockers, related = linked_issues(issue)
         issue_labels = labels(issue)
         delegated_label = delegated_implementation(issue, team_field_id, routes).get("label")
@@ -980,6 +1003,7 @@ def current_planner_plan(
         plan_comment_id = str(comment.get("id") or "")
         plan_digest = ticket_plan_digest(proposal)
         applying = plan_application_started(items, plan_comment_id, plan_digest)
+        applied = applying and bool(applied_plan_hashes(items, plan_digest))
         assignments = proposal.get("ticket_assignments")
         plan_tickets = proposal.get("tickets") if isinstance(proposal.get("tickets"), list) else []
         proposals = {
@@ -992,10 +1016,21 @@ def current_planner_plan(
             and re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", str(item.get("id") or ""))
         }
         source_snapshot = proposal["input_ticket_snapshot"]
+        manifest = state.get("validation_manifest", {})
+        placement_teams = manifest.get("placement_teams")
+        deferred_at_draft = set(manifest.get("deferred_placement_keys", []))
+        deferred = {
+            key_of(child) for child in children
+            if placement_required and key_of(child) not in source_snapshot
+            and (key_of(child) in deferred_at_draft or (
+                is_planning_ticket(child)
+                and not has_planning_placement(child, team_field_id, repository_names, placement_teams)
+            ))
+        }
         generated = {}
         for child in children:
             child_key = key_of(child)
-            if child_key in source_snapshot:
+            if child_key in source_snapshot or child_key in deferred:
                 continue
             for label in labels(child):
                 if not label.startswith(PLAN_TICKET_LABEL_PREFIX):
@@ -1010,7 +1045,7 @@ def current_planner_plan(
         generated_keys = set(generated.values())
         original_children = [
             child for child in children
-            if key_of(child) not in generated_keys
+            if key_of(child) not in generated_keys and key_of(child) not in deferred
             and (key_of(child) in source_snapshot or is_planning_ticket(child))
         ]
         original_by_key = {key_of(item): item for item in original_children}
@@ -1018,6 +1053,7 @@ def current_planner_plan(
         live_snapshot = planner_ticket_snapshot(original_children, team_field_id)
         current_hash = ticket_plan_digest(live_snapshot)
         expected_plan_ids = (original_keys | proposals | removed) - excluded
+        finished_keys = {key_of(child) for child in children if is_complete(child)}
         valid = (
             isinstance(assignments, dict)
             and set(assignments) == expected_plan_ids
@@ -1029,6 +1065,8 @@ def current_planner_plan(
                 str(item.get("id")): item for item in plan_tickets if isinstance(item, dict)
             }
             for key in original_keys & set(source_snapshot):
+                if applied and is_complete(original_by_key[key]):
+                    continue
                 source = source_snapshot[key]
                 live = live_snapshot[key]
                 if not isinstance(source, dict):
@@ -1038,10 +1076,12 @@ def current_planner_plan(
                 planned_dependencies = set(assignment.get("dependencies", [])) if isinstance(assignment, dict) else set()
                 planned_dependencies = {generated.get(dep, dep) for dep in planned_dependencies}
                 planned_dependencies &= expected_tickets
-                stable_fields = {"priority", "issue_type", "team_id", "assignee", "related"}
+                stable_fields = {"priority", "issue_type", "team_id", "assignee", "related", "acceptance_criteria"}
                 planned = planned_by_id.get(key, {})
                 allowed_text = {(source.get("summary"), source.get("description"))}
                 if applying and planned.get("action") in {"refine", "split"}:
+                    if applied:
+                        allowed_text.clear()
                     approved_summary = str(planned.get("summary") or "").strip()
                     approved_description = str(planned.get("description") or "").strip()
                     allowed_text.update({
@@ -1061,6 +1101,8 @@ def current_planner_plan(
                             valid = False
                 original_blockers = set(source.get("blockers", []))
                 actual_blockers = set(live.get("blockers", []))
+                if applied and not planned_dependencies - finished_keys <= actual_blockers:
+                    valid = False
                 if actual_blockers != original_blockers and not (
                     applying and original_blockers <= actual_blockers <= (original_blockers | planned_dependencies)
                 ):
@@ -1103,6 +1145,7 @@ def current_planner_plan(
             "generated_tickets": generated,
             "proposal_assignments": {key: assignments[key] for key in proposals if key in assignments},
             "excluded_ticket_keys": sorted(excluded),
+            "deferred_placement_keys": sorted(deferred),
             "current": bool(valid),
             "input_snapshot_hash": proposal.get("input_snapshot_hash"),
             "current_snapshot_hash": proposal.get("input_snapshot_hash") if isinstance(source_snapshot, dict) else current_hash,
@@ -1139,6 +1182,8 @@ def evaluate(
     *,
     placement_team_id: str | None = None,
     allow_empty_work: bool = False,
+    deferred_placement_keys: frozenset[str] = frozenset(),
+    prerequisite_children: tuple[dict, ...] = (),
 ) -> dict:
     """Mechanical plan checks. The agent still judges requirement quality."""
     control_labels = labels(control)
@@ -1151,7 +1196,10 @@ def evaluate(
     if implementation_label in control_labels:
         gaps.append("Control ticket has the implementation bot label")
 
-    repo_issues = [issue for issue in children if requires_placement(issue)] if placement_team_id is not None else [control]
+    repo_issues = [
+        issue for issue in children
+        if key_of(issue) not in deferred_placement_keys and requires_placement(issue)
+    ] if placement_team_id is not None else [control]
     allowed_repos = {label[5:] for issue in repo_issues for label in labels(issue) if is_plan_repo_label(label)}
     if not allowed_repos and (children or not allow_empty_work) and (placement_team_id is None or repo_issues):
         gaps.append("Control ticket needs one or more allowed repo: labels")
@@ -1168,11 +1216,15 @@ def evaluate(
     for ticket, issue in zip(tickets, children):
         release_labels = {implementation_label, delegated_by_key.get(ticket["key"], {}).get("label")}
         ticket["implementation_labeled"] = bool(release_labels.intersection(labels(issue)))
-    by_key = {ticket["key"]: ticket for ticket in tickets}
+    by_key = {
+        key_of(issue): summarize_child(issue, team_field_id, control_team_id)
+        for issue in prerequisite_children
+    }
+    by_key.update({ticket["key"]: ticket for ticket in tickets})
     phases: dict[str, list[dict]] = defaultdict(list)
-    planning_keys = {key_of(issue) for issue in children if is_planning_ticket(issue)}
+    planning_keys = {key_of(issue) for issue in children if is_planning_ticket(issue)} - deferred_placement_keys
     for ticket in tickets:
-        if ticket["status"].lower() in COMPLETE_STATUSES:
+        if ticket["key"] in deferred_placement_keys or ticket["status"].lower() in COMPLETE_STATUSES:
             continue
         phase_labels = ticket["phase_labels"]
         if ticket["key"] in planning_keys:
@@ -1187,8 +1239,8 @@ def evaluate(
         len(planning_keys) == len(tickets)
     ):
         gaps.append("No direct Epic child has phase:01")
-    blockers_by_key = {ticket["key"]: set(ticket["blockers"]) for ticket in tickets}
-    if cyclic_dependencies(blockers_by_key):
+    blockers_by_key = {key: set(ticket["blockers"]) for key, ticket in by_key.items()}
+    if cyclic_dependencies({ticket["key"]: blockers_by_key[ticket["key"]] for ticket in tickets}):
         gaps.append("Implementation ticket dependency links form a cycle")
 
     def dependency_state(ticket_key: str) -> tuple[list[str], list[str]]:
@@ -1238,6 +1290,8 @@ def evaluate(
     dependency_risks: list[dict] = []
     if not gaps:
         for ticket in tickets:
+            if ticket["key"] in deferred_placement_keys:
+                continue
             incomplete_ancestors, external_ancestors = dependency_state(ticket["key"])
             is_complete = ticket["status"].lower() in COMPLETE_STATUSES
             is_active = ticket["status"].lower() not in START_STATUSES and not is_complete

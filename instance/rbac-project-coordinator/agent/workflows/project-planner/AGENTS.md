@@ -9,7 +9,8 @@ requests follow the normal review and refresh flow.
 
 The planner responds to `/coord plan` on the coordinator control ticket. Use
 its direct parent's description as the project brief and the open direct Epic work
-tickets in the manifest as the starting inventory, across Jira Teams. Leave
+tickets in the manifest as the starting inventory. Use the Team selected on
+the control ticket, or all Teams when its Team field is empty. Leave
 coordinator control tickets on the Epic and omit them from the plan, its
 questions, and its human answer summaries. Also omit tickets in Done, Closed,
 Resolved, and Release Pending. Skip tickets in review or assigned and In

@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from coordinator_helpers import (
-    comment_body, comments, coordinator_request_line, is_bot_authored, is_complete, is_planning_ticket,
+    comment_body, comments, coordinator_request_line, is_assigned, is_bot_authored, is_complete, is_planning_ticket,
     is_coordination_feedback, is_plan_repo_label, key_of, labels, parent_key, planner_focus,
     requires_placement, team_id, value,
 )
@@ -131,7 +131,9 @@ def catalog_pairs(catalog, repositories, field, project):
 
 def can_propose_placement(issue, row):
     issue_labels = [label.casefold() for label in labels(issue)]
-    return not any(label.startswith("repo:") for label in issue_labels) and (
+    return not is_assigned(value(issue, "assignee")) and not any(
+        label.startswith("repo:") for label in issue_labels
+    ) and (
         bool(row["team"]) or not any(label.startswith("team:") for label in issue_labels)
     )
 
@@ -204,6 +206,17 @@ def gaps(rows, pairs):
     return missing
 
 
+def verified_rows(rows, pairs):
+    missing = gaps(rows, pairs)
+    return {key: row for key, row in rows.items() if key not in missing}
+
+
+def can_continue(children, rows, verified):
+    return not rows or bool(verified) or any(
+        is_planning_ticket(child) and not requires_placement(child) for child in children
+    )
+
+
 def receipt_line(item):
     lines = comment_body(item).strip().splitlines()
     return lines[-1].strip() if lines and is_bot_authored(item) else ""
@@ -268,9 +281,11 @@ def require_accepted(control, request_id, children, field, pairs):
         raise PlacementConfirmationError("Bot Memory could not read the confirmed Jira placement.", command_id) from exc
     data = stored["data"] if stored else None
     live = assignments(children, field)
+    verified = verified_rows(live, pairs)
     if (
         not data or data["request"] != request_id or data["command"] != command_id
-        or not data["accepted"] or planning_rows(data["rows"], children) != live or gaps(live, pairs)
+        or not data["accepted"] or planning_rows(data["rows"], children) != verified
+        or not can_continue(children, live, verified)
     ):
         raise PlacementConfirmationError(
             "Child placement is missing or changed. Check the Jira Team and repo on each child, then post /coord placement status.",
@@ -400,11 +415,17 @@ def run(actions, request, config):
     children = actions.implementation_children(siblings, control, team_field, control_label)
     live = assignments(children, team_field)
     children_by_key = {key_of(child): child for child in children}
+    assigned_keys = {key for key in live if is_assigned(value(children_by_key[key], "assignee"))}
+
+    def visible(rows):
+        return {key: row for key, row in rows.items() if key not in assigned_keys}
+
     repo_labels = {
         key: sorted({label[5:] for label in labels(children_by_key[key])
                      if label.casefold().startswith("repo:") and label[5:]})
         for key in live
     }
+    scope_team = team_id(control, team_field)
     try:
         repositories = actions.load_project_repos()
         pairs = catalog_pairs(actions.bot_registry(), repositories, team_field, control_key.split("-", 1)[0])
@@ -425,7 +446,8 @@ def run(actions, request, config):
             except Exception:
                 return failed("The Coordinator could not read the Epic from Jira.")
             hints = {label[5:] for issue in (epic, control) for label in labels(issue) if is_plan_repo_label(label)}
-            rows = proposals([children_by_key[key] for key in live], live, hints, pairs)
+            scoped_pairs = {pair: name for pair, name in pairs.items() if not scope_team or pair[0] == scope_team}
+            rows = proposals([children_by_key[key] for key in live], live, hints, scoped_pairs)
             previous = {
                 "control": control_key, "parent": epic_key, "request": request_id,
                 "command": None, "accepted": False, "before": live, "rows": rows,
@@ -435,12 +457,17 @@ def run(actions, request, config):
             except Exception:
                 return failed("Bot Memory could not save the proposed placement.")
         rows = previous["rows"]
-        steps = manual_steps if gaps(rows, pairs) else [
-            "If the table is right, post /coord placement approve. The Coordinator will apply it and resume your plan.",
-            *manual_steps,
-        ]
-        post(proposal_id, "Confirm where the Epic's child tickets belong before planning.\n\n" + proposal_table(previous["before"], rows, pairs, repo_labels), steps)
-        return {"status": "waiting_for_placement"}
+        proposed_changes = any(row != live[key] for key, row in verified_rows(rows, pairs).items())
+        if proposed_changes or not can_continue(children, live, verified_rows(live, pairs)):
+            steps = manual_steps
+            if proposed_changes:
+                steps = [
+                    "Use /coord placement approve to apply the proposed assignments and plan the verified tickets.",
+                    *manual_steps,
+                ]
+            post(proposal_id, "Review placement for the Epic's child tickets.\n\n"
+                 + proposal_table(visible(previous["before"]), visible(rows), pairs, repo_labels), steps)
+            return {"status": "waiting_for_placement"}
 
     before = live
     if verb in (None, "status", "check"):
@@ -468,16 +495,17 @@ def run(actions, request, config):
                 **dict.fromkeys(changed, "Current Team or repository differs from the proposal"),
             }
             affected = {key: live[key] if key in live else before[key] for key in problems}
-            post(reject, assignment_table(affected, pairs, problems, repo_labels=repo_labels), manual_steps)
+            post(reject, assignment_table(visible(affected), pairs, problems, repo_labels=repo_labels), manual_steps)
             return {"status": "placement_incomplete", "tickets": sorted(problems)}
-    missing = gaps(rows, pairs)
-    if missing:
-        post(reject, assignment_table(live, pairs, gaps(live, pairs), repo_labels=repo_labels), manual_steps)
+    verified = verified_rows(rows, pairs)
+    if not can_continue(children, rows, verified):
+        missing = gaps(live, pairs)
+        post(reject, assignment_table(visible(live), pairs, missing, repo_labels=repo_labels), manual_steps)
         return {"status": "placement_incomplete", "tickets": sorted(missing)}
     if verb == "approve":
-        for key, row in sorted(rows.items()):
+        for key, row in sorted(verified.items()):
             try:
-                child = actions.checked_child(control, key, control_label)
+                child = actions.checked_child(control, key, control_label, team_field=team_field)
             except Exception:
                 return failed(f"The Coordinator could not verify {key} in Jira before applying placement.")
             if not is_planning_ticket(child):
@@ -485,6 +513,11 @@ def run(actions, request, config):
             if control_label in labels(child) or not requires_placement(child):
                 return failed(f"{key} left the placement scope while the Coordinator was applying it.")
             current = assignments([child], team_field)[key]
+            if is_assigned(value(child, "assignee")) and current != row:
+                assigned_keys.add(key)
+                verified.pop(key, None)
+                verified.update(verified_rows({key: current}, pairs))
+                continue
             if current == row:
                 continue
             if not matches_placement_approval(child, current, before[key], row):
@@ -505,24 +538,26 @@ def run(actions, request, config):
         )
     except Exception:
         return failed("The Coordinator could not verify the final placement in Jira.")
-    rows = planning_rows(rows, fresh)
-    before = planning_rows(before, fresh)
-    if assignments(fresh, team_field) != rows:
+    live = assignments(fresh, team_field)
+    confirmed = verified_rows(live, pairs)
+    if confirmed != planning_rows(verified, fresh) or not can_continue(fresh, live, confirmed):
         post(reject, "Jira assignments changed or could not be verified.", manual_steps)
         return {"status": "placement_incomplete"}
     data = {
         "control": control_key, "parent": epic_key, "request": request_id,
-        "command": command_id or request_id, "accepted": True, "before": before, "rows": rows,
+        "command": command_id or request_id, "accepted": True,
+        "before": {key: before[key] for key in confirmed}, "rows": confirmed,
     }
     if previous != data:
         try:
             save(control, data, stored)
         except Exception:
             return failed("Bot Memory could not save the verified placement. The Planner is waiting for a successful check.")
-    post(
-        ready,
-        f"Verified placement for {len(rows)} child ticket(s). Planning will continue from your original request."
-        + "\n\n" + assignment_table(rows, pairs),
-        ["Wait for the Planner to publish the technical plan."],
-    )
+    missing = gaps(live, pairs)
+    summary = f"Verified placement for {len(confirmed)} child ticket(s). Planning will continue from your original request."
+    steps = ["Wait for the Planner to publish the technical plan."]
+    if missing:
+        summary += f" {len(missing)} ticket(s) will wait for placement."
+        steps.append("Assign the remaining tickets in Jira, then use /coord plan to include them.")
+    post(ready, summary + "\n\n" + assignment_table(visible(live), pairs, missing, repo_labels=repo_labels), steps)
     return {"status": "placement_accepted", "plan_comment_id": request_id}
