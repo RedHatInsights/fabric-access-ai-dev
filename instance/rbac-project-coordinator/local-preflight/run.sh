@@ -9,6 +9,7 @@ esac
 
 runner_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 rehor_checkout=${REHOR_CHECKOUT:-"$HOME/Projects/rehor"}
+local_poll_seconds=30
 export LOCAL_COORDINATOR_LABEL="${LOCAL_COORDINATOR_LABEL:-dev-bot-coordinator-test}"
 if [ ! -f "$rehor_checkout/packages/agent-dispatcher/src/preflight-engine-ts.ts" ]; then
     printf 'Set REHOR_CHECKOUT to a Rehor checkout with the TypeScript preflight engine.\n' >&2
@@ -70,7 +71,7 @@ for package in agent-dispatcher preflights memory-server; do
     cp -R "$source_dir/src" "$target_dir/"
 done
 # Use the same interval for the local poll and Rehor's per-profile cooldown.
-patch -s -t -F 0 "$build_dir/packages/agent-dispatcher/src/dispatcher-cycle.ts" >&2 <<'PATCH'
+patch -s -t -F 0 "$build_dir/packages/agent-dispatcher/src/dispatcher-cycle.ts" >&2 <<PATCH
 --- dispatcher-cycle.ts
 +++ dispatcher-cycle.ts
 @@ -87,7 +87,7 @@
@@ -78,7 +79,7 @@ patch -s -t -F 0 "$build_dir/packages/agent-dispatcher/src/dispatcher-cycle.ts" 
  // (the TS engine), so one agent's preflight never blocks another's.
  const lastChecks = new WeakMap<SessionDispatcher, Map<string, number>>();
 -const intervalMs = 5 * 60_000;
-+export const intervalMs = 30_000;
++export const intervalMs = ${local_poll_seconds}_000;
 
  /** Best-effort per-profile preflight error log; isolated from logger failures. */
  const defaultLogger = isolateLifecycleLogger(createLifecycleLogger());
@@ -176,6 +177,17 @@ PYTHON
         Dockerfile.runner scripts/package-sandbox-runtime.py scripts/sandbox-bootstrap.py |
         tar -C "$build_dir/dev-bot" -xf -
     cp "$rehor_checkout/entrypoint.sh" "$build_dir/dev-bot/"
+    python3 - "$build_dir/dev-bot/config.json" "$local_poll_seconds" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+seconds = int(sys.argv[2])
+config = json.loads(path.read_text(encoding="utf-8"))
+config["polling"].update(intervalSeconds=seconds, idleIntervalSeconds=seconds)
+path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+PYTHON
     cp -R "$runner_dir/../agent" "$runner_dir/../opencode-deployment.json" \
         "$build_dir/instance/rbac-project-coordinator/"
     # The Planner imports the sibling review workflow and reads its repository configuration.
@@ -184,13 +196,10 @@ PYTHON
         instance/rbac-config-review/agent/{project-repos.json,review-context.yaml,skills/dimensional-review/dimensions.yaml} |
         tar -C "$build_dir" -xf -
     cp "$runner_dir/coordinator-entrypoint.sh" "$runner_dir/coordinator-service.mjs" "$build_dir/"
-    cp "$runner_dir/patch_atlassian_table_cells.py" "$build_dir/dev-bot/proxy/"
     cp "$runner_dir/patch_atlassian_jira_comments.py" "$build_dir/dev-bot/proxy/"
     cat >> "$build_dir/dev-bot/proxy/Dockerfile" <<'DOCKERFILE'
 
 USER root
-COPY patch_atlassian_table_cells.py /tmp/
-RUN python3.11 /tmp/patch_atlassian_table_cells.py && rm /tmp/patch_atlassian_table_cells.py
 COPY patch_atlassian_jira_comments.py /tmp/
 RUN python3.11 /tmp/patch_atlassian_jira_comments.py && rm /tmp/patch_atlassian_jira_comments.py
 USER squid
