@@ -26,7 +26,7 @@ index 2c30b83..79bb122 100644
        }[] = [];
        for (const candidate of candidates) {
          const controlKey = issueKey(candidate);
-@@ -410,13 +411,21 @@ export const fabricProjectState = definePreflight({
+@@ -410,11 +411,19 @@ export const fabricProjectState = definePreflight({
            COMPLETE.has(statusName(control).toLowerCase())
          )
            continue;
@@ -47,8 +47,6 @@ index 2c30b83..79bb122 100644
 -        scannedControls.push({ control, comments });
 +        scannedControls.push({ control, comments, task });
        }
-
-       // Most controls can route immediately from comments. If bot comments
 @@ -425,7 +434,7 @@ export const fabricProjectState = definePreflight({
        // Controls whose request the blocked-retry gate paces here must not be
        // re-offered by that later route, so their keys are remembered.

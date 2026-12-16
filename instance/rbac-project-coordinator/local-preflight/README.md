@@ -34,7 +34,7 @@ The runner loads these values through `locauthn` when you invoke it.
 | `JIRA_USERNAME` | `tokens:JIRA_USER_REHOR` | Rehor bot's Jira Cloud account email. |
 | `JIRA_API_TOKEN` | `tokens:JIRA_API_TOKEN_REHOR` | Read the Jira project, issues, and comments. Coordinator actions need permission to update issues and post comments. |
 | `JIRA_URL` | `tokens:JIRA_URL` | Jira Cloud base URL. |
-| `GH_TOKEN` | `tokens:GITHUB_TOKEN` | Read pull requests in the upstream repositories. PR comment actions need permission to post comments. |
+| `GH_TOKEN` | `tokens:GITHUB_TOKEN_REHOR` | Read repositories, documentation, and pull requests. PR comment actions need permission to post comments. |
 | `OPENAI_API_KEY` | `tokens:OPENAI_API_KEY` | Access to the profile's `gpt-6.1-sol` model. Used in dispatcher mode. |
 | `GITLAB_TOKEN` | `tokens:GITLAB_TOKEN_DDR` | Read private GitLab repositories and planner documents. Used in dispatcher mode. |
 | `GL_USERNAME` | `tokens:GITLAB_USERNAME` | GitLab account that owns the token. Used in dispatcher mode. |

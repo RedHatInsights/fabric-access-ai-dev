@@ -381,34 +381,10 @@ index aa2b572..b37bb80 100644
      const noRepository =
        placementRequired &&
        original &&
-@@ -322,6 +348,7 @@ export function currentPlannerPlan(
+@@ -322,5 +348,6 @@ export function currentPlannerPlan(
      questions: Array.isArray(plan.questions) ? plan.questions : [],
      assumptions: Array.isArray(plan.assumptions) ? plan.assumptions : [],
      tickets: planTickets,
 +    ...(excluded.size ? { excluded_ticket_keys: [...excluded].sort() } : {}),
    };
  }
-
-diff --git a/packages/preflights/src/preflights/fabric-project-state/snapshot.ts b/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
-index 1a0a73d..75b137a 100644
---- a/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
-+++ b/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
-@@ -320,7 +320,8 @@ export function isOwnComment(comment: CommentRecord): boolean {
-
- // PLANNER_COMMAND mirrors Python's re.IGNORECASE; the character classes stay
- // literal space/tab so other whitespace cannot smuggle in a route.
--const PLANNER_COMMAND = /^(?:planner:[ \t]*)?\/coord[ \t]+plan(?:[ \t]+(.+))?$/i;
-+const PLANNER_COMMAND =
-+  /^(?:planner:[ \t]*)?\/coord[ \t]+plan(?![ \t]+approve(?:[ \t]|$))(?:[ \t]+(.+))?$/i;
- const PLANNER_RECEIPT_HEADING = "planner: planner update -";
- // Python's receipt marker is case-sensitive (no re.IGNORECASE on this one).
- const PLANNER_RECEIPT_LINE = /^Planner request comment: ([1-9][0-9]*)$/;
-@@ -366,7 +367,7 @@ export function isPlacementCommand(comment: CommentRecord): boolean {
-     .trim()
-     .replace(/^coordinator:/i, "")
-     .trim();
--  return /^\/coord[ \t]+placement[ \t]+(?:approve|check)$/i.test(command);
-+  return /^\/coord[ \t]+placement[ \t]+(?:approve|status|check)$/i.test(command);
- }
-
- /** Placement receipts are the last line of a verified Coordinator comment. */

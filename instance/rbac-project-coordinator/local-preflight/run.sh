@@ -18,7 +18,7 @@ fi
 JIRA_USERNAME=$(locauthn --context=tokens:JIRA_USER_REHOR)
 JIRA_API_TOKEN=$(locauthn --context=tokens:JIRA_API_TOKEN_REHOR)
 JIRA_URL=$(locauthn --context=tokens:JIRA_URL)
-GH_TOKEN=$(locauthn --context=tokens:GITHUB_TOKEN)
+GH_TOKEN=$(locauthn --context=tokens:GITHUB_TOKEN_REHOR)
 export JIRA_USERNAME JIRA_API_TOKEN JIRA_URL GH_TOKEN
 
 if [ "$mode" = dispatch ]; then
@@ -95,6 +95,39 @@ if ! grep -Fq 'if (task?.status === "archived" || isPausedTask(task)) continue;'
     apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
 fi
 apply_rehor_patch "$runner_dir/fabric-project-state.patch"
+reset_patch="$runner_dir/fabric-project-state-reset.patch"
+if ! git -C "$build_dir" apply --reverse --check "$reset_patch" >/dev/null 2>&1; then
+    git -C "$build_dir" apply "$reset_patch" >&2
+fi
+python3 - "$build_dir/packages/preflights/src/preflights/fabric-project-state/snapshot.ts" <<'PYTHON'
+import sys
+from pathlib import Path
+
+snapshot = Path(sys.argv[1])
+
+def update_pattern(source, command, expected, older):
+    if source.count(expected) == 1:
+        return source
+    matches = [pattern for pattern in older if source.count(pattern) == 1]
+    if len(matches) != 1:
+        raise SystemExit(f"Cannot update {command} routing in the staged Rehor preflight.")
+    return source.replace(matches[0], expected, 1)
+
+# Existing Rehor revisions can already support approval or continuation.
+planner_start = r"/^(?:planner:[ \t]*)?\/coord[ \t]+plan"
+planner_end = r"(?:[ \t]+(.+))?$/i"
+source = update_pattern(
+    snapshot.read_text(), "/coord plan",
+    planner_start + r"(?![ \t]+(?:approve|continue)(?:[ \t]|$))" + planner_end,
+    (planner_start + planner_end, planner_start + r"(?![ \t]+approve(?:[ \t]|$))" + planner_end),
+)
+source = update_pattern(
+    source, "/coord placement",
+    r"/^\/coord[ \t]+placement[ \t]+(?:approve|status|check)$/i",
+    (r"/^\/coord[ \t]+placement[ \t]+(?:approve|check)$/i",),
+)
+snapshot.write_text(source)
+PYTHON
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"
 cp -R "$sdk_dir/package.json" "$sdk_dir/dist" "$build_dir/packages/openshell-sdk/"

@@ -28,7 +28,7 @@ services:
       JIRA_USERNAME: ${JIRA_USERNAME:?locauthn must supply tokens:JIRA_USER_REHOR}
       JIRA_API_TOKEN: ${JIRA_API_TOKEN:?locauthn must supply tokens:JIRA_API_TOKEN_REHOR}
       GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
-      GH_TOKEN: ${GH_TOKEN:?locauthn must supply tokens:GITHUB_TOKEN}
+      GH_TOKEN: ${GH_TOKEN:?locauthn must supply tokens:GITHUB_TOKEN_REHOR}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r => process.exit(r.ok ? 0 : 1))"]
       interval: 2s

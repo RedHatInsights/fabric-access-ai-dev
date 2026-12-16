@@ -70,7 +70,7 @@ services:
       JIRA_URL: ${JIRA_URL:?locauthn must supply tokens:JIRA_URL}
       JIRA_USERNAME: ${JIRA_USERNAME:?locauthn must supply tokens:JIRA_USER_REHOR}
       JIRA_API_TOKEN: ${JIRA_API_TOKEN:?locauthn must supply tokens:JIRA_API_TOKEN_REHOR}
-      GH_TOKEN: ${GH_TOKEN:?locauthn must supply tokens:GITHUB_TOKEN}
+      GH_TOKEN: ${GH_TOKEN:?locauthn must supply tokens:GITHUB_TOKEN_REHOR}
       GH_USERNAME: ${GH_USER_NAME:-platex-rehor-bot}
       GITLAB_TOKEN: ${GITLAB_TOKEN:?locauthn must supply tokens:GITLAB_TOKEN_DDR}
       GL_USERNAME: ${GL_USERNAME:?locauthn must supply tokens:GITLAB_USERNAME}

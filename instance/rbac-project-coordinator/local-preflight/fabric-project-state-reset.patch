@@ -1,0 +1,82 @@
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -40,4 +40,5 @@
+   record,
+   requiresPlacement,
++  resetControlComments,
+   sorted,
+   statusName,
+@@ -421,3 +422,30 @@
+       }
++
++      const activeControls: typeof scannedControls = [];
++      for (const scanned of scannedControls) {
++        const route = resetControlComments(scanned.comments);
++        if (!route.reset) {
++          activeControls.push({ ...scanned, comments: route.comments });
++          continue;
++        }
++        const controlKey = issueKey(scanned.control);
++        operation = "check Coordinator reset for " + controlKey;
++        const task = await ctx.memory.getTaskByKey(controlKey, {
++          scopeByInstance: true,
++          sourceType: "jira",
++        });
++        if (task && task.instance_id !== ctx.instanceId)
++          throw new Error("Memory returned a task outside this instance");
++        if (task?.status === "archived" || task?.status === "paused" || task?.paused_reason)
++          continue;
++        return {
++          status: "start",
++          content: JSON.stringify({
++            reset: { control_key: controlKey, request_comment_id: route.reset.id },
++          }),
++          ...(botId ? { runnerContext: { verifiedJiraAccountId: botId } } : {}),
++        };
++      }
++      scannedControls.splice(0, scannedControls.length, ...activeControls);
+
+       // Most controls can route immediately from comments. If bot comments
+--- a/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
+@@ -370,3 +370,40 @@
++}
++
++/** A verified reset receipt retires the earlier Jira command history. */
++export function resetControlComments(comments: readonly CommentRecord[]) {
++  const number = (id: string) => (/^[1-9][0-9]*$/.test(id) ? BigInt(id) : 0n);
++  let cutoff = 0n;
++  for (const comment of comments) {
++    if (comment.botAuthor !== true) continue;
++    const lines = pySplitlines(comment.body.trim());
++    if (lines[0] !== "COORDINATOR: Coordinator update - Reset") continue;
++    const receipt = /^Coordinator reset completed: ([1-9][0-9]*)$/.exec(
++      lines.at(-1)?.trim() ?? "",
++    );
++    if (receipt) {
++      const resetId = number(receipt[1]);
++      if (resetId > cutoff && resetId < number(comment.id)) cutoff = resetId;
++    }
++  }
++  const current = cutoff === 0n ? [...comments] : comments.filter((comment) => {
++    if (number(comment.id) <= cutoff) return false;
++    const receipt = plannerReceipt(comment);
++    return receipt === null || number(receipt) > cutoff;
++  });
++  let reset: CommentRecord | undefined;
++  for (const comment of current) {
++    const [line, ...rest] = pySplitlines(comment.body.trim());
++    if (
++      rest.length === 0 &&
++      comment.botAuthor === false &&
++      comment.authorId &&
++      /^\/coord[ \t]+reset$/i.test(line?.replace(/^coordinator:/i, "").trim() ?? "") &&
++      number(comment.id) > (reset ? number(reset.id) : cutoff)
++    ) {
++      reset = comment;
++    }
++  }
++  return { comments: current, reset };
+ }
+
+ /** Placement receipts are the last line of a verified Coordinator comment. */
