@@ -92,21 +92,21 @@ apply_rehor_patch() {
     fi
 }
 state_preflight="$build_dir/packages/preflights/src/preflights/fabric-project-state/index.ts"
-if ! grep -Fq 'import { isPausedTask } from "../../shared/memory-server.js";' "$state_preflight"; then
-    apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
-fi
-apply_rehor_patch "$runner_dir/fabric-project-state.patch"
-apply_rehor_patch "$runner_dir/fabric-project-state-refinements.patch"
-apply_rehor_patch "$runner_dir/fabric-project-state-lifecycle.patch"
+# The current Rehor implementation supersedes the local compatibility patches.
 if ! grep -Fq 'if (params.placement_required && newComments.length === 0) continue;' "$state_preflight"; then
+    if ! grep -Fq 'import { isPausedTask } from "../../shared/memory-server.js";' "$state_preflight"; then
+        apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
+    fi
+    apply_rehor_patch "$runner_dir/fabric-project-state.patch"
+    apply_rehor_patch "$runner_dir/fabric-project-state-refinements.patch"
+    apply_rehor_patch "$runner_dir/fabric-project-state-lifecycle.patch"
     apply_rehor_patch "$runner_dir/fabric-project-state-observation.patch"
     apply_rehor_patch "$runner_dir/fabric-project-state-new-comments.patch"
-fi
-reset_patch="$runner_dir/fabric-project-state-reset.patch"
-if ! git -C "$build_dir" apply --reverse --check "$reset_patch" >/dev/null 2>&1; then
-    git -C "$build_dir" apply "$reset_patch" >&2
-fi
-python3 - "$build_dir/packages/preflights/src/preflights/fabric-project-state/snapshot.ts" <<'PYTHON'
+    reset_patch="$runner_dir/fabric-project-state-reset.patch"
+    if ! git -C "$build_dir" apply --reverse --check "$reset_patch" >/dev/null 2>&1; then
+        git -C "$build_dir" apply "$reset_patch" >&2
+    fi
+    python3 - "$build_dir/packages/preflights/src/preflights/fabric-project-state/snapshot.ts" <<'PYTHON'
 import sys
 from pathlib import Path
 
@@ -135,6 +135,8 @@ source = update_pattern(
 )
 snapshot.write_text(source)
 PYTHON
+fi
+
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"
 cp -R "$sdk_dir/package.json" "$sdk_dir/dist" "$build_dir/packages/openshell-sdk/"
