@@ -1296,6 +1296,16 @@ def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
     return {**result, "settings": settings, "available_settings": {key: list(values) for key, values in options.items()}}
 
 
+def plan_was_applied(plan: dict, history: list[dict]) -> bool:
+    if not plan.get("application_started"):
+        return False
+    prefix = f"Coordinator plan applied: {plan['plan_digest']} "
+    return any(
+        is_bot_authored(item) and any(line.startswith(prefix) for line in comment_body(item).splitlines())
+        for item in history
+    )
+
+
 def project_status(request: dict, config: tuple[str, str, str], *, continue_plan: bool = False) -> dict:
     """Post the current Jira placement, planning, and execution steps."""
     control = checked_control(request["control_key"], config)
@@ -1319,7 +1329,8 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
     excluded = set(assessment["excluded_ticket_keys"])
     work = [child for child in children if key_of(child) not in excluded]
     placement_needed = []
-    if placement.enabled():
+    placement_enabled = placement.enabled()
+    if placement_enabled:
         pairs = placement.catalog_pairs(bot_registry(), load_project_repos(), config[1], control_key.split("-", 1)[0])
         placement_needed = sorted(placement.gaps(placement.assignments(work, config[1]), pairs))
 
@@ -1333,14 +1344,10 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
     latest_request = next((str(item["id"]) for item in reversed(history)
                            if item.get("id") and planner_focus(item) is not None), None)
     drafting = latest_request is not None and not any(planner_receipt(item) == latest_request for item in history)
-    applied = planned.get("application_started") and any(
-        is_bot_authored(item) and any(
-            line.startswith(f"Coordinator plan applied: {planned['plan_digest']} ")
-            for line in comment_body(item).splitlines()
-        )
-        for item in history
-    )
-    plan_pending = drafting or not planned["current"] or not applied
+    applied = plan_was_applied(planned, history)
+    draft_done = planned["current"] and not drafting
+    plan_pending = not draft_done or not applied
+    triage_pending = bool(needs_info or questions)
     progress = []
     if continue_plan:
         if placement_needed or plan_pending or questions or is_complete(control) or "dev-bot-coordinator:active" not in labels(control):
@@ -1377,6 +1384,7 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
     release_pending = is_complete(control) or (
         not plan_pending and bool(children) and all(is_complete(child) for child in work)
     )
+    release_done = is_complete(control) and status_name(control).strip().casefold() != "release pending"
     if placement_needed:
         next_step = "Confirm the missing Jira assignments, then post /coord placement status."
     elif needs_info or questions:
@@ -1394,7 +1402,11 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
         next_step = "Use /coord plan continue when a blocker clears or an implementation slot opens."
     else:
         next_step = "Use /coord status to refresh the project progress."
-    body = project_status_table(assessment, placement_needed, plan_pending, sorted(needs_info), release_pending)
+    body = project_status_table(
+        assessment, placement_needed, plan_pending, sorted(needs_info), release_pending,
+        placement_enabled=placement_enabled, draft_done=draft_done,
+        triage_pending=triage_pending, release_done=release_done,
+    )
     if progress:
         body += "\n\n**Implementation continuation**\n\n" + "\n".join(f"- {line}" for line in progress)
     return comment_control({
@@ -2422,6 +2434,16 @@ def comment_control(
         raise ValueError("Pass next_steps separately; the action adds the footer")
     marker = f"Coordinator action: {action_id}"
     existing_comments = comments(control)
+    if comment_type.casefold() == "plan gate":
+        latest_activity = next((
+            item for item in reversed(existing_comments)
+            if is_coordination_feedback(item) or is_own_comment(item) or planner_receipt(item) is not None
+        ), None)
+        if latest_activity is None or not is_coordination_feedback(latest_activity):
+            return {
+                "control_key": key_of(control), "commented": False, "action_id": action_id,
+                "reason": "no_new_user_comment",
+            }
     if any(is_own_comment(item) and marker in comment_body(item).splitlines() for item in existing_comments):
         return {"control_key": key_of(control), "commented": False, "action_id": action_id}
     if include_agent_catalog:
@@ -2438,12 +2460,22 @@ def comment_control(
 def report_events(request: dict, config: tuple[str, str, str]) -> dict:
     """Post idempotent Jira notices for human-ready work and reopened prerequisites."""
     control = checked_control(request["control_key"], config)
-    children, assessment = fresh_assessment(control, config)
+    _, assessment = fresh_assessment(control, config)
+    current_plan = assessment["planner_plan"]
+    control_labels = set(labels(control))
+    if (
+        "dev-bot-coordinator:active" not in control_labels
+        or "dev-bot-coordinator:needs-plan" in control_labels
+        or not current_plan["current"]
+        or current_plan.get("questions")
+        or not plan_was_applied(current_plan, comments(control))
+    ):
+        return {
+            "status": "skipped", "reason": "no_active_approved_plan",
+            "control_key": key_of(control), "notices": [], "notice_count": 0,
+        }
     if assessment["gaps"]:
         raise ValueError("Cannot report plan events: " + "; ".join(assessment["gaps"]))
-    current_plan = assessment["planner_plan"]
-    if not current_plan["current"] or current_plan.get("questions"):
-        raise ValueError("A current planner plan with resolved questions is required to report plan events")
 
     notices: list[dict] = []
 

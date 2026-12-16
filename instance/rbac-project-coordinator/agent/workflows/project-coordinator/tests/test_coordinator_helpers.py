@@ -1436,11 +1436,13 @@ def test_coord_status_posts_steps_current_phases_and_ticket_lists(jira_store, mo
     [reply] = [args["comment"] for name, args in writes if name == "jira_add_comment"]
     for row in (
         "| Step | Phase | Tickets |",
-        "| Jira ticket placement | — | — |",
+        "| **Jira ticket placement · Done** | — | — |",
         "| Plan draft | — | — |",
         "| **Triage (partial) · Active** | — | RHCLOUD-106 |",
+        "| **Implementation · Done** | phase:01 | RHCLOUD-104 |",
         "| **Implementation · Active** | phase:02 | RHCLOUD-102 |",
         "| Implementation | phase:03 | RHCLOUD-106 |",
+        "| **Review · Done** | phase:01 | RHCLOUD-104 |",
         "| **Review · Active** | phase:02 | RHCLOUD-103 |",
         "| Release pending | phase:01 (complete) | RHCLOUD-104 |",
         "| Release pending | phase:02 | RHCLOUD-105 |",
@@ -1465,7 +1467,20 @@ def test_coord_status_marks_placement_then_draft(jira_store, monkeypatch):
             child["fields"]["labels"] = ["repo:rbac-config"]
     first, second = [args["comment"] for name, args in writes if name == "jira_add_comment"]
     assert "| **Jira ticket placement · Active** | — | RHCLOUD-102 |" in first
+    assert "| **Jira ticket placement · Done** | — | — |" in second
     assert "| **Plan draft · Active** | — | — |" in second
+
+
+def test_coord_status_marks_published_draft_done_before_approval(jira_store):
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    history = control["fields"]["comment"]["comments"]
+    history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord status"})
+    assert actions.project_status({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)["commented"]
+    [reply] = [args["comment"] for name, args in writes if name == "jira_add_comment"]
+    assert "| **Plan draft · Done** | — | — |" in reply
+    assert "| **Triage (partial) · Done** | — | — |" in reply
+    assert "Post /coord plan approve all to apply the current plan." in reply
 
 
 def test_plan_continue_reports_capacity_and_hands_off_when_a_slot_opens(jira_store, monkeypatch):
@@ -1498,6 +1513,48 @@ def test_plan_continue_reports_capacity_and_hands_off_when_a_slot_opens(jira_sto
     count = len(writes)
     assert not actions.dispatch(action)["commented"]
     assert len(writes) == count
+
+
+def test_draft_scan_keeps_the_planner_comment_until_the_user_asks_for_status(jira_store):
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    control["fields"]["labels"] = [CONFIG[0], "repo:rbac-config", "dev-bot-coordinator:needs-plan"]
+    store["RHCLOUD-102"]["fields"]["labels"] = ["repo:rbac-config"]
+    history = control["fields"]["comment"]["comments"]
+    planner_comment = history[-1]
+    request = {
+        "control_key": control["key"], "action_id": "plan-gate-1", "comment_type": "Plan gate",
+        "body": "The draft is awaiting approval.", "next_steps": ["Review the plan."],
+    }
+
+    events = actions.report_events(request, CONFIG)
+    assert events["reason"] == "no_active_approved_plan"
+    assert events["notices"] == []
+    assert actions.comment_control(request, CONFIG)["reason"] == "no_new_user_comment"
+    assert writes == []
+    assert history[-1] == planner_comment
+
+    history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord status"})
+    assert actions.project_status({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)["commented"]
+    assert actions.comment_control({**request, "action_id": "plan-gate-2"}, CONFIG)["reason"] == "no_new_user_comment"
+    assert len(writes) == 1
+
+
+def test_approved_plan_still_reports_a_new_human_ready_event_once(jira_store):
+    store, writes = jira_store
+    control, ticket = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    ticket["fields"]["labels"] = ["phase:01", "repo:rbac-config", coordinator.HUMAN_READY_LABEL]
+    ticket["fields"]["assignee"] = {"accountId": "owner"}
+    control["fields"]["comment"]["comments"] = []
+    add_planner_comment(control, [ticket], {ticket["key"]: {"repository": "rbac-config", "lane": "human"}})
+    request = approved_handoff(store)
+
+    result = actions.report_events(request, CONFIG)
+    assert result["notice_count"] == 1
+    assert result["notices"][0]["event"] == "human-ready"
+    assert result["notices"][0]["commented"] is True
+    assert actions.report_events(request, CONFIG)["notices"][0]["commented"] is False
+    assert len(writes) == 1
 
 
 def test_coordinator_comment_requires_footer_suggestions(jira_store):

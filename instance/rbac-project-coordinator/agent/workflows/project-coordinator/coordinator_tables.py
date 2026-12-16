@@ -88,17 +88,29 @@ def project_status_table(
     plan_pending: bool,
     triage_needed: list[str],
     release_pending: bool,
+    *,
+    placement_enabled: bool,
+    draft_done: bool,
+    triage_pending: bool,
+    release_done: bool,
 ) -> str:
     rows = ["| Step | Phase | Tickets |", "| --- | --- | --- |"]
 
-    def add_row(step, phase="", keys=(), *, active=False):
-        name = f"**{step} · Active**" if active else step
+    def add_row(step, phase="", keys=(), *, active=False, done=False):
+        name = step
+        if done:
+            name = f"**{step} · Done**"
+        elif active:
+            name = f"**{step} · Active**"
         tickets = ", ".join(sorted(keys, key=lambda key: ticket_key_order({"key": key})))
         rows.append(f"| {name} | {phase or '—'} | {tickets or '—'} |")
 
-    add_row("Jira ticket placement", keys=placement_needed, active=bool(placement_needed))
-    add_row("Plan draft", active=plan_pending and not placement_needed and not triage_needed)
-    add_row("Triage (partial)", keys=triage_needed, active=bool(triage_needed))
+    add_row(
+        "Jira ticket placement", keys=placement_needed, active=bool(placement_needed),
+        done=placement_enabled and not placement_needed,
+    )
+    add_row("Plan draft", active=not placement_needed and not triage_pending, done=draft_done)
+    add_row("Triage (partial)", keys=triage_needed, active=triage_pending, done=draft_done and not triage_pending)
 
     phases = defaultdict(list)
     step_tickets = {step: defaultdict(list) for step in ("Implementation", "Review", "Release pending")}
@@ -122,11 +134,25 @@ def project_status_table(
             continue
         step_tickets[step][phase].append(ticket["key"])
 
+    completed_phases = {phase for phase, tickets in phases.items() if all(is_complete(ticket) for ticket in tickets)}
+    implemented_phases = {
+        phase for phase, tickets in phases.items()
+        if all(is_complete(ticket) or ticket["status"].strip().casefold() in REVIEW_STATUSES for ticket in tickets)
+    }
+    done_phases = {"Implementation": implemented_phases, "Review": completed_phases}
+    for step, finished in done_phases.items():
+        for phase in finished:
+            step_tickets[step][phase] = [ticket["key"] for ticket in phases[phase]]
+
     for step, groups in step_tickets.items():
         if not groups:
-            add_row(step, active=step == "Release pending" and release_pending)
+            if step == "Release pending":
+                add_row(step, active=release_pending, done=release_done)
+            else:
+                add_row(step)
         for phase, keys in sorted(groups.items()):
             display_phase = phase
+            done = phase in done_phases.get(step, ())
             active = step == "Review"
             if step == "Implementation":
                 active = phase in running_phases or (
@@ -134,9 +160,10 @@ def project_status_table(
                 )
             elif step == "Release pending":
                 active = release_pending
-                if phase and all(is_complete(ticket) for ticket in phases[phase]):
+                done = release_done
+                if phase and phase in completed_phases:
                     display_phase = f"{phase} (complete)"
-            add_row(step, display_phase, keys, active=active)
+            add_row(step, display_phase, keys, active=active, done=done)
     return bounded_table(rows, "tickets")
 
 
