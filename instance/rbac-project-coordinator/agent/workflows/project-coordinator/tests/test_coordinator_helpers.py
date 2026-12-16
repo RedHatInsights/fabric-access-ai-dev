@@ -1346,7 +1346,8 @@ def test_coord_steps_rejects_invalid_updates_without_saving_partial_changes(jira
     catalog = actions.bot_registry()
     catalog["agents"].pop("fullsend-review")
     catalog["agents"]["framework-review"] = {
-        "role": "reviewer", "teams": ["console_framework"], "trigger": {"github": {"labels": ["framework-review"]}},
+        "role": "reviewer", "teams": ["console_framework"],
+        "trigger": {"github": {"labels": ["framework-review"], "comment": "/framework review"}},
     }
     monkeypatch.setattr(actions, "bot_registry", lambda: catalog)
     control = store["RHCLOUD-101"]
@@ -1358,7 +1359,10 @@ def test_coord_steps_rejects_invalid_updates_without_saving_partial_changes(jira
     assert result["settings"] == {"triage-mode": "false", "triage": "built-in", "review": "review", "verify": "review-bot"}
     assert result["available_settings"]["review"] == ["review"]
     assert error in writes[-1][1]["comment"]
-    assert "| Review | Console - Framework | — | framework-review | GitHub labels `framework-review` |" in writes[-1][1]["comment"]
+    assert (
+        "| Review | Console - Framework | — | framework-review | "
+        "GitHub labels `framework-review`\u2028GitHub comment /framework review |"
+    ) in writes[-1][1]["comment"]
     assert "Coordinator step settings:" not in writes[-1][1]["comment"]
     assert actions.step_settings(request, CONFIG)["commented"] is False
     assert len(writes) == 1
