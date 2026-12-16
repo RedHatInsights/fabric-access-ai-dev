@@ -82,7 +82,7 @@ uses Luna at high effort to attempt to refute proposed findings. The exact
 the command reply path. If a selected
 worker is unavailable, mark that pass failed and continue with the other
 planned passes; do not silently retry it with a different model. Follow the
-workflow's publication gate if no review pass completes.
+workflow's publication gate if any review pass fails.
 
 ## Comment writing and context questions
 

@@ -62,10 +62,15 @@ def valid_finding(finding: object) -> bool:
 
 
 def valid_result(result: object, name: str) -> bool:
+    duplicate_keys = result.get("duplicate_comment_keys") if isinstance(result, dict) else None
     return (isinstance(result, dict) and result.get("dimension") == name
             and result.get("verdict") in ("pass", "warn", "fail")
             and isinstance(result.get("severity"), str) and result["severity"] in SEVERITY
             and isinstance(result.get("summary"), str) and bool(result["summary"].strip())
+            and isinstance(duplicate_keys, list)
+            and all(isinstance(key, str) and re.fullmatch(r"(?:issue|review|review-comment):[1-9]\d*", key)
+                    for key in duplicate_keys)
+            and len(duplicate_keys) == len(set(duplicate_keys))
             and isinstance(result.get("findings"), list) and all(map(valid_finding, result["findings"])))
 
 
@@ -80,6 +85,7 @@ def merge_results(plan: dict, results: dict) -> dict:
     rules = plan["merge"]
     groups: list[list[dict]] = []
     completed, failed = [], []
+    duplicate_comment_keys: list[str] = []
     for review_pass in passes:
         name = review_pass["name"]
         result = results.get(name)
@@ -87,6 +93,7 @@ def merge_results(plan: dict, results: dict) -> dict:
             failed.append(name)
             continue
         completed.append(name)
+        duplicate_comment_keys.extend(result["duplicate_comment_keys"])
         for finding in result["findings"]:
             if finding["confidence"] < MIN_CONFIDENCE:
                 continue
@@ -126,7 +133,8 @@ def merge_results(plan: dict, results: dict) -> dict:
                          "agreed_count": count, "consensus": count >= rules["consensus_threshold"]})
     findings.sort(key=lambda item: (item["agreed_count"], SEVERITY[item["severity"]], item["confidence"]),
                   reverse=True)
-    return {"completed_dimensions": completed, "failed_dimensions": failed, "findings": findings}
+    return {"completed_dimensions": completed, "failed_dimensions": failed, "findings": findings,
+            "duplicate_comment_keys": list(dict.fromkeys(duplicate_comment_keys))}
 
 
 def main() -> None:

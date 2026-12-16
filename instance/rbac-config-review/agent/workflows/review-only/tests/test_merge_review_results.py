@@ -20,7 +20,7 @@ def plan(*names):
 
 def result(name, *findings):
     return {"dimension": name, "verdict": "warn", "severity": "low",
-            "summary": "Completed", "findings": list(findings)}
+            "summary": "Completed", "findings": list(findings), "duplicate_comment_keys": []}
 
 
 def finding(title, file, line, **fields):
@@ -73,3 +73,19 @@ def test_merge_keeps_distinct_findings_and_reports_incomplete_passes():
         "Missing tenant guard": ["security"],
         "Async race": ["concurrency"],
     }
+
+
+def test_merge_carries_duplicate_comment_keys_and_rejects_missing_metadata():
+    documentation = result("documentation")
+    documentation["duplicate_comment_keys"] = ["review-comment:123"]
+    architecture = result("architecture")
+    architecture["duplicate_comment_keys"] = ["review-comment:123", "review-comment:456"]
+    merged = merge.merge_results(plan("documentation", "architecture"), {
+        "documentation": documentation, "architecture": architecture,
+    })
+    assert merged["duplicate_comment_keys"] == ["review-comment:123", "review-comment:456"]
+    del documentation["duplicate_comment_keys"]
+    merged = merge.merge_results(plan("documentation", "architecture"), {
+        "documentation": documentation, "architecture": architecture,
+    })
+    assert merged["failed_dimensions"] == ["documentation"]
