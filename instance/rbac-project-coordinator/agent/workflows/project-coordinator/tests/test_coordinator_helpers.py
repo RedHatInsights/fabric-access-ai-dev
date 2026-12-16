@@ -2018,8 +2018,8 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     route = coordinator.delegated_implementations()["insights-chrome"]
     labels = ["track-progress"]
     framework = issue(
-        "RHCLOUD-103", team=route["team_id"] if manual else "", labels=labels,
-        summary="Document the insights-chrome menu",
+        "RHCLOUD-103", team=route["team_id"], labels=labels,
+        summary="Document the menu",
     )
     store[framework["key"]] = framework
     store["RHCLOUD-100"]["fields"]["labels"] = ["repo:rbac-config"]
@@ -2038,11 +2038,10 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         "| 1 | RHCLOUD-102 | — | — | Console - Access | rbac-config | Proposed change |"
         in items[-1]["body"]
     )
-    expected = (
-        "| 2 | RHCLOUD-103 | Console - Framework | — | Console - Framework | — | Needs input |"
-        if manual else "| 2 | RHCLOUD-103 | — | — | Console - Framework | insights-chrome | Proposed change |"
+    assert (
+        "| 2 | RHCLOUD-103 | Console - Framework | — | Console - Framework | insights-chrome | Proposed change |"
+        in items[-1]["body"]
     )
-    assert expected in items[-1]["body"]
     assert items[-1]["body"].splitlines()[-1] == "Coordinator action: placement-proposal-500"
     assert all(key not in items[-1]["body"] for key in ("RHCLOUD-104", "RHCLOUD-106", "RHCLOUD-107"))
     initial = actions.placement.read(control["key"], "RHCLOUD-100")
@@ -2071,7 +2070,7 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         comment = items[-1]["body"]
         status_header = "| Ticket | Jira Team | Repository | Placement status |"
         assert comment.index("### Possible next steps") < comment.index(status_header)
-        assert "| RHCLOUD-103 | Console - Framework | — | one configured short" in comment
+        assert "| RHCLOUD-103 | Console - Framework | — | Add one configured short" in comment
         assert "- RHCLOUD-103:" not in comment
         assert catalog_header not in comment
         assert "### Commands" not in comment
@@ -2087,7 +2086,7 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         access["fields"]["labels"].append("repo:rbac-config")
         framework["fields"]["labels"].append("repo:rbac-config")
         assert command("1102", f"/coord placement {verb}")["tickets"] == [framework["key"]]
-        assert "repository supported by the selected Team" in items[-1]["body"]
+        assert "Repository is not supported by the selected Team" in items[-1]["body"]
         framework["fields"]["labels"].remove("repo:rbac-config")
         framework["fields"]["labels"].append("repo:insights-chrome")
         command_id = "1103"
@@ -2109,9 +2108,7 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
             payload for name, payload in writes
             if name == "jira_update_issue" and payload["issue_key"] == framework["key"]
         )
-        assert json.loads(framework_update["fields"]) == {
-            "labels": ["repo:insights-chrome", "track-progress"], TEAM_FIELD: route["team_id"],
-        }
+        assert json.loads(framework_update["fields"]) == {"labels": ["repo:insights-chrome", "track-progress"]}
     assert actions.placement.require_accepted(
         control, "500", [access, framework, closed, human], TEAM_FIELD,
         actions.placement.catalog_pairs(actions.bot_registry(), actions.load_project_repos(), TEAM_FIELD, "RHCLOUD"),
@@ -2250,13 +2247,12 @@ def test_placement_uses_child_repository_evidence(summary, description, labels, 
 
 
 @pytest.mark.parametrize(("team", "labels"), [
-    (TEAM_ID, []),
     ("", ["repo:insights-rbac"]),
     ("", ["repo:project-kessel/insights-rbac"]),
     ("", ["team:console-access"]),
     (TEAM_ID, ["repo:rbac-config", "repo:insights-rbac"]),
 ])
-def test_placement_does_not_propose_changes_to_existing_team_or_repo(team, labels):
+def test_placement_preserves_existing_labels(team, labels):
     child = issue("RHCLOUD-102", team=team, labels=labels, summary="Document rbac-config")
     pairs = {(TEAM_ID, "rbac-config"): "Console - Access"}
     before = actions.placement.assignments([child], TEAM_FIELD)
@@ -2266,6 +2262,37 @@ def test_placement_does_not_propose_changes_to_existing_team_or_repo(team, label
     assert not actions.placement.matches_placement_approval(
         child, before[child["key"]], before[child["key"]], approved,
     )
+
+
+@pytest.mark.parametrize(("summary", "description", "hints", "expected"), [
+    ("Document chrome-service-backend", "Read insights-chrome", set(), "chrome-service-backend"),
+    ("Report an insights-rbac problem", "Request served by chrome-service-backend", set(), "chrome-service-backend"),
+    ("Document the menu", "", {"chrome-service-backend"}, "chrome-service-backend"),
+    ("Document the menu", "", {"insights-rbac"}, "insights-chrome"),
+])
+def test_placement_selects_a_missing_repo_within_the_assigned_team(summary, description, hints, expected):
+    child = issue("RHCLOUD-102", team="framework-team", summary=summary, description=description, labels=[])
+    pairs = {
+        (TEAM_ID, "insights-rbac"): "Console - Access",
+        ("framework-team", "insights-chrome"): "Console - Framework",
+        ("framework-team", "chrome-service-backend"): "Console - Framework",
+    }
+    before = actions.placement.assignments([child], TEAM_FIELD)
+    proposed = actions.placement.proposals([child], before, hints, pairs)[child["key"]]
+
+    assert proposed == {"team": "framework-team", "repos": [expected]}
+    assert actions.placement.matches_placement_approval(child, before[child["key"]], before[child["key"]], proposed)
+    assert not actions.placement.matches_placement_approval(
+        child, before[child["key"]], before[child["key"]], {"team": TEAM_ID, "repos": ["insights-rbac"]},
+    )
+
+
+def test_placement_leaves_the_repo_unset_for_a_team_without_configured_repos():
+    child = issue("RHCLOUD-102", team="framework-team", summary="Document insights-rbac", labels=[])
+    pairs = {(TEAM_ID, "insights-rbac"): "Console - Access"}
+    before = actions.placement.assignments([child], TEAM_FIELD)
+
+    assert actions.placement.proposals([child], before, set(), pairs) == before
 
 
 def test_placement_approval_applies_only_untouched_proposals_after_manual_placement(jira_store, monkeypatch):
@@ -2290,6 +2317,25 @@ def test_placement_approval_applies_only_untouched_proposals_after_manual_placem
         actions, {**request, "request_comment_id": "501"}, CONFIG,
     )["status"] == "placement_accepted"
     assert [args["issue_key"] for tool, args in writes if tool == "jira_update_issue"] == [blank["key"]]
+
+
+def test_placement_tables_show_existing_repository_labels_as_assigned():
+    rows = {
+        "RHCLOUD-102": {"team": "framework-team", "repos": ["ai-web-clients"]},
+        "RHCLOUD-103": {"team": "framework-team", "repos": []},
+        "RHCLOUD-104": {"team": "framework-team", "repos": []},
+    }
+    pairs = {("framework-team", "insights-chrome"): "Console - Framework"}
+    placement = actions.placement
+    recorded = {"RHCLOUD-103": ["RedHatInsights/insights-chrome"]}
+    proposal = placement.proposal_table(rows, rows, pairs, recorded)
+    status = placement.assignment_table(rows, pairs, placement.gaps(rows, pairs), repo_labels=recorded)
+
+    for table in (proposal, status):
+        assert "ai-web-clients | Repository assigned · Repository is outside the configured catalog |" in table
+        assert "RedHatInsights/insights-chrome | Repository assigned · Add one configured short" in table
+    unassigned = next(line for line in proposal.splitlines() if "| RHCLOUD-104 |" in line)
+    assert unassigned.endswith("| Needs input |")
 
 
 def test_information_tables_handle_empty_lists_and_media_only_descriptions():

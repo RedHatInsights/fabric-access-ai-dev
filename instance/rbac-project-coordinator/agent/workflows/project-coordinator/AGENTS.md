@@ -154,11 +154,13 @@ with that object plus `"action": "placement"`. Preserve the supplied
 The action posts the placement table or the result itself. Do not call the
 Planner, apply plan changes, or post a duplicate status in this cycle.
 
-1. Propose a Jira Team and one short `repo:<name>` label only for in-scope
-   children without a Jira Team, repository label, or team label. Use the
-   title, description, and Epic or control labels to identify a supported
-   Team and repository. For partial or conflicting placement, ask for manual
-   Jira confirmation and then `/coord placement status`.
+1. For a ticket with a Jira Team and no repository label, propose one
+   repository from that Team's configured repositories. Use the title,
+   description, and Epic or control repo labels to choose a match. When those
+   give no clear match, use the first eligible repository in catalog order.
+   For an unplaced ticket, propose a Team and repository only when the
+   evidence identifies one supported pair. Preserve any existing Jira Team
+   and repository labels.
 2. `/coord placement approve` applies the proposal. If a row is unclear or
    a suggestion is wrong, edit the child Teams or labels in Jira and post
    `/coord placement status`. The Coordinator shows the next steps and a

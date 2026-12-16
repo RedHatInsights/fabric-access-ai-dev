@@ -129,22 +129,23 @@ def catalog_pairs(catalog, repositories, field, project):
     }
 
 
-def has_recorded_placement(issue, row):
-    return bool(row["team"]) or any(
-        label.casefold().startswith(("repo:", "team:")) for label in labels(issue)
+def can_propose_placement(issue, row):
+    issue_labels = [label.casefold() for label in labels(issue)]
+    return not any(label.startswith("repo:") for label in issue_labels) and (
+        bool(row["team"]) or not any(label.startswith("team:") for label in issue_labels)
     )
 
 
 def matches_placement_approval(issue, current, original, approved):
     return current == approved or (
-        current == original and not has_recorded_placement(issue, current)
+        current == original
+        and can_propose_placement(issue, current)
+        and (not current["team"] or current["team"] == approved["team"])
     )
 
 
 def proposals(children, before, hints, pairs):
-    repositories = {repo for _, repo in pairs}
-
-    def mentioned_repositories(issue, field):
+    def mentioned_repositories(issue, field, repositories):
         text = jira_field_text(value(issue, field), include_link_targets=True)
         return {
             repo for repo in repositories
@@ -155,16 +156,29 @@ def proposals(children, before, hints, pairs):
     for child in children:
         key = key_of(child)
         current = before[key]
-        if has_recorded_placement(child, current):
-            rows[key] = current
+        team = current["team"]
+        rows[key] = current
+        if not can_propose_placement(child, current):
             continue
-        preferred = mentioned_repositories(child, "summary") or mentioned_repositories(child, "description") or hints
-        candidates = [pair for pair in pairs if not preferred or pair[1] in preferred]
-        if len(candidates) == 1:
-            team, repo = candidates[0]
-            rows[key] = {"team": team, "repos": [repo]}
+        candidates = [pair for pair in pairs if not team or pair[0] == team]
+        if not candidates:
+            continue
+        repositories = {repo for _, repo in candidates}
+        title_repos = mentioned_repositories(child, "summary", repositories)
+        description_repos = mentioned_repositories(child, "description", repositories)
+        if team:
+            _, repository = min(candidates, key=lambda pair: (
+                pair[1] not in title_repos,
+                pair[1] not in description_repos,
+                pair[1] not in hints,
+            ))
+            rows[key] = {"team": team, "repos": [repository]}
         else:
-            rows[key] = current
+            preferred = title_repos or description_repos or hints
+            matches = [pair for pair in candidates if not preferred or pair[1] in preferred]
+            if len(matches) == 1:
+                proposed_team, repository = matches[0]
+                rows[key] = {"team": proposed_team, "repos": [repository]}
     return rows
 
 
@@ -176,11 +190,15 @@ def gaps(rows, pairs):
         team, repos = row["team"], row["repos"]
         problems = []
         if team not in valid_teams:
-            problems.append("a catalog Jira Team")
-        if len(repos) != 1 or repos[0] not in valid_repos:
-            problems.append("one configured short `repo:<name>` label")
+            problems.append("Jira Team is missing or outside the catalog")
+        if not repos:
+            problems.append("Add one configured short repo:<name> label")
+        elif len(repos) > 1:
+            problems.append("Multiple short repo labels")
+        elif repos[0] not in valid_repos:
+            problems.append("Repository is outside the configured catalog")
         if not problems and (team, repos[0]) not in pairs:
-            problems.append("a repository supported by the selected Team")
+            problems.append("Repository is not supported by the selected Team")
         if problems:
             missing[key] = ", ".join(problems)
     return missing
@@ -261,34 +279,40 @@ def require_accepted(control, request_id, children, field, pairs):
     return data
 
 
-def proposal_table(before, rows, pairs):
+def proposal_table(before, rows, pairs, repo_labels=None):
     if not rows:
         return "The Epic has no existing work tickets to place."
     team_names = {team: name for (team, _), name in pairs.items()}
     missing = gaps(rows, pairs)
+    repo_labels = repo_labels or {}
     lines = [
         "| # | Ticket | Current Jira Team | Current repository | Proposed Jira Team | Proposed repository | Status |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
 
-    def columns(row):
+    def columns(row, recorded):
         team = team_names.get(row["team"], row["team"]) or "—"
-        repo = ", ".join(row["repos"]) or "—"
-        return [cell.replace("|", "&#124;").replace("\n", " ") for cell in (team, repo)]
+        repo = ", ".join(row["repos"] or recorded) or "—"
+        return [table_cell(team), table_cell(repo)]
 
     for index, (key, row) in enumerate(sorted(rows.items()), 1):
-        status = "Unchanged" if row == before[key] else "Proposed change"
-        if key in missing:
-            status = "Needs input"
-        cells = [str(index), key, *columns(before[key]), *columns(row), status]
+        recorded = before[key]["repos"] or repo_labels.get(key, [])
+        if recorded:
+            status = "Repository assigned"
+            if key in missing:
+                status += f" · {missing[key]}"
+        else:
+            status = "Needs input" if key in missing else "Proposed change"
+        cells = [str(index), key, *columns(before[key], recorded), *columns(row, recorded), table_cell(status)]
         lines.append("| " + " | ".join(cells) + " |")
-    return "\n".join(lines)
+    return bounded_table(lines, "tickets")
 
 
-def assignment_table(rows, pairs, problems=None):
+def assignment_table(rows, pairs, problems=None, *, repo_labels=None):
     if not rows:
         return "The Epic has no open child tickets that require placement."
     problems = problems or {}
+    repo_labels = repo_labels or {}
     team_names = {team: name for (team, _), name in pairs.items()}
     lines = [
         "| Ticket | Jira Team | Repository | Placement status |",
@@ -297,8 +321,11 @@ def assignment_table(rows, pairs, problems=None):
     for key in sorted(rows, key=lambda key: (key not in problems, key)):
         row = rows[key]
         team = team_names.get(row["team"], row["team"]) or "—"
-        repository = ", ".join(row["repos"]) or "—"
-        status = problems.get(key, "Verified").replace("`", "")
+        recorded = row["repos"] or repo_labels.get(key, [])
+        repository = ", ".join(recorded) or "—"
+        status = problems.get(key, "Verified")
+        if recorded and key in problems:
+            status = f"Repository assigned · {status}"
         lines.append(f"| {key} | {table_cell(team)} | {table_cell(repository)} | {table_cell(status)} |")
     return bounded_table(lines, "tickets")
 
@@ -373,6 +400,11 @@ def run(actions, request, config):
     children = actions.implementation_children(siblings, control, team_field, control_label)
     live = assignments(children, team_field)
     children_by_key = {key_of(child): child for child in children}
+    repo_labels = {
+        key: sorted({label[5:] for label in labels(children_by_key[key])
+                     if label.casefold().startswith("repo:") and label[5:]})
+        for key in live
+    }
     try:
         repositories = actions.load_project_repos()
         pairs = catalog_pairs(actions.bot_registry(), repositories, team_field, control_key.split("-", 1)[0])
@@ -385,7 +417,7 @@ def run(actions, request, config):
     previous = stored["data"] if stored else None
     if not command_id and gaps(live, pairs):
         if not previous or previous["request"] != request_id or previous["before"] != live or any(
-            previous["rows"].get(key) != current and has_recorded_placement(children_by_key[key], current)
+            previous["rows"].get(key) != current and not can_propose_placement(children_by_key[key], current)
             for key, current in live.items()
         ):
             try:
@@ -407,7 +439,7 @@ def run(actions, request, config):
             "If the table is right, post /coord placement approve. The Coordinator will apply it and resume your plan.",
             *manual_steps,
         ]
-        post(proposal_id, "Confirm where the Epic's child tickets belong before planning.\n\n" + proposal_table(previous["before"], rows, pairs), steps)
+        post(proposal_id, "Confirm where the Epic's child tickets belong before planning.\n\n" + proposal_table(previous["before"], rows, pairs, repo_labels), steps)
         return {"status": "waiting_for_placement"}
 
     before = live
@@ -423,7 +455,7 @@ def run(actions, request, config):
         removed = sorted(rows.keys() - live.keys())
         for key in live.keys() & rows.keys():
             # Use live manual placement and keep it out of this approval's writes.
-            if rows[key] == before[key] or has_recorded_placement(children_by_key[key], live[key]):
+            if rows[key] == before[key] or not can_propose_placement(children_by_key[key], live[key]):
                 rows[key] = before[key] = live[key]
         changed = sorted(
             key for key in rows.keys() & live.keys()
@@ -436,11 +468,11 @@ def run(actions, request, config):
                 **dict.fromkeys(changed, "Current Team or repository differs from the proposal"),
             }
             affected = {key: live[key] if key in live else before[key] for key in problems}
-            post(reject, assignment_table(affected, pairs, problems), manual_steps)
+            post(reject, assignment_table(affected, pairs, problems, repo_labels=repo_labels), manual_steps)
             return {"status": "placement_incomplete", "tickets": sorted(problems)}
     missing = gaps(rows, pairs)
     if missing:
-        post(reject, assignment_table(live, pairs, gaps(live, pairs)), manual_steps)
+        post(reject, assignment_table(live, pairs, gaps(live, pairs), repo_labels=repo_labels), manual_steps)
         return {"status": "placement_incomplete", "tickets": sorted(missing)}
     if verb == "approve":
         for key, row in sorted(rows.items()):
