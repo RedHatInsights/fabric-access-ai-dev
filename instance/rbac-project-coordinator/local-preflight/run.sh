@@ -92,12 +92,13 @@ apply_rehor_patch() {
     fi
 }
 state_preflight="$build_dir/packages/preflights/src/preflights/fabric-project-state/index.ts"
-if ! grep -Fq 'if (task?.status === "archived" || isPausedTask(task)) continue;' "$state_preflight"; then
+if ! grep -Fq 'import { isPausedTask } from "../../shared/memory-server.js";' "$state_preflight"; then
     apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
 fi
 apply_rehor_patch "$runner_dir/fabric-project-state.patch"
 apply_rehor_patch "$runner_dir/fabric-project-state-refinements.patch"
 apply_rehor_patch "$runner_dir/fabric-project-state-observation.patch"
+apply_rehor_patch "$runner_dir/fabric-project-state-lifecycle.patch"
 reset_patch="$runner_dir/fabric-project-state-reset.patch"
 if ! git -C "$build_dir" apply --reverse --check "$reset_patch" >/dev/null 2>&1; then
     git -C "$build_dir" apply "$reset_patch" >&2
