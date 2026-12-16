@@ -228,12 +228,12 @@ their selected Team and short repository label. Report the new Jira keys.
    Jira comment.
    Do not dispatch tickets while questions remain.
 4. The Planner's publication is the approval package and includes the next
-   steps. Keep that comment as the latest update while you wait for approval
-   when there is no new human feedback or material Jira or pull request change.
-   Record the snapshot silently. Draft tickets gain phase labels during approved
-   plan application. Waiting for approval and missing draft phase labels are
-   expected and need no Plan gate or status comment. Report the results of a
-   requested action or configured automatic triage when it runs.
+   steps. For placement-enabled controls, a normal Coordinator cycle requires
+   an unprocessed human comment on the control ticket. Use /coord status for
+   a fresh report or /coord plan continue to advance the approved work.
+   Draft tickets gain phase labels during approved plan application. Waiting
+   for approval and missing draft phase labels are expected and need no Plan
+   gate or status comment. Report the results of the requested action.
 5. Give blocking questions stable IDs such as `Q-1`. The human can answer
    several questions in one comment, starting each answer on a new line
    like `answer Q-1: <answer>`. Then they request a revised version with
