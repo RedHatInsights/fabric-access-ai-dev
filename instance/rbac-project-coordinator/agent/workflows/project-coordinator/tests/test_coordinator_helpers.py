@@ -1097,8 +1097,8 @@ def test_list_agents_shows_cross_team_catalog_and_repository_bullets(jira_store,
         "| Agent | Team | Role | Trigger | Repositories |",
         "| --- | --- | --- | --- | --- |",
         "| coordinator | — | — | — | — |",
-        "| framework-config | Console - Framework | implementation | Jira labels `hcc-ai-bot` + repository label | • insights-chrome |",
-        "| reviewer | — | — | GitHub comment /review\u2028GitHub authors `dependabot[bot]` | • notifications\u2028• rbac |",
+        "| framework-config | Console - Framework | implementation | Jira labels `hcc-ai-bot` + repository label | insights-chrome |",
+        "| reviewer | — | — | GitHub comment /review · GitHub authors `dependabot[bot]` | notifications, rbac |",
     ]
 
 
@@ -1121,7 +1121,7 @@ def test_plain_language_roster_reply_can_use_the_catalog_as_its_body(jira_store,
     assert actions.dispatch(request)["commented"] is False
     [(tool, payload)] = writes
     assert tool == "jira_add_comment"
-    assert "| framework-config | — | implementation | — | • insights-chrome |" in payload["comment"]
+    assert "| framework-config | — | implementation | — | insights-chrome |" in payload["comment"]
 
 
 def test_freeform_coord_question_remains_coordinator_feedback(jira_store):
@@ -1235,6 +1235,21 @@ def test_approval_places_proposed_ticket_with_its_owning_team(jira_store, monkey
             "epicKey": "RHCLOUD-100", TEAM_FIELD: route["team_id"],
             "labels": ["repo:insights-chrome", "plan-ticket:P-1"],
         }
+
+
+def test_unpatched_mcp_falls_back_only_when_history_fits_on_one_page():
+    def legacy_call(tool, args):
+        assert tool == "jira_get_issue"
+        if args["comment_limit"] == "all":
+            return None
+        assert args["comment_limit"] == 100
+        return control
+
+    control = {"key": "RHCLOUD-101", "comments": [{"id": str(index)} for index in range(99)]}
+    assert coordinator.get_issue_with_history(control["key"], "*all", legacy_call) == control
+    control["comments"].append({"id": "100"})
+    with pytest.raises(RuntimeError, match="Full Jira comment history is unavailable"):
+        coordinator.get_issue_with_history(control["key"], "*all", legacy_call)
 
 
 def test_truncated_control_comments_fail_closed():
@@ -1361,7 +1376,7 @@ def test_coord_steps_rejects_invalid_updates_without_saving_partial_changes(jira
     assert error in writes[-1][1]["comment"]
     assert (
         "| Review | Console - Framework | — | framework-review | "
-        "GitHub labels `framework-review`\u2028GitHub comment /framework review |"
+        "GitHub labels `framework-review` · GitHub comment /framework review |"
     ) in writes[-1][1]["comment"]
     assert "Coordinator step settings:" not in writes[-1][1]["comment"]
     assert actions.step_settings(request, CONFIG)["commented"] is False
@@ -1836,7 +1851,7 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         assert catalog_header in items[-1]["body"]
         assert (
             "| framework-config | Console - Framework | implementation | Jira labels `hcc-ai-bot`"
-            " + repository label | • insights-chrome |" in items[-1]["body"]
+            " + repository label | insights-chrome |" in items[-1]["body"]
         )
         assert not any(name == "jira_update_issue" for name, _ in writes)
         # A proposal written by the earlier version must not overwrite ownership.
@@ -1859,7 +1874,7 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     assert command(command_id, f"/coord placement {verb}\nThanks.")["status"] == "placement_accepted"
     assert (catalog_header in items[-1]["body"]) == manual
     if manual:
-        assert "• app-interface\u2028• cloudwatch-aggregator" in items[-1]["body"]
+        assert "app-interface, cloudwatch-aggregator" in items[-1]["body"]
     assert items[-1]["body"].splitlines()[-1] == f"Coordinator action: placement-ready-500-{command_id}"
     assert coordinator.team_id(framework, TEAM_FIELD) == route["team_id"]
     assert coordinator.team_id(access, TEAM_FIELD) == TEAM_ID

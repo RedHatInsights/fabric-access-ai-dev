@@ -30,6 +30,7 @@ from coordinator_helpers import (  # noqa: E402
     comment_body,
     comments,
     delegated_implementations,
+    get_issue_with_history,
     is_bot_authored,
     is_plan_repo_label,
     key_of,
@@ -152,9 +153,10 @@ def call(tool: str, args: dict) -> dict:
 
 
 def get_issue(key: str, *, comments: bool = False, fields: str = "*all") -> dict:
-    issue = call("jira_get_issue", {
-        "issue_key": key, "fields": fields, "comment_limit": "all" if comments else 0,
-    })
+    if comments:
+        issue = get_issue_with_history(key, fields, jira_call)
+    else:
+        issue = call("jira_get_issue", {"issue_key": key, "fields": fields, "comment_limit": 0})
     if key_of(issue) != key:
         raise RuntimeError(f"Jira response did not contain issue {key}")
     return issue

@@ -2461,8 +2461,6 @@ def comment_control(
         raise ValueError("Use /coord steps to change step settings")
     if any(line.strip().startswith(RESET_RECEIPT) for line in body_lines):
         raise ValueError("Use /coord reset to reset Coordinator state")
-    # U+2028 separates items inside a Jira table cell. Keep it in the row.
-    body_lines = re.split(r"\r\n|[\r\n]", body)
     while body_lines:
         heading = body_lines[0].strip().lstrip("#").strip().casefold()
         if heading.startswith("coordinator:"):

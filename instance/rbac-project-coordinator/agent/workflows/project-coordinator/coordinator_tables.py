@@ -19,7 +19,6 @@ NEXT_SECTION = re.compile(
 
 # Leave room below Jira's comment limit for the heading, next steps and actions.
 TABLE_BODY_LIMIT = 27_000
-CELL_LINE_BREAK = "\u2028"
 
 
 def table_cell(text: str) -> str:
@@ -194,7 +193,7 @@ def trigger_cell(trigger: object) -> str:
                     else ""
                 )
                 lines.append(f"{title} {label} {text}{repository_label}")
-    return CELL_LINE_BREAK.join(lines) or "—"
+    return " · ".join(lines) or "—"
 
 
 def render_agent_catalog(catalog: dict) -> str:
@@ -217,11 +216,9 @@ def render_agent_catalog(catalog: dict) -> str:
             repo["name"] for repo in configured_repos
             if isinstance(repo, dict) and isinstance(repo.get("name"), str) and repo["name"]
         }) if isinstance(configured_repos, list) else []
-        # Keep the Markdown row on one line. The patched Jira converter turns
-        # these separators into ADF hard breaks inside the repository cell.
-        bullets = CELL_LINE_BREAK.join(f"• {table_cell(repo)}" for repo in repositories)
+        repository_names = ", ".join(table_cell(repo) for repo in repositories)
         trigger = trigger_cell(agent.get("trigger"))
-        rows.append(f"| {table_cell(name)} | {', '.join(team_names) or '—'} | {role} | {trigger} | {bullets or '—'} |")
+        rows.append(f"| {table_cell(name)} | {', '.join(team_names) or '—'} | {role} | {trigger} | {repository_names or '—'} |")
     return bounded_table(rows, "agents")
 
 
@@ -249,7 +246,7 @@ def catalog_team_step_rows(catalog: dict, control_team: str) -> list[str]:
         for step, choices in step_choices.items():
             rows.append(
                 f"| {step} | {table_cell(team['name'])} | — | "
-                f"{', '.join(choices) or '—'} | {CELL_LINE_BREAK.join(step_triggers[step]) or '—'} |"
+                f"{', '.join(choices) or '—'} | {' · '.join(step_triggers[step]) or '—'} |"
             )
     return rows
 

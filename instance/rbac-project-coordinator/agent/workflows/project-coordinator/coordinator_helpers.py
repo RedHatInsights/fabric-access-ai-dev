@@ -642,11 +642,22 @@ def search_all(jql: str, requested_fields: str = "*all") -> list[dict]:
     raise RuntimeError("Jira search exceeded 100 pages")
 
 
-def get_issue(issue_key: str) -> dict:
-    issue = jira_call("jira_get_issue", {"issue_key": issue_key, "fields": "*all", "comment_limit": "all"})
+def get_issue_with_history(issue_key: str, fields: str, call) -> dict:
+    args = {"issue_key": issue_key, "fields": fields}
+    issue = call("jira_get_issue", {**args, "comment_limit": "all"})
+    if isinstance(issue, dict) and not issue.get("isError") and issue.get("success") is not False:
+        return issue
+    # An older Jira MCP image accepts integers only and may truncate at 100.
+    issue = call("jira_get_issue", {**args, "comment_limit": 100})
     if not isinstance(issue, dict) or issue.get("isError") or issue.get("success") is False:
         raise RuntimeError(f"Jira issue unavailable: {issue_key}")
+    if len(comments(issue, include_before_reset=True)) >= 100:
+        raise RuntimeError(f"Full Jira comment history is unavailable for {issue_key}. Update the Jira MCP proxy to read all pages.")
     return issue
+
+
+def get_issue(issue_key: str) -> dict:
+    return get_issue_with_history(issue_key, "*all", jira_call)
 
 
 def linked_issues(issue: dict) -> tuple[set[str], set[str]]:
