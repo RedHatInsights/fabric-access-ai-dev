@@ -644,16 +644,16 @@ def search_all(jql: str, requested_fields: str = "*all") -> list[dict]:
 
 
 def get_issue_with_history(issue_key: str, fields: str, call) -> dict:
-    args = {"issue_key": issue_key, "fields": fields}
-    issue = call("jira_get_issue", {**args, "comment_limit": "all"})
-    if isinstance(issue, dict) and not issue.get("isError") and issue.get("success") is not False:
-        return issue
-    # An older Jira MCP image accepts integers only and may truncate at 100.
-    issue = call("jira_get_issue", {**args, "comment_limit": 100})
+    comment_limit = 100
+    issue = call("jira_get_issue", {"issue_key": issue_key, "fields": fields, "comment_limit": comment_limit})
     if not isinstance(issue, dict) or issue.get("isError") or issue.get("success") is False:
         raise RuntimeError(f"Jira issue unavailable: {issue_key}")
-    if len(comments(issue, include_before_reset=True)) >= 100:
-        raise RuntimeError(f"Full Jira comment history is unavailable for {issue_key}. Update the Jira MCP proxy to read all pages.")
+    # Stock Jira MCP does not expose a comment page offset and may omit the total.
+    if len(comments(issue, include_before_reset=True)) >= comment_limit:
+        raise RuntimeError(
+            f"Full Jira comment history is unavailable for {issue_key}. "
+            f"Jira MCP returned its limit of {comment_limit} comments."
+        )
     return issue
 
 

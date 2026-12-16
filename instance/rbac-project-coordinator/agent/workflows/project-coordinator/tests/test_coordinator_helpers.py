@@ -1315,19 +1315,18 @@ def test_approval_places_proposed_ticket_with_its_owning_team(jira_store, monkey
         }
 
 
-def test_unpatched_mcp_falls_back_only_when_history_fits_on_one_page():
-    def legacy_call(tool, args):
+def test_stock_mcp_rejects_comment_history_at_its_limit():
+    control = {"key": "RHCLOUD-101", "comments": [{"id": str(index)} for index in range(1, 100)]}
+
+    def call(tool, args):
         assert tool == "jira_get_issue"
-        if args["comment_limit"] == "all":
-            return None
-        assert args["comment_limit"] == 100
+        assert args == {"issue_key": control["key"], "fields": "*all", "comment_limit": 100}
         return control
 
-    control = {"key": "RHCLOUD-101", "comments": [{"id": str(index)} for index in range(99)]}
-    assert coordinator.get_issue_with_history(control["key"], "*all", legacy_call) == control
+    assert coordinator.get_issue_with_history(control["key"], "*all", call) == control
     control["comments"].append({"id": "100"})
-    with pytest.raises(RuntimeError, match="Full Jira comment history is unavailable"):
-        coordinator.get_issue_with_history(control["key"], "*all", legacy_call)
+    with pytest.raises(RuntimeError, match="Jira MCP returned its limit of 100 comments"):
+        coordinator.get_issue_with_history(control["key"], "*all", call)
 
 
 def test_truncated_control_comments_fail_closed():
