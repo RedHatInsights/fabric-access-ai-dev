@@ -136,6 +136,7 @@ source = update_pattern(
 snapshot.write_text(source)
 PYTHON
 fi
+apply_rehor_patch "$runner_dir/fabric-project-state-open-tickets.patch"
 
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"
