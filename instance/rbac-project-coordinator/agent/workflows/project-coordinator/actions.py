@@ -95,7 +95,9 @@ from coordinator_tables import (  # noqa: E402
 )
 
 import placement  # noqa: E402
-from planner_memory_tools import InactiveCoordinatorTask, require_active_task, resolve_memory_tools  # noqa: E402
+from planner_memory_tools import (
+    InactiveCoordinatorTask, pause_active_task, require_active_task, resolve_memory_tools,
+)  # noqa: E402
 
 STATES = COORD_STATES
 IMPLEMENTATION_HANDOFF_STATE = Path("data/coordinator-handoffs")
@@ -2726,20 +2728,11 @@ def record_coordinator_failure(control_key: object, operation: str, error: Excep
 
     identity = {"external_key": control_key, "source_type": "jira"}
     failure = {"operation": operation, "error_type": type(error).__name__, "reason": reason}
+    if not pause_active_task(control_key, f"{operation}: {reason}"):
+        return
+
     memory_call, cleanup = resolve_memory_tools()
     try:
-        paused = memory_call("task_update", {
-            **identity,
-            "only_if_active": True,
-            "paused_reason": f"{operation}: {reason}",
-            "metadata": {"coordinator_failure": {**failure, "jira_comment_id": None}},
-        })
-        if not isinstance(paused, dict) or paused.get("status") != "paused":
-            try:
-                require_active_task(control_key)
-            except InactiveCoordinatorTask:
-                return
-            raise RuntimeError("Bot Memory did not confirm that the failed control task was paused")
         try:
             receipt = call_write("jira_add_comment", {
                 "issue_key": control_key,

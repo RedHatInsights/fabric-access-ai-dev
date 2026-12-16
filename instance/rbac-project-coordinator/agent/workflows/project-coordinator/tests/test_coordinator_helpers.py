@@ -1368,7 +1368,7 @@ def test_approval_places_proposed_ticket_with_its_owning_team(jira_store, monkey
         }
 
 
-@pytest.mark.parametrize("failure", ["history", "runtime", "unavailable"])
+@pytest.mark.parametrize("failure", ["history", "runtime", "unavailable", "concurrent_pause"])
 def test_runtime_failure_pauses_the_control_and_posts_once(
     jira_store, monkeypatch, bot_memory, tmp_path, failure,
 ):
@@ -1393,6 +1393,19 @@ def test_runtime_failure_pauses_the_control_and_posts_once(
         memory_calls.append(tool)
         return bot_memory.memory_call(tool, args)
 
+    def pause(control_key, reason):
+        assert control_key == key
+        assert reason.startswith("triage-planned: ")
+        if failure == "concurrent_pause":
+            bot_memory.memory_call("task_update", {
+                "external_key": key, "source_type": "jira", "paused_reason": "Paused by operator",
+            })
+            return False
+        bot_memory.memory_call("task_update", {
+            "external_key": key, "source_type": "jira", "paused_reason": reason,
+        })
+        return True
+
     def jira(tool, args):
         if failure == "unavailable":
             if tool == "jira_add_comment":
@@ -1406,6 +1419,7 @@ def test_runtime_failure_pauses_the_control_and_posts_once(
             return {"key": key, "comments": [{"id": str(i)} for i in range(1, 101)]}
         return jira_call(tool, args)
 
+    monkeypatch.setattr(actions, "pause_active_task", pause)
     monkeypatch.setattr(actions, "resolve_memory_tools", lambda: (memory, lambda: None))
     monkeypatch.setattr(actions, "jira_call", jira)
     monkeypatch.setattr(actions, "get_issue", lambda key: coordinator.get_issue_with_history(key, "*all", jira))
@@ -1414,6 +1428,11 @@ def test_runtime_failure_pauses_the_control_and_posts_once(
         actions.main()
     task = bot_memory.memory_call("task_get", {"external_key": key, "source_type": "jira"})
     assert task["status"] == "paused"
+    if failure == "concurrent_pause":
+        assert task["paused_reason"] == "Paused by operator"
+        assert "coordinator_failure" not in task["metadata"]
+        assert writes == memory_calls == []
+        return
     saved = task["metadata"]["coordinator_failure"]
     if failure == "unavailable":
         assert saved["jira_notification"] == "unconfirmed"
@@ -1422,13 +1441,57 @@ def test_runtime_failure_pauses_the_control_and_posts_once(
         assert saved["jira_comment_id"]
     [(tool, args)] = writes
     assert tool == "jira_add_comment" and args["issue_key"] == key
-    assert memory_calls == ["task_update", "task_update"]
+    assert memory_calls == ["task_update"]
     expected = "complete comment history" if failure == "history" else "runtime error"
     assert expected in args["comment"]
     assert "raw upstream error details" not in args["comment"]
 
     assert actions.dispatch({"action": "triage-planned", "control_key": key})["reason"] == "inactive_task"
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize("outcome", ["paused", "inactive", "route_missing", "wrong_instance"])
+def test_failure_pause_requires_a_confirmed_memory_response(monkeypatch, outcome):
+    import httpx
+    from planner_memory_tools import pause_active_task
+
+    key = "RHCLOUD-101"
+    instance = "Console Access"
+    monkeypatch.setenv("BOT_INSTANCE_ID", instance)
+    monkeypatch.setenv("BOT_MEMORY_URL", "http://services-gateway:8080/memory/mcp")
+    monkeypatch.setenv("BOT_MEMORY_TOKEN", "test-bearer")
+    monkeypatch.delenv("REHOR_INPUT_SOURCE", raising=False)
+    client = httpx.Client
+
+    def send(request):
+        assert request.method == "POST"
+        assert str(request.url) == f"http://services-gateway:8080/memory/api/tasks/{key}/pause?source_type=jira"
+        assert request.headers["Authorization"] == "Bearer test-bearer"
+        assert request.headers["X-Bot-Instance-Id"] == instance
+        assert json.loads(request.content) == {"paused_reason": "runtime failure"}
+        if outcome == "inactive":
+            return httpx.Response(404, json={"error": f"Task {key} not found or not active"})
+        if outcome == "route_missing":
+            return httpx.Response(404, text="Not found")
+        return httpx.Response(200, json={
+            "paused": True, "external_key": key,
+            "task": {
+                "external_key": key, "source_type": "jira", "status": "paused",
+                "instance_id": "other" if outcome == "wrong_instance" else instance,
+            },
+        })
+
+    def mock_client(**kwargs):
+        assert kwargs["follow_redirects"] is False
+        return client(transport=httpx.MockTransport(send), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", mock_client)
+    if outcome in {"paused", "inactive"}:
+        assert pause_active_task(key, "runtime failure") is (outcome == "paused")
+    else:
+        expected = "HTTP 404" if outcome == "route_missing" else "did not confirm"
+        with pytest.raises(RuntimeError, match=expected):
+            pause_active_task(key, "runtime failure")
 
 
 def test_stock_mcp_rejects_comment_history_at_its_limit():
