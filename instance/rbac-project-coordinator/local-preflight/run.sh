@@ -97,8 +97,11 @@ if ! grep -Fq 'import { isPausedTask } from "../../shared/memory-server.js";' "$
 fi
 apply_rehor_patch "$runner_dir/fabric-project-state.patch"
 apply_rehor_patch "$runner_dir/fabric-project-state-refinements.patch"
-apply_rehor_patch "$runner_dir/fabric-project-state-observation.patch"
 apply_rehor_patch "$runner_dir/fabric-project-state-lifecycle.patch"
+if ! grep -Fq 'if (params.placement_required && newComments.length === 0) continue;' "$state_preflight"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-observation.patch"
+    apply_rehor_patch "$runner_dir/fabric-project-state-new-comments.patch"
+fi
 reset_patch="$runner_dir/fabric-project-state-reset.patch"
 if ! git -C "$build_dir" apply --reverse --check "$reset_patch" >/dev/null 2>&1; then
     git -C "$build_dir" apply "$reset_patch" >&2

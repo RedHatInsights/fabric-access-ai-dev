@@ -1,0 +1,35 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/packages/preflights/src/preflights/fabric-project-state/index.ts
+index 6f0339d..150a074 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -669,6 +669,10 @@ export const fabricProjectState = definePreflight({
+         operation = `assess Jira control ${controlKey}`;
+         requireFields(control, ["summary", "description", "status", "parent", teamFieldId]);
+         for (const name of ["summary", "description"]) assertSnapshotField(control, name);
++        // Placement and Planner requests were routed above. A Planner publication
++        // or a changed Jira/GitHub snapshot alone does not start a Coordinator run.
++        if (params.placement_required && newComments.length === 0) continue;
++
+         const planTeam = record(
+           record(plannerDocument?.data)?.validation_manifest,
+         )?.control_team_id;
+@@ -806,19 +810,6 @@ export const fabricProjectState = definePreflight({
+           comments,
+           pullRequests,
+         );
+-        // An idle scan can observe Jira while the approved baseline remains older.
+-        const observation = record(metadata?.latest_scan_observation);
+-        if (
+-          params.placement_required &&
+-          planner_plan.current &&
+-          metadata?.plan_applied === false &&
+-          newComments.length === 0 &&
+-          observation?.approval_attempted === false &&
+-          observation.planner_comment_id === planner_plan.comment_id &&
+-          observation.snapshot_hash === snapshot_hash
+-        )
+-          continue;
+-
+         const plan_snapshot = planSnapshot(children, teamFieldId, implementationLabel, delegated);
+         const plan_snapshot_hash = planDigest(plan_snapshot);
+         const previousPlanSnapshot = record(metadata?.plan_snapshot);
