@@ -197,14 +197,6 @@ PYTHON
         instance/rbac-config-review/agent/{project-repos.json,review-context.yaml,skills/dimensional-review/dimensions.yaml} |
         tar -C "$build_dir" -xf -
     cp "$runner_dir/coordinator-entrypoint.sh" "$runner_dir/coordinator-service.mjs" "$build_dir/"
-    cp "$runner_dir/patch_atlassian_jira_comments.py" "$build_dir/dev-bot/proxy/"
-    cat >> "$build_dir/dev-bot/proxy/Dockerfile" <<'DOCKERFILE'
-
-USER root
-COPY patch_atlassian_jira_comments.py /tmp/
-RUN python3.11 /tmp/patch_atlassian_jira_comments.py && rm /tmp/patch_atlassian_jira_comments.py
-USER squid
-DOCKERFILE
     printf '#!/bin/sh\n' > "$build_dir/setup.sh"
     cat >> "$build_dir/dev-bot/Dockerfile.runner" <<'DOCKERFILE'
 
