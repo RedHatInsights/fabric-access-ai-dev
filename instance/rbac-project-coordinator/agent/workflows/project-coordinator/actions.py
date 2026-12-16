@@ -1785,12 +1785,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             if selected_team != bot_team_config("rbac-project-coordinator")["jira_team_id"]:
                 raise ValueError(f"{proposal_id} needs a configured implementation route for its Jira Team")
             repository_handoff_labels([assignment["repository"]], implementation_label)
-    applied_proposals = {
-        key_of(child)
-        for child in children
-        if key_of(child) not in (planner_plan.get("input_ticket_snapshot") or {})
-        and any(f"plan-ticket:{proposal_id}" in labels(child) for proposal_id in proposed_teams)
-    }
+    applied_proposals = set(planner_plan.get("generated_tickets", {}).values())
     children_by_key = {key_of(child): child for child in children}
     for key, assignment in planner_plan["assignments"].items():
         if key in proposed_teams or key in applied_proposals:
@@ -1933,7 +1928,10 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     parent = parent_key(control)
     child_keys = {key_of(item) for item in children}
     excluded = set(planner_plan.get("excluded_ticket_keys", []))
-    execution_keys = child_keys - excluded
+    execution_keys = {
+        key_of(item) for item in children
+        if not is_complete(item) or key_of(item) in planner_plan["assignments"]
+    } - excluded
     if execution_keys and (not phase_by_ticket or "phase:01" not in assignments):
         raise ValueError("Setup proposal must assign at least one phase:01 ticket")
     if set(phase_by_ticket) != execution_keys:
@@ -2065,13 +2063,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
                 continue
             if ensure_block_link(blocked_key, blocker_key):
                 dependency_links_created.append({"blocked": blocked_key, "blocker": blocker_key})
-    plan_ticket_to_issue = {
-        label.removeprefix("plan-ticket:"): key_of(issue)
-        for issue in fresh_children.values()
-        if key_of(issue) not in (planner_plan.get("input_ticket_snapshot") or {})
-        for label in labels(issue)
-        if label.startswith("plan-ticket:")
-    }
+    plan_ticket_to_issue = planner_plan.get("generated_tickets", {})
     definitions_written: list[str] = []
     plan_ref = (
         f"{key_of(control)}#{planner_plan['comment_id']}"

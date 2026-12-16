@@ -156,8 +156,9 @@ Planner, apply plan changes, or post a duplicate status in this cycle.
 
 1. For each open direct Epic child that needs repository work, the Coordinator
    proposes a Jira Team and one short `repo:<name>` label using the shared
-   catalog. Completed children and children labeled `dev-bot-human-only`
-   stay in the plan inventory without requiring placement. Choose a repository
+   catalog. Omit Done, Closed, Resolved, and Release Pending tickets from
+   placement and planning. Open children labeled `dev-bot-human-only` stay in
+   the plan inventory without requiring placement. Choose a repository
    from the known Team's supported catalog entries using the child's labels,
    title, description, and then Epic or control labels. Use catalog order to
    break ties. The table shows the current Jira values next to the proposal.

@@ -573,7 +573,8 @@ def test_handoff_recognizes_unassigned_placeholder_without_sprint(jira_store):
     assert any(name == "jira_update_issue" for name, _ in writes)
 
 
-def test_approved_plan_adds_block_from_prerequisite_to_dependent(jira_store):
+@pytest.mark.parametrize("finished_status", [None, "Closed", "Release Pending"])
+def test_approved_plan_adds_block_from_prerequisite_to_dependent(jira_store, finished_status):
     store, writes = jira_store
     control, prerequisite = store["RHCLOUD-101"], store["RHCLOUD-102"]
     dependent = issue("RHCLOUD-103")
@@ -588,8 +589,12 @@ def test_approved_plan_adds_block_from_prerequisite_to_dependent(jira_store):
         "id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all",
     })
 
+    finished = issue("RHCLOUD-104", status=finished_status, labels=[])
+    if finished_status:
+        store[finished["key"]] = finished
     result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
 
+    assert not any(args.get("issue_key") == finished["key"] for _, args in writes)
     assert result["dependency_links_created"] == [{"blocker": prerequisite["key"], "blocked": dependent["key"]}]
     assert result["handed_off"] == [prerequisite["key"]]
     assert coordinator.linked_issues(dependent)[0] == {prerequisite["key"]}
@@ -2112,6 +2117,30 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
 
 
 
+@pytest.mark.parametrize("status", ["Closed", "Release Pending"])
+def test_placement_approval_skips_a_ticket_finished_after_proposal(jira_store, bot_memory, monkeypatch, status):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["labels"] = [CONFIG[0]]
+    store["RHCLOUD-100"]["fields"]["labels"] = ["repo:rbac-config"]
+    child["fields"]["labels"] = []
+    history = control["fields"]["comment"]["comments"]
+    history[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    request = {"control_key": control["key"], "plan_comment_id": "500"}
+    assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
+
+    child["fields"]["status"] = {"name": status}
+    history.append({"id": "505", "author": {"account_id": "reviewer"}, "body": "/coord placement approve"})
+    result = actions.placement.run(actions, {**request, "request_comment_id": "505"}, CONFIG)
+
+    assert result["status"] == "placement_accepted"
+    assert "no open child tickets" in history[-1]["body"]
+    assert child["key"] not in history[-1]["body"]
+    assert all(tool == "jira_add_comment" for tool, _ in writes)
+
+
 def test_already_assigned_children_continue_planning_without_approval(jira_store, monkeypatch):
     store, writes = jira_store
     monkeypatch.setattr(actions.placement, "enabled", lambda: True)
@@ -2134,6 +2163,8 @@ def test_already_assigned_children_continue_planning_without_approval(jira_store
     pairs = actions.placement.catalog_pairs(
         actions.bot_registry(), actions.load_project_repos(), TEAM_FIELD, "RHCLOUD",
     )
+    assert actions.placement.require_accepted(control, "500", [child], TEAM_FIELD, pairs) == saved["data"]
+    child["fields"]["status"] = {"name": "Release Pending"}
     assert actions.placement.require_accepted(control, "500", [child], TEAM_FIELD, pairs) == saved["data"]
     assert actions.placement.run(actions, request, CONFIG)["status"] == "placement_already_handled"
     assert len(writes) == 1

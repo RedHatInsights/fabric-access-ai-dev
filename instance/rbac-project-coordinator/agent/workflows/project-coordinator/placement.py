@@ -114,6 +114,11 @@ def assignments(children, field):
     }
 
 
+def without_completed_rows(rows, children):
+    completed = {key_of(child) for child in children if is_complete(child)}
+    return {key: row for key, row in rows.items() if key not in completed}
+
+
 def catalog_pairs(catalog, repositories, field, project):
     """Resolve supported repository and Jira Team pairs from the shared catalog."""
     return {
@@ -281,7 +286,7 @@ def require_accepted(control, request_id, children, field, pairs):
     live = assignments(children, field)
     if (
         not data or data["request"] != request_id or data["command"] != command_id
-        or not data["accepted"] or data["rows"] != live or gaps(live, pairs)
+        or not data["accepted"] or without_completed_rows(data["rows"], children) != live or gaps(live, pairs)
     ):
         raise PlacementConfirmationError(
             "Child placement is missing or changed. Check the Jira Team and repo on each child, then post /coord placement status.",
@@ -437,8 +442,8 @@ def run(actions, request, config):
         if not previous or previous["request"] != request_id:
             post(reject, "The saved proposal is unavailable. Use /coord placement status to verify the current Jira assignments.", manual_steps)
             return {"status": "placement_incomplete"}
-        rows = previous["rows"]
-        before = previous["before"]
+        rows = without_completed_rows(previous["rows"], children)
+        before = without_completed_rows(previous["before"], children)
         added = sorted(live.keys() - rows.keys())
         removed = sorted(rows.keys() - live.keys())
         changed = sorted(
@@ -468,6 +473,8 @@ def run(actions, request, config):
                 child = actions.checked_child(control, key, control_label)
             except Exception:
                 return failed(f"The Coordinator could not verify {key} in Jira before applying placement.")
+            if is_complete(child):
+                continue
             if control_label in labels(child) or not requires_placement(child):
                 return failed(f"{key} left the placement scope while the Coordinator was applying it.")
             current = assignments([child], team_field)[key]
@@ -491,6 +498,8 @@ def run(actions, request, config):
         )
     except Exception:
         return failed("The Coordinator could not verify the final placement in Jira.")
+    rows = without_completed_rows(rows, fresh)
+    before = without_completed_rows(before, fresh)
     if assignments(fresh, team_field) != rows:
         post(reject, "Jira assignments changed or could not be verified.", manual_steps)
         return {"status": "placement_incomplete"}

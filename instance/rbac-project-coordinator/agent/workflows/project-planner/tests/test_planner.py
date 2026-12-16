@@ -345,16 +345,13 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         plan["questions"] = [{
             "id": "Q-1", "question": "Who owns publication of this guide?", "ticket_ids": ["RHCLOUD-102"],
         }]
-    assert planner.validate_plan(plan, manifest) == []
     if repository_form == "closed":
-        for action in ("refine", "split", "remove_from_epic"):
-            ticket = plan["tickets"][0]
-            plan["diff"] = [{"id": "D1", "ticket_id": ticket["id"], "operation": action, "summary": "Edit ticket"}]
-            assert f"D1 cannot {action} completed ticket RHCLOUD-102" in planner.validate_plan(plan, manifest)
-            ticket["action"] = action
-            assert f"RHCLOUD-102 is completed and cannot use action {action}" in planner.validate_plan(plan, manifest)
-            ticket["action"] = "keep"
-        plan["diff"] = []
+        assert manifest["implementation_tickets"] == []
+        assert "plan references Jira tickets outside the current snapshot: RHCLOUD-102" in planner.validate_plan(
+            plan, manifest,
+        )
+        return
+    assert planner.validate_plan(plan, manifest) == []
     manifest_path.with_name("plan.v1.yaml").write_text(json.dumps(plan))
     review_path = manifest_path.with_name("repository-review.yaml")
     if not manifest.get("placement_required"):
@@ -1238,6 +1235,18 @@ def test_planner_starts_from_version_one_after_a_verified_reset(planner, coordin
     assert request["plan_version"] == 1
     assert request["focus"] == "fresh scope"
     assert request["prior_questions"] == request["answers"] == []
+
+
+@pytest.mark.parametrize("status", ["Closed", "Release Pending"])
+def test_planner_inventory_contains_only_open_epic_work(planner, jira, status):
+    store, _ = jira
+    child = store["RHCLOUD-102"]
+    child["fields"]["status"] = {"name": status}
+
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+
+    assert request["implementation_tickets"] == []
+    assert request["ticket_snapshot"] == {}
 
 
 def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):

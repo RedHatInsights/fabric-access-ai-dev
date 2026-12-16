@@ -983,19 +983,33 @@ def current_planner_plan(
             if isinstance(item, dict) and item.get("action") == "remove_from_epic"
             and re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", str(item.get("id") or ""))
         }
-        generated = {
-            label.removeprefix(PLAN_TICKET_LABEL_PREFIX): key_of(child)
-            for child in children
-            for label in labels(child)
-            if label.startswith(PLAN_TICKET_LABEL_PREFIX) and key_of(child) not in state["ticket_snapshot"]
-        }
-        original_children = [child for child in children if key_of(child) not in set(generated.values())]
+        source_snapshot = proposal["input_ticket_snapshot"]
+        generated = {}
+        for child in children:
+            child_key = key_of(child)
+            if child_key in source_snapshot:
+                continue
+            for label in labels(child):
+                if not label.startswith(PLAN_TICKET_LABEL_PREFIX):
+                    continue
+                proposal_id = label.removeprefix(PLAN_TICKET_LABEL_PREFIX)
+                if proposal_id not in proposals:
+                    continue
+                # Older completed tickets can carry a reused P-number.
+                marker = f"Coordinator proposal: {key_of(control)}#{plan_comment_id} {proposal_id}"
+                if not is_complete(child) or marker in str(value(child, "description") or "").splitlines():
+                    generated[proposal_id] = child_key
+        generated_keys = set(generated.values())
+        original_children = [
+            child for child in children
+            if key_of(child) not in generated_keys
+            and (key_of(child) in source_snapshot or not is_complete(child))
+        ]
         original_by_key = {key_of(item): item for item in original_children}
         original_keys = set(original_by_key)
         live_snapshot = planner_ticket_snapshot(original_children, team_field_id)
         current_hash = ticket_plan_digest(live_snapshot)
         expected_plan_ids = (original_keys | proposals | removed) - excluded
-        source_snapshot = proposal.get("input_ticket_snapshot")
         valid = (
             isinstance(assignments, dict)
             and set(assignments) == expected_plan_ids
@@ -1078,6 +1092,7 @@ def current_planner_plan(
             "placement_required": placement_required,
             "input_ticket_snapshot": source_snapshot,
             "assignments": mapped_assignments,
+            "generated_tickets": generated,
             "proposal_assignments": {key: assignments[key] for key in proposals if key in assignments},
             "excluded_ticket_keys": sorted(excluded),
             "current": bool(valid),
@@ -1148,7 +1163,7 @@ def evaluate(
     by_key = {ticket["key"]: ticket for ticket in tickets}
     phases: dict[str, list[dict]] = defaultdict(list)
     for ticket in tickets:
-        if placement_team_id is not None and ticket["status"].lower() in COMPLETE_STATUSES:
+        if ticket["status"].lower() in COMPLETE_STATUSES:
             continue
         phase_labels = ticket["phase_labels"]
         if not phase_labels:
@@ -1159,7 +1174,7 @@ def evaluate(
             phases[phase_labels[0]].append(ticket)
 
     if (tickets or not allow_empty_work) and not phases.get("phase:01") and (
-        placement_team_id is None or not any(ticket["status"].lower() in COMPLETE_STATUSES for ticket in tickets)
+        not any(ticket["status"].lower() in COMPLETE_STATUSES for ticket in tickets)
     ):
         gaps.append("No direct Epic child has phase:01")
     blockers_by_key = {ticket["key"]: set(ticket["blockers"]) for ticket in tickets}

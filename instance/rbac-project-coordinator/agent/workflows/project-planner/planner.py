@@ -32,6 +32,7 @@ from coordinator_helpers import (  # noqa: E402
     delegated_implementations,
     get_issue_with_history,
     is_bot_authored,
+    is_complete,
     is_plan_repo_label,
     key_of,
     labels,
@@ -446,9 +447,13 @@ def current_request(
             key_of(item) for item in siblings
             if parent_key(item) == parent and is_control_ticket(item, control_label)
         }
+        completed_keys = {key_of(item) for item in children if is_complete(item)}
         obsolete_questions = {
             item["id"] for item in prior_questions
-            if item.get("ticket_ids") and control_keys.issuperset(item["ticket_ids"])
+            if item.get("ticket_ids") and (
+                control_keys.issuperset(item["ticket_ids"])
+                or completed_keys.intersection(item["ticket_ids"])
+            )
         }
         prior_questions = [item for item in prior_questions if item["id"] not in obsolete_questions]
         answers = {key: answer for key, answer in answers.items() if key not in obsolete_questions}
@@ -472,11 +477,12 @@ def current_request(
                         "next_steps": ["Review the Jira Team and repo labels, then post /coord placement status."],
                     }, require_config())
                 raise
-        implementation_tickets = [
-            issue_context(item, team_field_id, team)
-            for item in children
-        ]
-        ticket_snapshot = planner_ticket_snapshot(children, team_field_id)
+        open_children = [item for item in children if key_of(item) not in completed_keys]
+        implementation_tickets = [issue_context(item, team_field_id, team) for item in open_children]
+        for context in [parent_context, control_context, *implementation_tickets]:
+            for field in ("blockers", "related"):
+                context[field] = [key for key in context[field] if key not in completed_keys]
+        ticket_snapshot = planner_ticket_snapshot(open_children, team_field_id)
         ticket_snapshot_hash = ticket_plan_digest(ticket_snapshot)
     if previous_review and previous_review.get("ticket_snapshot_hash") != ticket_snapshot_hash:
         previous_review = None
