@@ -24,6 +24,11 @@ function reply(response, status, payload) {
 
 const server = createServer(async (request, response) => {
   if (request.method === "GET" && request.url === "/health") return response.writeHead(200).end();
+  if (request.method === "GET" && request.url === "/status") {
+    if (request.headers.authorization !== bearer) return response.writeHead(401).end();
+    if (stopping) return response.writeHead(503).end();
+    return reply(response, 200, { busy: Boolean(activeRun) });
+  }
   const runId = runPath.exec(request.url)?.[1];
   if (!runId || !["GET", "POST"].includes(request.method)) return response.writeHead(404).end();
   if (request.headers.authorization !== bearer) return response.writeHead(401).end();

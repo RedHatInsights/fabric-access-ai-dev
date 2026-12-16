@@ -6,6 +6,8 @@ import { discoverLocalProfiles } from "./local-profile.mjs";
 
 const checkoutPath = "/config";
 const repositoryUrl = "https://github.com/RedHatInsights/fabric-access-ai-dev";
+const coordinatorUrl = "http://coordinator:8082";
+const headers = { Authorization: `Bearer ${process.env.BOT_MEMORY_TOKEN}` };
 const dispatcher = new SessionDispatcher();
 const stopping = new AbortController();
 const { signal } = stopping;
@@ -15,12 +17,22 @@ function log(event, fields = {}) {
   console.log(JSON.stringify({ time: new Date().toISOString(), event, ...fields }));
 }
 
+async function coordinatorBusy() {
+  const response = await fetch(`${coordinatorUrl}/status`, {
+    headers,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+  });
+  if (!response.ok) throw new Error("Coordinator status unavailable");
+  const status = await response.json();
+  if (typeof status?.busy !== "boolean") throw new Error("Invalid coordinator status");
+  return status.busy;
+}
+
 async function launch(_profile, _agentId, _prompt, decision) {
   const input = buildInputEnvelope(decision);
   if (input.status !== "built" || signal.aborted) return "not-created";
   const { runId } = input.envelope;
-  const url = `http://coordinator:8082/run/${runId}`;
-  const headers = { Authorization: `Bearer ${process.env.BOT_MEMORY_TOKEN}` };
+  const url = `${coordinatorUrl}/run/${runId}`;
   let started = false;
 
   function acknowledgeStart() {
@@ -48,7 +60,7 @@ async function launch(_profile, _agentId, _prompt, decision) {
     if (response.status === 200) return complete(await response.json());
     if (response.status === 202) {
       if ((await response.json()).started) acknowledgeStart();
-    } else if ([400, 401, 404, 413, 503].includes(response.status)) {
+    } else if ([400, 401, 404, 409, 413, 503].includes(response.status)) {
       log("coordinator.dispatch", { runId, status: "rejected", httpStatus: response.status });
       return "not-created";
     }
@@ -97,10 +109,20 @@ const options = {
 
 log("dispatcher.started", { intervalMs, controlLabel: process.env.BOT_LABEL });
 while (!signal.aborted) {
+  let busy;
   try {
-    await runDispatcherCycle(options);
+    busy = await coordinatorBusy();
   } catch {
-    log("dispatcher.cycle", { status: "failed" });
+    if (!signal.aborted) log("dispatcher.cycle", { status: "skipped", reason: "coordinator status unavailable" });
+  }
+  if (busy === true) {
+    log("dispatcher.cycle", { status: "skipped", reason: "session in progress" });
+  } else if (busy === false && !signal.aborted) {
+    try {
+      await runDispatcherCycle(options);
+    } catch {
+      log("dispatcher.cycle", { status: "failed" });
+    }
   }
   await sleep(intervalMs, undefined, { signal }).catch((error) => {
     if (error.name !== "AbortError") throw error;

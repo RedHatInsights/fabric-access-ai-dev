@@ -78,7 +78,7 @@ patch -s -t -F 0 "$build_dir/packages/agent-dispatcher/src/dispatcher-cycle.ts" 
  // (the TS engine), so one agent's preflight never blocks another's.
  const lastChecks = new WeakMap<SessionDispatcher, Map<string, number>>();
 -const intervalMs = 5 * 60_000;
-+export const intervalMs = 2 * 60_000;
++export const intervalMs = 30_000;
 
  /** Best-effort per-profile preflight error log; isolated from logger failures. */
  const defaultLogger = isolateLifecycleLogger(createLifecycleLogger());
