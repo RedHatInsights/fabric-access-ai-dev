@@ -1031,14 +1031,14 @@ def test_code_review_routes_human_and_bot_prs_from_a_child_without_repo_labels(j
     monkeypatch.setattr(actions, "run_gh", run_gh)
     request = {"control_key": "RHCLOUD-101", "ticket_key": "RHCLOUD-102"}
     result = actions.label_review_prs(request, CONFIG)
-    assert edits == [(7, "dev-bot,dev-bot-review"), (8, "dev-bot"), (9, "dev-bot-review")]
-    assert [item["number"] for item in result["labeled"]] == [7, 8, 9]
+    assert edits == [(7, "dev-bot,dev-bot-review"), (9, "dev-bot-review")]
+    assert [item["number"] for item in result["labeled"]] == [7, 9]
     assert "docs" in prs[7][1]
     assert actions.label_review_prs(request, CONFIG)["labeled"] == []
     child["fields"]["status"] = {"name": "In Progress"}
     prs[7][1].clear()
     assert actions.label_review_prs(request, CONFIG)["labeled"] == []
-    assert len(edits) == 3
+    assert len(edits) == 2
     assert writes == []
 
 
@@ -1072,8 +1072,60 @@ def test_optional_pr_lookup_failure_does_not_stop_a_later_repo(jira_store, monke
     assert updated == ["dev-bot", "dev-bot-review"]
 
     store["RHCLOUD-102"]["fields"]["labels"] = [CONFIG[2], "repo:insights-rbac"]
-    with pytest.raises(RuntimeError, match="GitHub rate limit"):
-        actions.label_review_prs(request, CONFIG)
+    released = actions.label_review_prs(request, CONFIG)
+    assert released["repository_errors"] == {"insights-rbac": "GitHub rate limit"}
+    assert released["labeled"] == []
+
+
+@pytest.mark.parametrize("edit_fails", [True, False])
+def test_review_label_assignment_skips_failed_prs_and_bot_followups(jira_store, monkeypatch, edit_fails):
+    store, writes = jira_store
+    child = store["RHCLOUD-102"]
+    child["fields"]["status"] = {"name": "Code Review"}
+    child["fields"]["labels"].extend(["repo:rbac-config", CONFIG[2]])
+    monkeypatch.setenv("GH_USER_NAME", "configured-rehor")
+    upstream = "project-kessel/rbac-config"
+    monkeypatch.setattr(actions, "load_project_repos", lambda: {
+        "rbac-config": {"upstream": f"https://github.com/{upstream}.git"},
+    })
+    prs = {
+        7: ({"login": "alice"}, []),
+        8: ({"login": "PLATEX-REHOR-BOT"}, ["dev-bot-review"]),
+        9: ({"login": "bob"}, []),
+        10: ({"login": "configured-rehor"}, []),
+        11: ({"login": "other-app[bot]"}, ["dev-bot-review"]),
+    }
+    edits = []
+    denied = "GraphQL: Resource not accessible by personal access token (addLabelsToLabelable)"
+
+    def gh(args):
+        if args[:2] == ["pr", "list"]:
+            return json.dumps([
+                {"number": number, "title": "[RHCLOUD-102] Work", "author": author,
+                 "labels": [{"name": name} for name in names]}
+                for number, (author, names) in prs.items()
+            ])
+        number = int(args[2])
+        if args[:2] == ["pr", "edit"]:
+            edits.append((number, args[-1]))
+            if number == 7 and edit_fails:
+                raise RuntimeError(denied)
+            if number != 7:
+                prs[number][1].extend(args[-1].split(","))
+            return ""
+        assert args[:2] == ["pr", "view"]
+        return json.dumps({"labels": [{"name": name} for name in prs[number][1]]})
+
+    monkeypatch.setattr(actions, "run_gh", gh)
+    result = actions.label_review_prs({"control_key": "RHCLOUD-101", "ticket_key": child["key"]}, CONFIG)
+    assert edits == [(7, "dev-bot,dev-bot-review"), (9, "dev-bot,dev-bot-review"), (10, "dev-bot-review")]
+    assert [item["number"] for item in result["labeled"]] == [9, 10]
+    assert result["label_failures"] == [{
+        "repo": upstream, "number": 7, "url": f"https://github.com/{upstream}/pull/7",
+        "labels": ["dev-bot", "dev-bot-review"],
+        "error": denied if edit_fails else f"PR label update was not verified for {upstream}#7",
+    }]
+    assert writes == []
 
 
 def test_triage_selects_all_or_named_direct_work_tickets(jira_store):

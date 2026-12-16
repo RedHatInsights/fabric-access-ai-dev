@@ -1050,11 +1050,13 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     project_repos = load_project_repos()
     labeled: list[dict] = []
     already_labeled: list[dict] = []
+    label_failures: list[dict] = []
     reviews_requested: list[dict] = []
     review_failures: list[dict] = []
     repository_errors: dict[str, str] = {}
     title_marker = re.compile(rf"(?<![A-Za-z0-9])\[{re.escape(ticket_key)}\](?![A-Za-z0-9])", re.IGNORECASE)
     bot_login = os.environ.get("GH_USER_NAME", "").strip().casefold()
+    followup_bot_logins = {"platex-rehor-bot", bot_login}
     for repo_name in sorted(selected_repos or allowed_repos):
         delegated_route = delegations.get(repo_name)
         if delegated_route and delegated_route["team_id"] == team_id(child, team_field_id):
@@ -1073,8 +1075,6 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
             if not isinstance(prs, list):
                 raise RuntimeError(f"gh pr list returned an invalid list for {upstream}")
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
-            if released and selected_repos:
-                raise
             repository_errors[repo_name] = str(error)
             continue
         followup_label = pr_followup_label_for(repo_name) if code_review else None
@@ -1083,21 +1083,30 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
                 continue
             if not title_marker.search(str(pr.get("title") or "")):
                 continue
-            desired = {followup_label} if followup_label else set()
+            entry = {"repo": upstream, "number": pr["number"], "url": f"https://github.com/{upstream}/pull/{pr['number']}"}
+            author = pr.get("author")
+            raw_login = author.get("login") if isinstance(author, dict) else None
+            login = raw_login.strip().casefold() if isinstance(raw_login, str) else ""
+            is_bot = (
+                login in followup_bot_logins
+                or login.endswith("[bot]")
+                or (isinstance(author, dict) and author.get("is_bot") is True)
+            )
+            desired = {followup_label} if followup_label and login and not is_bot else set()
             if default_reviewer in reviewers:
                 if released or (code_review and "review" in explicit):
                     desired.add(review_label_for(repo_name))
-                elif code_review:
-                    author = pr.get("author")
-                    login = author.get("login") if isinstance(author, dict) else None
-                    if isinstance(login, str) and login:
+                elif code_review and login:
+                    try:
                         if not bot_login:
                             bot_login = run_gh(["api", "user", "--jq", ".login"]).strip().casefold()
                             if not bot_login:
                                 raise RuntimeError("Could not identify the GitHub bot account")
-                        if login.casefold() != bot_login:
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                        review_failures.append({**entry, "agent": default_reviewer, "error": str(error)})
+                    else:
+                        if login != bot_login:
                             desired.add(review_label_for(repo_name))
-            entry = {"repo": upstream, "number": pr["number"], "url": f"https://github.com/{upstream}/pull/{pr['number']}"}
             if code_review:
                 for agent in comment_reviewers:
                     try:
@@ -1117,24 +1126,29 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
             if not missing:
                 already_labeled.append(entry)
                 continue
-            run_gh([
-                "pr", "edit", str(pr["number"]), "--repo", upstream,
-                "--add-label", ",".join(missing),
-            ])
-            verified = json.loads(run_gh([
-                "pr", "view", str(pr["number"]), "--repo", upstream, "--json", "labels",
-            ]))
-            verified_names = {
-                item.get("name") for item in verified.get("labels", [])
-                if isinstance(item, dict) and isinstance(item.get("name"), str)
-            } if isinstance(verified, dict) else set()
-            if not set(missing) <= verified_names:
-                raise RuntimeError(f"PR label update was not verified for {upstream}#{pr['number']}")
+            try:
+                run_gh([
+                    "pr", "edit", str(pr["number"]), "--repo", upstream,
+                    "--add-label", ",".join(missing),
+                ])
+                verified = json.loads(run_gh([
+                    "pr", "view", str(pr["number"]), "--repo", upstream, "--json", "labels",
+                ]))
+                verified_names = {
+                    item.get("name") for item in verified.get("labels", [])
+                    if isinstance(item, dict) and isinstance(item.get("name"), str)
+                } if isinstance(verified, dict) else set()
+                if not set(missing) <= verified_names:
+                    raise RuntimeError(f"PR label update was not verified for {upstream}#{pr['number']}")
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+                label_failures.append({**entry, "labels": missing, "error": str(error)})
+                continue
             labeled.append({**entry, "added_labels": missing})
     return {
         "ticket_key": ticket_key,
         "labeled": labeled,
         "already_labeled": already_labeled,
+        "label_failures": label_failures,
         "reviews_requested": reviews_requested,
         "review_failures": review_failures,
         "repository_errors": repository_errors,

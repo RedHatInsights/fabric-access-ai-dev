@@ -350,10 +350,11 @@ state loss.
    During each coordinator cycle, run `label-review-prs` with the control and
    child ticket keys for in-scope direct children in **Code Review**, including
    human-owned tickets. Run this independently of plan approval. The action
-   checks live Jira and adds `dev-bot` to
-   matching open GitHub PRs for follow-up. It also adds `dev-bot-review` for
-   PRs opened by someone other than the GitHub bot and preserves the existing
-   review route for tickets handed to the implementation bot.
+   checks live Jira and adds `dev-bot` for follow-up on matching PRs with a
+   human author. It excludes GitHub bot authors, `platex-rehor-bot`, and the
+   account configured by `GH_USER_NAME` from that follow-up label. It also
+   adds `dev-bot-review` for PRs opened by someone other than the GitHub bot
+   and preserves the existing review route for tickets handed to the implementation bot.
    When Fullsend is an approved reviewer, the action posts `/fs-review`
    on matching PRs in Code Review and reports it in `reviews_requested`.
    When both reviewers are selected, it also applies `dev-bot-review` to
@@ -361,10 +362,10 @@ state loss.
    For previously handed-off tickets using the default reviewer,
    continue calling `label-review-prs` when a PR is open
    at another status. PR titles must include `[JIRA-KEY]` and repositories
-   must match the child ticket's confirmed placement. Report optional lookup failures from
-   `repository_errors` alongside results for repositories that were reached.
-   Report per-ticket label failures
-   and continue with other children. Human review and merge remain required.
+   must match the child ticket's confirmed placement. Report GitHub lookup
+   errors from `repository_errors` and failed label assignments from
+   `label_failures` with their affected PRs. Continue with other PRs and children.
+   Human review and merge remain required.
 6. After merge, confirm the implementation ticket's Jira state is complete,
    recompute the unblocked set, and notify newly unblocked human owners. Treat
    `Release Pending` as implementation complete when configured by the bot.
