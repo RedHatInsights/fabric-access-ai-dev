@@ -880,6 +880,10 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     }
 
     assert contract.validate_plan(plan, manifest) == []
+    rendered = contract.render_approval_sections(plan, manifest)
+    assert "## Proposed changes" in rendered
+    assert "Use the change IDs to select what to approve." in rendered
+    assert "**D1** `create` `P-1`" in rendered
     retained = {
         "id": "RHCLOUD-103",
         "action": "keep",

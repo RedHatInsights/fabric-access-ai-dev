@@ -16,7 +16,7 @@ The key contract is:
 - Handle a preflight `reset` result with the validated reset action and end
   that control's cycle so the earlier Jira snapshot stays out of Bot Memory.
 - Planner drafts and validates `plan.vN.yaml`; the human answers blocking
-  questions and approves all or selected diff IDs on the control ticket.
+  questions and approves all or selected proposed changes on the control ticket.
 - Coordinator actions apply only fully approved, current plan changes. Never
   dispatch while questions remain or the Jira snapshot differs from the plan.
 - If a prior planner document is missing, never rebuild the plan from old

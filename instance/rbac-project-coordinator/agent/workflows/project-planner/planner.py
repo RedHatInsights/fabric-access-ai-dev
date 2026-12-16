@@ -952,7 +952,7 @@ def publish(manifest_path: Path) -> dict:
     if plan_data.get("diff"):
         body += (
             "- After all blocking questions are resolved, approve all proposed changes with /coord plan approve all, "
-            "or approve selected diff IDs with /coord plan approve D1,D2.\n"
+            "or select changes by ID with /coord plan approve D1,D2.\n"
             "- The coordinator applies approved changes and dispatches unblocked agent tickets.\n"
         )
     elif not plan_data.get("questions"):

@@ -268,7 +268,7 @@ even if details or repository mapping are missing; mark uncertain readiness
 checks false, keep affected tickets human-routed, and link blocking questions.
 
 The published Jira message presents **Questions**, **Coverage matrix**, and
-**Diff** in that order. The task document is the durable structured plan; the
+**Proposed changes** in that order. The task document is the durable structured plan; the
 Jira comment is a readable summary with a request receipt only. A comment with
 unanswered questions is not executable. The coordinator applies
 `dev-bot-needs-info` to tickets named by open questions and removes it after a

@@ -668,9 +668,14 @@ def render_approval_sections(plan: dict, manifest: dict | None = None) -> str:
         ]
         status = criterion.get("status", "covered" if covering else "gap")
         lines.append(f"| `{criterion.get('id')}` — {criterion.get('text')} | {criterion.get('origin')} | {status} | {', '.join(covering) or 'None'} |")
-    lines += ["", "## Diff", ""]
+    lines += ["", "## Proposed changes", ""]
     diffs = plan.get("diff") or []
     if diffs:
+        lines += [
+            "The plan proposes Jira changes such as updating or creating tickets, "
+            "adding dependencies, and selecting agents. Use the change IDs to select what to approve.",
+            "",
+        ]
         for item in diffs:
             lines.append(f"- [ ] **{item.get('id')}** `{item.get('operation')}` `{item.get('ticket_id')}` — {item.get('summary')}")
     else:

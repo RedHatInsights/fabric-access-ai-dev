@@ -130,7 +130,7 @@ COMMAND_HELP_FOOTER = """---
 - /coord placement approve — apply the Coordinator's current child-ticket placement proposal and resume the original plan request.
 - /coord placement status — verify the child tickets' Teams and repo labels, show the shared agent catalog, and resume planning once every child is valid.
 - answer Q-1: <answer> — answer multiple Planner questions in one comment, one labeled answer per line. Then run /coord plan.
-- /coord plan approve all or /coord plan approve D1,D2 — approve the full planner diff or selected changes. Approvals accumulate against the current plan.
+- /coord plan approve all or /coord plan approve D1,D2 — approve all proposed changes or select them by ID. Approvals accumulate against the current plan.
 - /coord create plan, /coord create phase:01, or /coord create P-1,P-2 — create tickets from an applicable Coordinator proposal.
 
 **Jira · Status and triage**
@@ -612,7 +612,7 @@ def approved_diff_selection(control: dict, approval_comment_id: str, planner_pla
             chosen = {value.strip().upper() for value in selection.split(",")}
             unknown = chosen - diff_ids
             if unknown:
-                raise ValueError("Approval references unknown diff IDs: " + ", ".join(sorted(unknown)))
+                raise ValueError("Approval references unknown change IDs: " + ", ".join(sorted(unknown)))
             approvals.update(chosen)
     return approvals, diff_ids - approvals
 

@@ -34,7 +34,7 @@ DAG through repository Rehor bots or existing human owners.
 4. The planner reads selected repository context and declared documentation
    when available. It publishes an approval package even when context is
    incomplete, with **Questions**,
-   **Coverage matrix**, and **Diff**, in that order. The package contains the
+   **Coverage matrix**, and **Proposed changes**, in that order. The package contains the
    versioned YAML plan and its input snapshot.
 
 The planner uses one coverage-mapping mode. With no existing tickets, all
@@ -101,7 +101,7 @@ Post `/coord plan` as a separate comment to incorporate the answers.
 If a plan already considered an answer and left the question open, post a
 new answer comment for that question before requesting another plan.
 
-Once questions are resolved, approve the full diff or selected lines on the
+Once questions are resolved, approve all or selected proposed changes on the
 control ticket:
 
 ```text
@@ -110,7 +110,7 @@ control ticket:
 ```
 
 Approvals accumulate against the latest plan version. The writer waits until
-each diff line has approval, then applies the plan to Jira idempotently: it
+each proposed change has approval, then applies the plan to Jira idempotently: it
 creates proposed tickets, refines or splits existing tickets, removes approved
 out-of-scope tickets from the Epic without deleting them, writes Definition
 of Done and verification, adds `blocks` links, and sets routing labels. New
