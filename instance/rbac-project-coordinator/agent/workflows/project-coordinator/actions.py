@@ -486,15 +486,15 @@ def dispatch_jira_comment(
 
 
 def ensure_block_link(blocked_key: str, blocker_key: str) -> bool:
-    """Create and verify the Jira Blocks link, with the blocker on inwardIssue."""
+    """Create and verify a Blocks link from the prerequisite to its dependent."""
     current = get_issue(blocked_key)
     blockers, _ = linked_issues(current)
     if blocker_key in blockers or is_complete(current) or is_complete(get_issue(blocker_key)):
         return False
     call_write("jira_create_issue_link", {
         "link_type": "Blocks",
-        "inward_issue_key": blocked_key,
-        "outward_issue_key": blocker_key,
+        "inward_issue_key": blocker_key,
+        "outward_issue_key": blocked_key,
     })
     updated_blockers, _ = linked_issues(get_issue(blocked_key))
     if blocker_key not in updated_blockers:

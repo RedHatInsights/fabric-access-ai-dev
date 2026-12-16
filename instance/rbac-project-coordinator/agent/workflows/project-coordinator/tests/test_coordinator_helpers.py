@@ -280,7 +280,13 @@ def jira_store(monkeypatch, tmp_path):
         if name == "jira_create_issue_link":
             inward = args["inward_issue_key"]
             outward = args["outward_issue_key"]
-            store[inward]["fields"].setdefault("issuelinks", []).append(relates(outward))
+            link_type = {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"}
+            store[inward]["fields"].setdefault("issuelinks", []).append({
+                "type": link_type, "outwardIssue": {"key": outward},
+            })
+            store[outward]["fields"].setdefault("issuelinks", []).append({
+                "type": link_type, "inwardIssue": {"key": inward},
+            })
             return {"success": True}
         if name == "jira_create_issue":
             additional = json.loads(args["additional_fields"])
@@ -564,6 +570,33 @@ def test_handoff_recognizes_unassigned_placeholder_without_sprint(jira_store):
     assert result["ticket_key"] == "RHCLOUD-102"
     assert child["fields"]["assignee"] == {"displayName": "Unassigned"}
     assert any(name == "jira_update_issue" for name, _ in writes)
+
+
+def test_approved_plan_adds_block_from_prerequisite_to_dependent(jira_store):
+    store, writes = jira_store
+    control, prerequisite = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    dependent = issue("RHCLOUD-103")
+    store[dependent["key"]] = dependent
+    control["fields"]["labels"] = [CONFIG[0], "dev-bot-coordinator:needs-plan", "repo:rbac-config"]
+    control["fields"]["comment"]["comments"] = []
+    add_planner_comment(control, [prerequisite, dependent], {
+        prerequisite["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+        dependent["key"]: {"phase": "phase:02", "repository": "rbac-config"},
+    })
+    control["fields"]["comment"]["comments"].append({
+        "id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all",
+    })
+
+    result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+
+    assert result["dependency_links_created"] == [{"blocker": prerequisite["key"], "blocked": dependent["key"]}]
+    assert result["handed_off"] == [prerequisite["key"]]
+    assert coordinator.linked_issues(dependent)[0] == {prerequisite["key"]}
+    assert coordinator.linked_issues(prerequisite)[0] == set()
+    assert actions.ensure_block_link(dependent["key"], prerequisite["key"]) is False
+    assert [args for tool, args in writes if tool == "jira_create_issue_link"] == [{
+        "link_type": "Blocks", "inward_issue_key": prerequisite["key"], "outward_issue_key": dependent["key"],
+    }]
 
 
 def test_approved_setup_labels_and_starts_implementation_without_issue_links(jira_store, monkeypatch):
