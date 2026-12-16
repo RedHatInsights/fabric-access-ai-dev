@@ -1648,14 +1648,14 @@ def test_coord_status_posts_steps_current_phases_and_ticket_lists(jira_store, mo
         "| Step | Phase | Tickets |",
         "| **Jira ticket placement · Done** | — | — |",
         "| Plan draft | — | — |",
-        "| **Triage (partial) · Active** | — | RHCLOUD-106 |",
-        "| **Implementation · Done** | phase:01 | RHCLOUD-104 |",
-        "| **Implementation · Active** | phase:02 | RHCLOUD-102 |",
-        "| Implementation | phase:03 | RHCLOUD-106 |",
-        "| **Review · Done** | phase:01 | RHCLOUD-104 |",
-        "| **Review · Active** | phase:02 | RHCLOUD-103 |",
-        "| Release pending | phase:01 (complete) | RHCLOUD-104 |",
-        "| Release pending | phase:02 | RHCLOUD-105 |",
+        "| **Triage (partial) · Active** | — | RHCLOUD-106 (New) |",
+        "| **Implementation · Done** | phase:01 | RHCLOUD-104 (Release Pending) |",
+        "| **Implementation · Active** | phase:02 | RHCLOUD-102 (In Progress) |",
+        "| Implementation | phase:03 | RHCLOUD-106 (New) |",
+        "| **Review · Done** | phase:01 | RHCLOUD-104 (Release Pending) |",
+        "| **Review · Active** | phase:02 | RHCLOUD-103 (Code Review) |",
+        "| Release pending | phase:01 (complete) | RHCLOUD-104 (Release Pending) |",
+        "| Release pending | phase:02 | RHCLOUD-105 (Release Pending) |",
     ):
         assert row in reply
     assert actions.dispatch(request)["commented"] is False
@@ -1676,7 +1676,7 @@ def test_coord_status_marks_placement_then_draft(jira_store, monkeypatch):
         if comment_id == "501":
             child["fields"]["labels"] = ["repo:rbac-config"]
     first, second = [args["comment"] for name, args in writes if name == "jira_add_comment"]
-    assert "| **Jira ticket placement · Active** | — | RHCLOUD-102 |" in first
+    assert "| **Jira ticket placement · Active** | — | RHCLOUD-102 (New) |" in first
     assert "| **Jira ticket placement · Done** | — | — |" in second
     assert "| **Plan draft · Active** | — | — |" in second
 

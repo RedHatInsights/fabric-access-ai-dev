@@ -94,6 +94,7 @@ def project_status_table(
     release_done: bool,
 ) -> str:
     rows = ["| Step | Phase | Tickets |", "| --- | --- | --- |"]
+    jira_statuses = {ticket["key"]: table_cell(ticket["status"]) for ticket in assessment["tickets"]}
 
     def add_row(step, phase="", keys=(), *, active=False, done=False):
         name = step
@@ -101,7 +102,8 @@ def project_status_table(
             name = f"**{step} · Done**"
         elif active:
             name = f"**{step} · Active**"
-        tickets = ", ".join(sorted(keys, key=lambda key: ticket_key_order({"key": key})))
+        ordered_keys = sorted(keys, key=lambda key: ticket_key_order({"key": key}))
+        tickets = ", ".join(f"{key} ({jira_statuses.get(key) or 'Unknown status'})" for key in ordered_keys)
         rows.append(f"| {name} | {phase or '—'} | {tickets or '—'} |")
 
     add_row(
