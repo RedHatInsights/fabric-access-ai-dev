@@ -503,9 +503,11 @@ tokens to that agent's prompt.
    such as correctness, security, API contracts, performance, or database
    behavior. Up to four passes run concurrently; the runner waits for each
    batch and records the result under its dimension. Each result is JSON with
-   a dimension name, `pass`/`warn`/`fail`, summary, and findings. Findings need
+   a dimension name, `pass`/`warn`/`fail`, summary, findings, and the keys of
+   supported issues already covered by participant comments. Findings need
    confidence of at least `0.7`, an impact, and a source location. A failed
-   worker is recorded as failed; the bot does not silently switch models.
+   worker is recorded as failed; the bot does not silently switch models or
+   publish a review with incomplete dimensions.
 4. **Combine overlapping findings.** The runner passes results to
    `merge_review_results.py`. It groups reports from different dimensions
    when every pair meets the title similarity threshold or refers to the same
@@ -521,7 +523,12 @@ tokens to that agent's prompt.
    uses an empty verdicts file. Then
    `review_evidence.py` requires a verdict for every finding, checks that its
    location is in the PR diff, and checks every evidence reference against the
-   SHAs and files in `manifest.json`. Unsupported reports are excluded. The
+   SHAs and files in `manifest.json`. It also requires each suppressed duplicate
+   to be linked to an open ledger entry for the current source comment. Other
+   reviewers' comments captured after the preflight watermark are assessed in
+   the full review; their author and timestamp do not make them informational.
+   Comments arriving after the context snapshot require a later cycle, and bot
+   comments alone do not trigger one. Unsupported reports are excluded. The
    missing-context detector separately writes material questions; it does not
    turn an unanswered question or an impact candidate into a defect.
 6. **Carry prior findings forward.** On later passes, the previous ledger's

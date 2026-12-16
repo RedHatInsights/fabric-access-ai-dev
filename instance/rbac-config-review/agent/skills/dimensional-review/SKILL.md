@@ -26,6 +26,13 @@ and record it under the name of the dispatched dimension before starting the
 next batch. Use the plan's model assignment. Report missing guides,
 unavailable workers, and malformed results as failed passes.
 
+Every pass must return `duplicate_comment_keys`, an array of exact
+`manifest.participant_comments` keys for supported issues it would otherwise
+report but that are already covered by those comments. Use an empty array when
+none overlap. Do not silently omit an issue because a comment exists. The
+workflow independently assesses those comments and the evidence gate requires
+each suppressed issue's current source comment to be tracked as open.
+
 ## Merge
 
 Write the successful raw worker results to `dimension-results.json` as an
@@ -40,10 +47,10 @@ python3 "<review-workflow-dir>/merge_review_results.py" \
   --output <merged-results.json>
 ```
 
-Use the merged file's `completed_dimensions`, `failed_dimensions`, and
-`findings`. Record pass failures in task state. If no dimension completed,
-stop before publication. For custom formatting retain each formatting
-pass's original JSON and require every formatting pass to complete.
+Use the merged file's `completed_dimensions`, `failed_dimensions`, `findings`,
+and `duplicate_comment_keys`. Record pass failures in task state. Stop before
+publication if any planned pass failed. For custom formatting retain each
+formatting pass's original JSON and require every formatting pass to complete.
 
 The script uses the catalog's title similarity and consensus thresholds.
 Nearby lines can corroborate similar evidence but never merge two claims by
