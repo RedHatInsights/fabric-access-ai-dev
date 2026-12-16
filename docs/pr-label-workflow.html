@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>PR Label vs Jira Sprint Workflow</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/black.css">
+  <style>
+    :root {
+      --accent: #42affa; --ok-green: #2ecc71; --err-red: #e74c3c;
+      --warn-yellow: #f1c40f; --text-light: #ecf0f1; --text-dim: #95a5a6;
+      --human-color: #e67e22; --bot-color: #42affa;
+    }
+    .reveal { font-size: 26px; }
+    .reveal h2 { font-size: 1.4em; margin-bottom: 0.2em; color: #fff; }
+    .reveal h3 { font-size: 1.0em; color: var(--accent); margin-bottom: 0.1em; }
+    .reveal .small { font-size: 0.68em; color: var(--text-dim); }
+    .reveal code { background: rgba(255,255,255,0.12); padding: 2px 7px; border-radius: 4px; font-size: 0.84em; }
+    svg text { font-family: 'Courier New', monospace; }
+    .step-label {
+      font-size: 14px; padding: 4px 16px; border-radius: 6px;
+      display: inline-block; margin-top: 4px; color: #fff;
+      background: rgba(66,175,250,0.1); border: 1px solid var(--accent); min-height: 26px;
+    }
+    .legend { display: flex; gap: 24px; justify-content: center; margin-top: 4px; font-size: 0.72em; }
+    .legend-item { display: flex; align-items: center; gap: 6px; }
+    .legend-dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; display: inline-block; }
+    .human-dot { color: var(--human-color); background: rgba(230,126,34,0.25); }
+    .bot-dot   { color: var(--bot-color);   background: rgba(66,175,250,0.25); }
+    .shared-dot{ color: var(--ok-green);    background: rgba(46,204,113,0.25); }
+    /* solve-slide bullets */
+    .solve-list { list-style: none; margin: 20px auto; max-width: 820px; padding: 0; }
+    .solve-list li {
+      display: flex; align-items: flex-start; gap: 14px;
+      background: rgba(255,255,255,0.05); border-radius: 10px;
+      padding: 14px 20px; margin-bottom: 10px;
+      border-left: 4px solid var(--accent);
+      font-size: 0.82em; line-height: 1.5;
+    }
+    .solve-list li .icon { font-size: 1.6em; flex-shrink: 0; margin-top: 2px; }
+    .solve-list li strong { color: #fff; display: block; margin-bottom: 2px; }
+    .solve-list li span { color: #bbb; }
+  </style>
+</head>
+<body>
+<div class="reveal">
+<div class="slides">
+
+  <!-- Slide 0: Title -->
+  <section>
+    <h2>PR Label vs Jira Sprint Workflow</h2>
+    <p style="color:#95a5a6; font-size:0.85em;">Two bot instances — same framework, different work source</p>
+    <br>
+    <div class="legend">
+      <div class="legend-item"><span class="legend-dot human-dot"></span><span style="color:#e67e22;">Human action</span></div>
+      <div class="legend-item"><span class="legend-dot bot-dot"></span><span style="color:#42affa;">Bot action</span></div>
+      <div class="legend-item"><span class="legend-dot shared-dot"></span><span style="color:#2ecc71;">Artifact / result</span></div>
+    </div>
+    <br><p class="small">Press → to advance</p>
+  </section>
+
+  <!-- Slide 1: Jira Sprint -->
+  <section>
+    <h3>Jira Sprint Cycle &nbsp;·&nbsp; <code>rbac-config</code></h3>
+    <div class="legend" style="margin-bottom:4px;">
+      <div class="legend-item"><span class="legend-dot human-dot"></span><span style="color:#e67e22; font-size:0.85em;">Human</span></div>
+      <div class="legend-item"><span class="legend-dot bot-dot"></span><span style="color:#42affa; font-size:0.85em;">Bot</span></div>
+      <div class="legend-item"><span class="legend-dot shared-dot"></span><span style="color:#2ecc71; font-size:0.85em;">Artifact</span></div>
+    </div>
+    <div id="jira-diagram"></div>
+    <div id="jira-step" class="step-label" style="visibility:hidden;"></div>
+    <div class="fragment" data-fragment-index="0" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="1" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="2" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="3" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="4" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="5" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="6" style="display:none;"></div>
+  </section>
+
+  <!-- Slide 2: Manual -->
+  <section>
+    <h3>Manual Human-Only PR &nbsp;·&nbsp; baseline (no bot)</h3>
+    <div class="legend" style="margin-bottom:4px;">
+      <div class="legend-item"><span class="legend-dot human-dot"></span><span style="color:#e67e22; font-size:0.85em;">Every step is Human</span></div>
+    </div>
+    <div id="manual-diagram"></div>
+    <div id="manual-step" class="step-label" style="visibility:hidden;"></div>
+    <div class="fragment" data-fragment-index="0" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="1" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="2" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="3" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="4" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="5" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="6" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="7" style="display:none;"></div>
+  </section>
+
+  <!-- Slide 3: PR Label -->
+  <section>
+    <h3>PR Label Cycle &nbsp;·&nbsp; <code>rbac-config-pr-label</code></h3>
+    <div class="legend" style="margin-bottom:4px;">
+      <div class="legend-item"><span class="legend-dot human-dot"></span><span style="color:#e67e22; font-size:0.85em;">Human</span></div>
+      <div class="legend-item"><span class="legend-dot bot-dot"></span><span style="color:#42affa; font-size:0.85em;">Bot</span></div>
+      <div class="legend-item"><span class="legend-dot shared-dot"></span><span style="color:#2ecc71; font-size:0.85em;">Artifact</span></div>
+    </div>
+    <div id="prlabel-diagram"></div>
+    <div id="prlabel-step" class="step-label" style="visibility:hidden;"></div>
+    <div class="fragment" data-fragment-index="0" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="1" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="2" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="3" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="4" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="5" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="6" style="display:none;"></div>
+    <div class="fragment" data-fragment-index="7" style="display:none;"></div>
+  </section>
+
+  <!-- Slide 4: What it can solve (bullet list) -->
+  <section>
+    <h3>What the Bot Can Solve For You</h3>
+    <ul class="solve-list">
+      <li class="fragment">
+        <span class="icon">💬</span>
+        <div>
+          <strong>Addresses Review Comments</strong>
+          <span>Reads human reviewer comments + coderabbit / sourcery-ai suggestions. Commits targeted fixes and replies on each thread.</span>
+        </div>
+      </li>
+      <li class="fragment">
+        <span class="icon">🎫</span>
+        <div>
+          <strong>Creates Jira Ticket if Missing</strong>
+          <span>Checks PR title for <code>[PROJECT-1234]</code>. If absent: creates a Jira task, updates the PR title, and assigns the PR author.</span>
+        </div>
+      </li>
+      <li class="fragment">
+        <span class="icon">🔀</span>
+        <div>
+          <strong>Rebases on Default Branch</strong>
+          <span>Detects when the PR branch is behind <code>origin/main</code>. Runs <code>git rebase</code> and pushes the result.</span>
+        </div>
+      </li>
+      <li class="fragment">
+        <span class="icon">⚔️</span>
+        <div>
+          <strong>Fixes Merge Conflicts</strong>
+          <span>Identifies and resolves conflicting files after rebase, commits the resolution, pushes back onto the author's branch.</span>
+        </div>
+      </li>
+    </ul>
+  </section>
+
+</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+<script>
+Reveal.initialize({ hash: true, transition: 'slide', controls: true, progress: true });
+
+var C = {
+  human: '#e67e22', bot: '#42affa', art: '#2ecc71',
+  jira: '#0052cc',  dim: '#95a5a6', red: '#e74c3c', yellow: '#f1c40f',
+};
+
+function makeSvg(sel, w, h) {
+  return d3.select(sel).append('svg')
+    .attr('viewBox','0 0 '+w+' '+h).attr('width','100%').attr('height',h);
+}
+function mkr(svg, id, color) {
+  svg.append('defs').append('marker')
+    .attr('id',id).attr('viewBox','0 0 10 6').attr('refX',10).attr('refY',3)
+    .attr('markerWidth',10).attr('markerHeight',6).attr('orient','auto')
+    .append('path').attr('d','M0,0 L10,3 L0,6 Z').attr('fill',color);
+}
+function box(g, x, y, w, h, label, icon, color, sub, role) {
+  var gr = g.append('g').attr('transform','translate('+x+','+y+')');
+  if (role) {
+    var bc = role==='HUMAN' ? C.human : (role==='BOT' ? C.bot : C.art);
+    var bw = role.length*7+16;
+    gr.append('rect').attr('x',w/2-bw/2).attr('y',-20).attr('width',bw).attr('height',17).attr('rx',8).attr('fill',bc);
+    gr.append('text').attr('x',w/2).attr('y',-7).attr('text-anchor','middle')
+      .attr('fill','#fff').attr('font-size','10px').attr('font-weight','bold').text(role);
+  }
+  gr.append('rect').attr('width',w).attr('height',h).attr('rx',9)
+    .attr('fill','rgba(255,255,255,0.05)').attr('stroke',color).attr('stroke-width',2);
+  if (icon) {
+    gr.append('text').attr('x',w/2).attr('y',h/2-9)
+      .attr('text-anchor','middle').attr('font-size','21px').text(icon);
+  }
+  var ly = icon ? h/2+12 : h/2+5;
+  gr.append('text').attr('x',w/2).attr('y',ly).attr('text-anchor','middle')
+    .attr('fill',color).attr('font-size','13px').attr('font-weight','bold').text(label);
+  if (sub) {
+    gr.append('text').attr('x',w/2).attr('y',ly+15).attr('text-anchor','middle')
+      .attr('fill',C.dim).attr('font-size','11px').text(sub);
+  }
+  return gr;
+}
+function arw(g, x1,y1,x2,y2, color, mid, lbl) {
+  var dx=x2-x1,dy=y2-y1,len=Math.sqrt(dx*dx+dy*dy);
+  g.append('line').attr('x1',x1).attr('y1',y1).attr('x2',x2-dx/len*4).attr('y2',y2-dy/len*4)
+    .attr('stroke',color).attr('stroke-width',2).attr('marker-end','url(#'+mid+')');
+  if (lbl) {
+    g.append('text').attr('x',(x1+x2)/2).attr('y',(y1+y2)/2-9)
+      .attr('text-anchor','middle').attr('fill','#c0c0c0').attr('font-size','12px').text(lbl);
+  }
+}
+// Prominent glowing feedback-loop arc with badge label
+function loopArc(g, x1,y1, x2,y2, cx,cy, color, mid, label) {
+  var path = 'M '+x1+','+y1+' Q '+cx+','+cy+' '+x2+','+y2;
+  // glow
+  g.append('path').attr('d',path).attr('fill','none')
+    .attr('stroke',color).attr('stroke-width',9).attr('opacity',0.2);
+  // arc
+  g.append('path').attr('d',path).attr('fill','none')
+    .attr('stroke',color).attr('stroke-width',3).attr('marker-end','url(#'+mid+')');
+  // badge
+  var lx = cx;
+  var ly = cy + (cy < y1 ? -10 : 10);
+  var lw = label.length*6.8+22;
+  g.append('rect').attr('x',lx-lw/2).attr('y',ly-17).attr('width',lw).attr('height',22).attr('rx',7)
+    .attr('fill','rgba(0,0,0,0.75)').attr('stroke',color).attr('stroke-width',1.8);
+  g.append('text').attr('x',lx).attr('y',ly-2).attr('text-anchor','middle')
+    .attr('fill',color).attr('font-size','12px').attr('font-weight','bold').text(label);
+}
+function botPanel(g, x,y,w,h, title, lines) {
+  g.append('rect').attr('x',x).attr('y',y).attr('width',w).attr('height',h).attr('rx',7)
+    .attr('fill','rgba(66,175,250,0.1)').attr('stroke',C.bot).attr('stroke-width',1.5);
+  g.append('text').attr('x',x+w/2).attr('y',y+17).attr('text-anchor','middle')
+    .attr('fill',C.bot).attr('font-size','13px').attr('font-weight','bold').text('🤖 '+title);
+  lines.forEach(function(l,i) {
+    g.append('text').attr('x',x+8).attr('y',y+33+i*15)
+      .attr('fill','#ccc').attr('font-size','11px').text('· '+l);
+  });
+}
+function stpGrp(svg) { return svg.append('g').style('opacity',0); }
+function wireFragments(SI, grps, msgs, lblSel) {
+  var lbl = d3.select(lblSel);
+  Reveal.on('fragmentshown', function(e) {
+    if (Reveal.getIndices().h !== SI) return;
+    var i = parseInt(e.fragment.dataset.fragmentIndex);
+    if (grps[i]) grps[i].transition().duration(400).style('opacity',1);
+    lbl.style('visibility','visible').text(msgs[i]);
+  });
+  Reveal.on('fragmenthidden', function(e) {
+    if (Reveal.getIndices().h !== SI) return;
+    var i = parseInt(e.fragment.dataset.fragmentIndex);
+    if (grps[i]) grps[i].transition().duration(300).style('opacity',0);
+    if (i===0) lbl.style('visibility','hidden');
+    else lbl.text(msgs[i-1]);
+  });
+}
+
+// ════════════════════════════════════════════════════════════════
+// Slide 1: Jira Sprint Cycle
+// ════════════════════════════════════════════════════════════════
+(function() {
+  var svg = makeSvg('#jira-diagram', 960, 275);
+  mkr(svg,'mj-h',C.human); mkr(svg,'mj-b',C.bot);
+  mkr(svg,'mj-a',C.art);   mkr(svg,'mj-y',C.yellow); mkr(svg,'mj-r',C.red);
+  var BW=128, BH=70, BY=110;
+  var g = svg.append('g');
+
+  box(g,  10,BY,BW,BH,'Jira Ticket', '🎫',C.jira,  'BOT_LABEL',    'HUMAN');
+  box(g, 165,BY,BW,BH,'Preflight',   '🔍',C.bot,   'jira-sprint.py','BOT');
+  box(g, 320,BY,BW,BH,'Bot Agent',   '🤖',C.bot,   'picks ticket', 'BOT');
+  box(g, 475,BY,BW,BH,'bot/KEY',     '🌿',C.art,   'new branch',   'BOT');
+  box(g, 630,BY,BW,BH,'GitHub PR',   '📝',C.art,   'bot opens PR', 'BOT');
+  box(g, 785,BY,BW,BH,'Review / CI', '👤',C.human, 'human reviews','HUMAN');
+
+  var s0=stpGrp(svg); arw(s0,138,145,165,145,C.bot,'mj-b','polls Jira');
+  var s1=stpGrp(svg); arw(s1,293,145,320,145,C.bot,'mj-b','sprint tickets');
+  var s2=stpGrp(svg); arw(s2,448,145,475,145,C.art,'mj-a','checkout -b');
+  var s3=stpGrp(svg); arw(s3,603,145,630,145,C.art,'mj-a','push + PR');
+  var s4=stpGrp(svg); arw(s4,758,145,785,145,C.human,'mj-h','reviews');
+
+  // Prominent bot loop: addresses comments + fixes CI
+  var s5=stpGrp(svg);
+  loopArc(s5, 758,113, 630,113, 694,52, C.red,'mj-r','🤖 addresses comments + fixes CI');
+
+  var s6=stpGrp(svg);
+  s6.append('path').attr('d','M 785,180 Q 398,255 138,180').attr('fill','none')
+    .attr('stroke',C.yellow).attr('stroke-width',2).attr('marker-end','url(#mj-y)');
+  s6.append('text').attr('x',460).attr('y',263).attr('text-anchor','middle')
+    .attr('fill',C.yellow).attr('font-size','12px').text('/wrap-up → Jira "Release Pending"');
+
+  wireFragments(1,[s0,s1,s2,s3,s4,s5,s6],[
+    '① HUMAN creates Jira ticket tagged BOT_LABEL — BOT Preflight polls it',
+    '② BOT picks first sprint ticket, assigns itself → "In Progress"',
+    '③ BOT creates new bot/RHCLOUD-123 branch, implements, pushes commits',
+    '④ BOT opens a new GitHub PR via API',
+    '⑤ HUMAN reviews the PR',
+    '⑥ BOT addresses comments (human + coderabbit) and fixes CI — repeats until approved',
+    '⑦ HUMAN merges — BOT /wrap-up transitions Jira to "Release Pending"',
+  ],'#jira-step');
+})();
+
+// ════════════════════════════════════════════════════════════════
+// Slide 2: Manual Human-Only PR
+// ════════════════════════════════════════════════════════════════
+(function() {
+  var svg = makeSvg('#manual-diagram', 960, 285);
+  mkr(svg,'mm-h',C.human); mkr(svg,'mm-j',C.jira); mkr(svg,'mm-r',C.red);
+  var BW=118, BH=68, BY=105;
+  var g = svg.append('g');
+
+  box(g,   5,BY,BW,BH,'Jira',        '🎫',C.jira, 'create ticket','HUMAN');
+  box(g, 140,BY,BW,BH,'Local Branch','🌿',C.human,'feature/my-fix','HUMAN');
+  box(g, 275,BY,BW,BH,'Implement',   '💻',C.human,'write code',   'HUMAN');
+  box(g, 410,BY,BW,BH,'Push + PR',   '📝',C.human,'gh pr create', 'HUMAN');
+  box(g, 545,BY,BW,BH,'Review / CI', '👤',C.human,'peer reviews', 'HUMAN');
+  box(g, 680,BY,BW,BH,'Merge',       '✅',C.human,'merge PR',     'HUMAN');
+  box(g, 815,BY,BW,BH,'Jira Update', '🎫',C.jira, 'manual',       'HUMAN');
+
+  g.append('rect').attr('x',0).attr('y',182).attr('width',960).attr('height',18)
+    .attr('fill','rgba(230,126,34,0.07)');
+  g.append('text').attr('x',480).attr('y',194).attr('text-anchor','middle')
+    .attr('fill','rgba(230,126,34,0.5)').attr('font-size','11px').attr('font-weight','bold')
+    .attr('letter-spacing','2').text('ALL STEPS DONE MANUALLY BY THE HUMAN');
+
+  var s0=stpGrp(svg);
+  s0.append('rect').attr('x',6).attr('y',BY+1).attr('width',BW-2).attr('height',BH-2).attr('rx',9)
+    .attr('fill','none').attr('stroke',C.jira).attr('stroke-width',3).style('opacity',0.8);
+  s0.append('text').attr('x',64).attr('y',BY+BH+16).attr('text-anchor','middle')
+    .attr('fill',C.jira).attr('font-size','12px').text('human creates ticket in Jira UI');
+
+  var s1=stpGrp(svg); arw(s1,123,139,140,139,C.human,'mm-h','picks');
+  var s2=stpGrp(svg); arw(s2,258,139,275,139,C.human,'mm-h','creates branch');
+  var s3=stpGrp(svg); arw(s3,393,139,410,139,C.human,'mm-h','writes code');
+  var s4=stpGrp(svg); arw(s4,528,139,545,139,C.human,'mm-h','submits PR');
+  var s5=stpGrp(svg); arw(s5,663,139,680,139,C.human,'mm-h','reviews');
+
+  // Prominent human loop: addresses comments manually
+  var s6=stpGrp(svg);
+  loopArc(s6, 663,108, 528,108, 595,52, C.red,'mm-r','👤 addresses comments manually');
+
+  var s7=stpGrp(svg);
+  arw(s7,798,139,815,139,C.human,'mm-h','merges');
+  s7.append('path').attr('d','M 815,173 Q 410,255 123,173').attr('fill','none')
+    .attr('stroke',C.jira).attr('stroke-width',2).attr('marker-end','url(#mm-j)');
+  s7.append('text').attr('x',460).attr('y',268).attr('text-anchor','middle')
+    .attr('fill',C.jira).attr('font-size','12px')
+    .text('HUMAN manually transitions Jira → "Release Pending"');
+
+  wireFragments(2,[s0,s1,s2,s3,s4,s5,s6,s7],[
+    '① HUMAN creates the Jira ticket manually in the Jira UI',
+    '② HUMAN picks ticket → "In Progress"',
+    '③ HUMAN creates a feature branch: git checkout -b feature/...',
+    '④ HUMAN writes, tests, and commits all the code',
+    '⑤ HUMAN pushes and opens the PR: gh pr create',
+    '⑥ HUMAN reads review comments and CI failures',
+    '⑦ HUMAN manually addresses all comments, rebases, fixes conflicts, pushes',
+    '⑧ HUMAN merges, then manually transitions Jira → "Release Pending"',
+  ],'#manual-step');
+})();
+
+// ════════════════════════════════════════════════════════════════
+// Slide 3: PR Label Cycle  — mirrors Manual layout + bot additions
+// ════════════════════════════════════════════════════════════════
+(function() {
+  var svg = makeSvg('#prlabel-diagram', 960, 285);
+  mkr(svg,'mp-h',C.human); mkr(svg,'mp-b',C.bot);
+  mkr(svg,'mp-j',C.jira);  mkr(svg,'mp-r',C.red);
+  var BW=118, BH=68, BY=105;
+  var g = svg.append('g');
+
+  // Same 7-box layout as Manual — bot takes over implementation steps
+  box(g,   5,BY,BW,BH,'Human PR',   '👤',C.human,'opens + labels','HUMAN');
+  box(g, 140,BY,BW,BH,'Preflight',  '🔍',C.bot,  'scans repos',  'BOT');
+  box(g, 275,BY,BW,BH,'Implement',  '💻',C.bot,  'on PR branch',  'BOT');
+  box(g, 410,BY,BW,BH,'Push',       '🚀',C.bot,  'same PR branch','BOT');
+  box(g, 545,BY,BW,BH,'Review / CI','👤',C.human, 'human reviews','HUMAN');
+  box(g, 680,BY,BW,BH,'Merge',      '✅',C.human, 'merge PR',    'HUMAN');
+  box(g, 815,BY,BW,BH,'Jira Update','🎫',C.jira,  'auto · BOT',  'BOT');
+
+  // Static: "NOT bot/KEY branch" note under Push box
+  g.append('rect').attr('x',402).attr('y',BY+BH+3).attr('width',134).attr('height',17).attr('rx',4)
+    .attr('fill','rgba(231,76,60,0.15)').attr('stroke',C.red).attr('stroke-width',1);
+  g.append('text').attr('x',469).attr('y',BY+BH+14).attr('text-anchor','middle')
+    .attr('fill',C.red).attr('font-size','10px').attr('font-weight','bold').text('NOT bot/KEY branch');
+
+  // Highlight band: bot addition marker under Jira Update
+  g.append('rect').attr('x',807).attr('y',BY+BH+3).attr('width',134).attr('height',17).attr('rx',4)
+    .attr('fill','rgba(66,175,250,0.15)').attr('stroke',C.bot).attr('stroke-width',1);
+  g.append('text').attr('x',874).attr('y',BY+BH+14).attr('text-anchor','middle')
+    .attr('fill',C.bot).attr('font-size','10px').attr('font-weight','bold').text('bot addition ①');
+
+  // Step groups — identical coords to Manual slide
+  var s0=stpGrp(svg);
+  s0.append('rect').attr('x',6).attr('y',BY+1).attr('width',BW-2).attr('height',BH-2).attr('rx',9)
+    .attr('fill','none').attr('stroke',C.human).attr('stroke-width',3).style('opacity',0.7);
+  s0.append('text').attr('x',64).attr('y',BY+BH+16).attr('text-anchor','middle')
+    .attr('fill',C.human).attr('font-size','12px').text('add label: dev-bot');
+
+  var s1=stpGrp(svg); arw(s1,123,139,140,139,C.bot,'mp-b','scans');
+  var s2=stpGrp(svg); arw(s2,258,139,275,139,C.bot,'mp-b','claims PR');
+  var s3=stpGrp(svg); arw(s3,393,139,410,139,C.bot,'mp-b','codes');
+  var s4=stpGrp(svg); arw(s4,528,139,545,139,C.human,'mp-h','submits');
+  var s5=stpGrp(svg); arw(s5,663,139,680,139,C.human,'mp-h','reviews');
+
+  // BOT addition ②: addresses comments arc — same coords as Manual, bot-colored
+  var s6=stpGrp(svg);
+  loopArc(s6, 663,108, 528,108, 595,52, C.red,'mp-r','🤖 addresses comments · rebases · fix conflicts');
+  s6.append('rect').attr('x',533).attr('y',BY+BH+22).attr('width',124).attr('height',17).attr('rx',4)
+    .attr('fill','rgba(231,76,60,0.15)').attr('stroke',C.red).attr('stroke-width',1);
+  s6.append('text').attr('x',595).attr('y',BY+BH+33).attr('text-anchor','middle')
+    .attr('fill',C.red).attr('font-size','10px').attr('font-weight','bold').text('bot addition ②');
+
+  var s7=stpGrp(svg);
+  arw(s7,798,139,815,139,C.human,'mp-h','merges');
+  s7.append('path').attr('d','M 815,173 Q 410,255 123,173').attr('fill','none')
+    .attr('stroke',C.jira).attr('stroke-width',2).attr('marker-end','url(#mp-j)');
+  s7.append('text').attr('x',460).attr('y',268).attr('text-anchor','middle')
+    .attr('fill',C.jira).attr('font-size','12px')
+    .text('BOT auto-transitions Jira → "Release Pending"');
+
+  wireFragments(3,[s0,s1,s2,s3,s4,s5,s6,s7],[
+    '① HUMAN opens a PR on their branch and adds the dev-bot label',
+    '② BOT Preflight scans repos: gh pr list --label dev-bot',
+    '③ BOT claims and implements on the existing PR branch — never bot/KEY',
+    '④ BOT pushes: git push origin HEAD onto the author\'s own branch',
+    '⑤ HUMAN reviews and leaves comments',
+    '⑥ HUMAN reads reviewer feedback and CI output',
+    '⑦ BOT addition ②: addresses comments (human + coderabbit), rebases, fixes conflicts',
+    '⑧ HUMAN merges → BOT addition ①: auto-transitions Jira to "Release Pending"',
+  ],'#prlabel-step');
+})();
+</script>
+</body>
+</html>

@@ -250,7 +250,7 @@ def test_planner_rejects_control_team_different_from_catalog(planner, jira, monk
     with pytest.raises(ValueError, match="differs from the bot catalog"):
         planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
 
-@pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted", "human-only", "closed"])
+@pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted", "human-only", "closed", "placed"])
 def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tmp_path, repository_form):
     store, _ = jira
     repository = "insights-rbac" if repository_form == "fullsend" else "rbac-config"
@@ -276,10 +276,23 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
             "control": control["key"], "parent": "RHCLOUD-100", "request": "504",
             "command": "506", "accepted": True, "before": {}, "rows": {},
         }, None)
+    if repository_form == "placed":
+        store["RHCLOUD-102"]["fields"]["labels"] = [f"repo:{repository}"]
+        monkeypatch.setattr(planner.placement, "enabled", lambda: True)
+        monkeypatch.setattr(planner.placement, "require_accepted", lambda *_args: None)
     monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
     builder = importlib.import_module("build_planner_context")
     monkeypatch.setattr(builder, "update_related_repo", lambda url, destination: "deadbeef")
     monkeypatch.setattr(builder, "fetch_doc", lambda url: ("Related documentation text.", "https://example.com/doc"))
+    if repository_form == "placed":
+        def reject_clone(_url, _destination):
+            raise builder.ContextError("git clone failed: could not read Username for 'http://runtime-proxy:8447'")
+
+        def reject_doc(_url):
+            raise builder.ContextError("gh: Bad credentials (HTTP 401)")
+
+        monkeypatch.setattr(builder, "update_related_repo", reject_clone)
+        monkeypatch.setattr(builder, "fetch_doc", reject_doc)
 
     def load_jira_document(key):
         raise AssertionError("no Jira document should be loaded for this request")
@@ -344,9 +357,10 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         plan["diff"] = []
     manifest_path.with_name("plan.v1.yaml").write_text(json.dumps(plan))
     review_path = manifest_path.with_name("repository-review.yaml")
-    review_path.write_text(json.dumps({
-        "tickets": [{"ticket_id": "RHCLOUD-102", "repository": repository, "reason": "Publication mapping"}],
-    }))
+    if not manifest.get("placement_required"):
+        review_path.write_text(json.dumps({
+            "tickets": [{"ticket_id": "RHCLOUD-102", "repository": repository, "reason": "Publication mapping"}],
+        }))
     posted = []
     def post(_tool, args):
         posted.append(args)
@@ -356,7 +370,12 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
 
     monkeypatch.setattr(planner, "call", post)
     mapping = planner.publish_repository_review(manifest_path, review_path)
-    assert mapping["status"] == ("ready" if repository or exempt else "needs_input")
+    if manifest.get("placement_required"):
+        assert mapping == {"status": "skipped", "reason": "placement_confirmed"}
+        assert not posted
+        assert planner.read_state("RHCLOUD-101", "RHCLOUD-100") is None
+    else:
+        assert mapping["status"] == ("ready" if repository or exempt else "needs_input")
     posted.clear()
 
     store["RHCLOUD-102"]["fields"]["labels"].append("repo:project-kessel/insights-rbac")
@@ -457,18 +476,62 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     assert result["status"] == "published"
     assert posted[0]["issue_key"] == "RHCLOUD-101"
     assert "Technical plan for RHCLOUD-100" in posted[0]["comment"]
-    next_steps = posted[0]["comment"].split("### Possible next steps", 1)[1].split("**Actions:**", 1)[0]
-    assert "`/coord triage all`" in next_steps
-    assert "`/coord triage RHCLOUD-102`" in next_steps
+    assert "**Technical design**\n\n- Update the configuration rule in one PR" in posted[0]["comment"]
+    next_steps = posted[0]["comment"].split("### Possible next steps", 1)[1].split("**Commands**", 1)[0]
+    assert "/coord triage all" in next_steps
+    assert "/coord triage RHCLOUD-102" in next_steps
+    assert "`/coord" not in next_steps
+    assert "`implementation:" not in next_steps
+    assert "`review:" not in next_steps
     assert ("Start with tickets that have blocking questions" in next_steps) is (repository is None and not exempt)
     assert "**Implementation** defaults to `rbac-config`" in next_steps
     assert "**Review** defaults to `rbac-config-review`" in next_steps
-    assert ("`implementation: fullsend-implementation`" in next_steps) is (repository_form == "fullsend")
-    assert ("`review: rbac-config-review, fullsend-review`" in next_steps) is (repository_form == "fullsend")
+    assert ("implementation: fullsend-implementation" in next_steps) is (repository_form == "fullsend")
+    assert ("review: rbac-config-review, fullsend-review" in next_steps) is (repository_form == "fullsend")
     assert f"{coordinator.PLANNER_RECEIPT} 504" in posted[0]["comment"]
     saved = planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]
     assert saved["status"] == "published"
     assert saved["plan"] == plan
+    if repository_form == "placed":
+        assert len(posted) == 1
+        body = posted[0]["comment"]
+        assert "Evidence or question" not in body
+        assert body.count("GitHub authentication failed") == 1
+        assert "runtime-proxy:8447" not in body
+        assert "Bad credentials (HTTP 401)" not in body
+        assert saved["repository_review"] is None
+        store["RHCLOUD-101"]["fields"]["comment"]["comments"].append({
+            "id": "999", "body": "/coord plan Check rollout", "author": {"account_id": "human"},
+        })
+        revised_plan = {**plan, "plan_version": 2}
+        revised_request = planner.current_request("RHCLOUD-101", "999", "RHCLOUD-100")
+        revised_context = builder.build_context(
+            revised_request, root=tmp_path / "placed-replan", load_jira_document=load_jira_document,
+        )
+        revised_path = Path(revised_context["manifest"])
+        revised_path.with_name("plan.v2.yaml").write_text(json.dumps(revised_plan))
+
+        def fail_to_post(_tool, _args):
+            raise RuntimeError("Jira unavailable")
+
+        monkeypatch.setattr(planner, "call", fail_to_post)
+        with pytest.raises(RuntimeError, match="Jira unavailable"):
+            planner.publish(revised_path)
+        prepared = planner.read_state("RHCLOUD-101", "RHCLOUD-100")["data"]
+        assert prepared["status"] == "prepared"
+        assert prepared["repository_review"] is None
+        store["RHCLOUD-101"]["fields"]["description"] += " and monitoring"
+        refreshed = planner.current_request("RHCLOUD-101", "999", "RHCLOUD-100")
+        assert refreshed["request_id"] != revised_request["request_id"]
+        refreshed_context = builder.build_context(
+            refreshed, root=tmp_path / "placed-refresh", load_jira_document=load_jira_document,
+        )
+        refreshed_path = Path(refreshed_context["manifest"])
+        refreshed_path.with_name("plan.v2.yaml").write_text(json.dumps(revised_plan))
+        monkeypatch.setattr(planner, "call", post)
+        assert planner.publish(refreshed_path)["status"] == "published"
+        assert len(posted) == 2
+        assert all("Repository mapping" not in item["comment"] for item in posted)
     if repository_form == "configured":
         store["RHCLOUD-101"]["fields"]["comment"]["comments"].append({
             "id": "999", "body": "/coord plan Check rollout", "author": {"account_id": "human"},
@@ -491,7 +554,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         assert pending["plan_version"] == 2
         assert after == {key: value for key, value in saved.items() if key != "pending_repository_review"}
     if exempt:
-        assert saved["repository_review"]["needs_info"] == []
+        assert saved["repository_review"] is None
     if repository is None and not exempt:
         assert "Questions (blocking)" in posted[0]["comment"]
         invalid = {**saved, "plan": {**plan, "questions": []}}
@@ -817,6 +880,71 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     }
 
     assert contract.validate_plan(plan, manifest) == []
+    rendered = contract.render_approval_sections(plan, manifest)
+    assert "## Proposed changes" in rendered
+    assert "Use the change IDs to select what to approve." in rendered
+    assert "**D1** `create` `P-1`" in rendered
+    placed_manifest = {
+        **manifest, "placement_required": True, "control_team_id": "access",
+        "placement_teams": {"rbac-config": {"access": "Console - Access", "other": "Other Team"}},
+    }
+    assert any("routing.team_id" in error for error in contract.validate_plan(plan, placed_manifest))
+    plan["tickets"][0]["routing"]["team_id"] = "other"
+    assert contract.validate_plan(plan, placed_manifest)
+    plan["tickets"][0]["routing"]["team_id"] = "access"
+    assert contract.validate_plan(plan, placed_manifest) == []
+    rendered = contract.render_approval_sections(plan, placed_manifest)
+    assert "**D1** `create` `P-1` — Create endpoint implementation ticket · Team **Console - Access** · Repository `rbac-config`" in rendered
+    del plan["tickets"][0]["routing"]["team_id"]
+    retained = {
+        "id": "RHCLOUD-103",
+        "action": "keep",
+        "summary": "Administrative record",
+        "description": "Retain for reference.",
+        "routing": {"lane": "excluded", "reason": "A human requested retention outside execution."},
+        "criterion_ids": [],
+        "dependencies": [],
+    }
+    legacy_question = {
+        "id": "Q-2",
+        "question": "Retain and ignore RHCLOUD-103. Should the workflow maintainer add exclusion support?",
+        "ticket_ids": ["RHCLOUD-103"],
+    }
+    retained_plan = {**plan, "tickets": [*plan["tickets"], retained]}
+    retained_manifest = {
+        **manifest,
+        "implementation_tickets": [{"key": retained["id"]}],
+        "prior_questions": [legacy_question],
+    }
+    assert contract.validate_plan(retained_plan, retained_manifest) == []
+    assert retained["id"] not in contract.compatibility_assignments(retained_plan, {retained["id"]})
+    retained_plan["tickets"][0]["routing"]["agent"] = "test-owner-agent"
+    rendered = contract.render_approval_sections(retained_plan)
+    del retained_plan["tickets"][0]["routing"]["agent"]
+    assert "Retained on the Epic outside execution" in rendered
+    assert "| Phase | Repository | Tickets |" in rendered
+    assert "| phase:01 | rbac-config | P-1 |" in rendered
+    assert "Owning-team implementation" not in rendered
+    assert "| `AC-1` — The requested endpoint behavior is available." in rendered
+    retained_plan["tickets"][0]["dependencies"] = [retained["id"]]
+    assert any("excluded from execution" in error for error in contract.validate_plan(retained_plan, retained_manifest))
+    retained_plan["tickets"][0]["dependencies"] = []
+    product_question = {**legacy_question, "question": "Should RHCLOUD-103 be visible to customers?"}
+    assert any("must remain open" in error for error in contract.validate_plan(
+        retained_plan, {**retained_manifest, "prior_questions": [product_question]},
+    ))
+
+    for number in range(2, 6):
+        plan["tickets"].append({
+            **plan["tickets"][0], "id": f"P-{number}", "touched_modules": [f"rbac.module{number}"],
+        })
+        plan["diff"].append({**plan["diff"][0], "id": f"D{number}", "ticket_id": f"P-{number}"})
+    assert contract.validate_plan(plan, manifest) == []
+    assert "| phase:01 | rbac-config | P-1, P-2, P-3, P-4, P-5 |" in contract.render_approval_sections(plan)
+
+    plan["tickets"][-1]["dependencies"] = ["P-1", "P-2", "P-3", "P-4"]
+    assert contract.validate_plan(plan, manifest) == []
+    assert "| phase:02 | rbac-config | P-5 |" in contract.render_approval_sections(plan)
 
 
 def test_legacy_request_uses_deployment_settings_and_checks_parent(planner, jira, monkeypatch):
@@ -861,6 +989,18 @@ def test_cli_build_receives_exact_preflight_payload(planner, jira, monkeypatch, 
     monkeypatch.setattr(sys, "argv", ["planner.py", "build", "RHCLOUD-101", "504"])
     planner.main()
     assert captured[-1] == ("RHCLOUD-101", "504", None, True)
+
+
+def test_cli_build_leaves_pending_placement_quiet(planner, monkeypatch, capsys):
+    def waiting(*args, **kwargs):
+        raise planner.placement.PlacementConfirmationPending("Waiting for confirmation")
+
+    monkeypatch.setattr(planner, "current_request", waiting)
+    monkeypatch.setattr(sys, "argv", ["planner.py", "build", "RHCLOUD-101", "504", "RHCLOUD-100"])
+    planner.main()
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {"status": "waiting_for_placement"}
+    assert output.err == ""
 
 
 def test_cli_build_rejects_wrong_argument_shapes(planner, jira, monkeypatch, capsys):
@@ -918,7 +1058,7 @@ def test_planner_validates_the_framework_route_for_the_existing_jira_team(planne
     assert "insights-chrome" not in request["agent_routes"]
 
 
-@pytest.mark.parametrize("change", ["unchanged", "new-answer", "reopen", "removed-criterion"])
+@pytest.mark.parametrize("change", ["unchanged", "new-answer", "reopen", "removed-criterion", "control-ticket"])
 def test_replan_can_preserve_or_reopen_a_published_resolution(
     planner, coordinator, jira, monkeypatch, tmp_path, change,
 ):
@@ -952,6 +1092,16 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
             "prior_questions": [prior_question, retained_question], "answers": [answer, retained_answer],
         },
     }
+    if change == "control-ticket":
+        control_key = "RHCLOUD-54332"
+        local_label = "dev-bot-coordinator-test"
+        monkeypatch.setattr(planner, "coordinator_trigger_label", lambda: local_label)
+        store[control]["fields"]["labels"] = [local_label]
+        store[control_key] = make_issue(control_key, parent=parent, labels=["dev-bot-coordinator"])
+        prior_question.update(question="Should this control ticket remain on the Epic?", ticket_ids=[control_key])
+        state["plan"]["questions"].append({
+            "id": "Q-4", "question": "Which repo should the sibling control use?", "ticket_ids": [control_key],
+        })
     monkeypatch.setattr(planner, "read_state", lambda *_args: {"data": state})
     comments = store[control]["fields"]["comment"]["comments"]
     bot = {"account_id": "jira-bot"}
@@ -981,11 +1131,16 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
     request = planner.current_request(control, "602", parent)
     built = builder.build_context(request, tmp_path, load_jira_document=lambda _key: {})
     manifest = planner.planner_validation_manifest(json.loads(Path(built["manifest"]).read_text()))
-    assert {item["id"] for item in manifest["prior_questions"]} == {"Q-1", "Q-2", "Q-3"}
+    expected_questions = {"Q-2", "Q-3"} if change == "control-ticket" else {"Q-1", "Q-2", "Q-3"}
+    assert {item["id"] for item in manifest["prior_questions"]} == expected_questions
+    assert request["implementation_tickets"] == []
     carried = {"resolution": resolution, "answer": answer}
     if reply:
         assert manifest["carried_question_resolutions"] == [retained]
         assert manifest["answers"] == [{"question_id": "Q-1", "answer": reply, "comment_id": "601"}]
+    elif change == "control-ticket":
+        assert manifest["carried_question_resolutions"] == [retained]
+        assert manifest["answers"] == []
     else:
         assert manifest["carried_question_resolutions"] == [carried, retained]
         assert manifest["answers"] == []
@@ -1003,6 +1158,10 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
             {**resolution, "answer_comment_id": "601", "summary": "Drop diagnostics from this rollout only."},
             retained_resolution,
         ]
+        assert planner.validate_plan(plan, manifest) == []
+    elif change == "control-ticket":
+        plan["criteria"] = [retained_criterion]
+        plan["question_resolutions"] = [retained_resolution]
         assert planner.validate_plan(plan, manifest) == []
     elif change in {"reopen", "removed-criterion"}:
         plan["criteria"] = [retained_criterion]
@@ -1056,6 +1215,31 @@ def test_pending_planner_request_stops_when_control_is_archived(planner, jira, p
         planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
 
 
+def test_planner_starts_from_version_one_after_a_verified_reset(planner, coordinator, jira):
+    store, _ = jira
+    history = store["RHCLOUD-101"]["fields"]["comment"]["comments"]
+    history.extend([
+        {"id": "505", "author": {"account_id": "human"}, "body": "/coord reset"},
+        {"id": "506", "author": {"account_id": "human"}, "body": "/coord plan fresh scope"},
+    ])
+    with pytest.raises(RuntimeError, match="complete the reset"):
+        planner.current_request("RHCLOUD-101", "506", "RHCLOUD-100")
+    history.extend([
+        {"id": "507", "author": {"account_id": "jira-bot"}, "body": (
+            f"{coordinator.RESET_HEADING}\n\n{coordinator.RESET_RECEIPT} 505"
+        )},
+        {"id": "508", "author": {"account_id": "jira-bot"}, "body": (
+            f"{coordinator.PLANNER_HEADING}\n\n{coordinator.PLANNER_RECEIPT} 504"
+        )},
+    ])
+    with pytest.raises(RuntimeError, match="removed or changed"):
+        planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    request = planner.current_request("RHCLOUD-101", "506", "RHCLOUD-100")
+    assert request["plan_version"] == 1
+    assert request["focus"] == "fresh scope"
+    assert request["prior_questions"] == request["answers"] == []
+
+
 def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):
     store, _ = jira
     monkeypatch.setattr(planner.placement, "enabled", lambda: True)
@@ -1075,7 +1259,7 @@ def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira
     items.extend([
         {"id": "505", "author": {"account_id": "jira-bot"},
          "body": "Placement proposal\n\nCoordinator action: placement-proposal-504"},
-        {"id": "506", "author": {"account_id": "human"}, "body": "/coord placement check\nThanks."},
+        {"id": "506", "author": {"account_id": "human"}, "body": "/coord placement status\nThanks."},
     ])
     with pytest.raises(ValueError, match="publish the placement confirmation"):
         planner.current_request(control["key"], "504", "RHCLOUD-100")
@@ -1093,7 +1277,7 @@ def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira
         planner.current_request(control["key"], "504", "RHCLOUD-100")
     assert len(replies) == 1
     assert replies[0]["action_id"] == "placement-result-504-506"
-    assert "/coord placement check" in replies[0]["body"]
+    assert "/coord placement status" in replies[0]["body"]
     items.append({
         "id": "508", "author": {"account_id": "jira-bot"},
         "body": "Child placement changed.\n\nCoordinator action: placement-result-504-506",

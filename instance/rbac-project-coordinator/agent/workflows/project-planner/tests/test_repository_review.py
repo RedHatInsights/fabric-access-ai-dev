@@ -85,7 +85,7 @@ def test_unknown_mapping_is_visible_but_plan_can_continue(modules, monkeypatch, 
     assert "planner will still draft a plan" in body
     assert f"\n\n---\n{COORDINATOR_FOLLOW_UP}\n\n" in body
     assert "### Possible next steps" not in body
-    assert "**Actions:**" not in body
+    assert "**Commands**" not in body
     assert "/coord plan" not in body
     assert body.splitlines()[-1] == "Repository review request: 504"
     assert "Planner request comment: 504" not in body
@@ -124,7 +124,7 @@ def test_resolved_mapping_is_required_and_bound_to_plan(modules, monkeypatch, tm
     assert len(control["comments"]) == 1
     body = control["comments"][0]["body"]
     assert COORDINATOR_FOLLOW_UP in body
-    assert "**Actions:**" not in body
+    assert "**Commands**" not in body
     plan = {"tickets": [
         {"id": "RHCLOUD-102", "routing": {"lane": "agent", "repository": "insights-rbac"}},
         {"id": "RHCLOUD-103", "routing": {"lane": "agent", "repository": "rbac-config"}},
@@ -222,8 +222,7 @@ def test_clarification_label_follows_current_repository_review(modules, monkeypa
         "author": {"account_id": "jira-bot"},
     }]}
     monkeypatch.setattr(actions, "checked_control", lambda *_args: control)
-    monkeypatch.setattr(actions, "fresh_assessment", lambda *_args: (children, {}))
-    monkeypatch.setattr(actions, "current_planner_plan", lambda *_args: {"current": False})
+    monkeypatch.setattr(actions, "fresh_assessment", lambda *_args: (children, {"planner_plan": {"current": False}}))
     monkeypatch.setattr(state_module, "read_state", lambda *_args: {"data": saved_state})
     updates = {}
     monkeypatch.setattr(actions, "set_labels", lambda key, labels: updates.update({key: labels}))

@@ -149,23 +149,23 @@ uses `BOT_JIRA_PROJECT` / `FABRIC_JIRA_PROJECT`.
    repository labels to the Epic and answer with a new `/coord plan`
    comment. Tickets needing clarification receive `dev-bot-needs-info`.
    After the mapping is resolved, the planner publishes Questions, a Coverage
-   matrix, and an individually identified Diff, in that order.
+   matrix, and Proposed changes with individual approval IDs.
 5. Answer blocking questions and request a revised plan if needed. Approve the
-   current diff with:
+   current plan’s proposed changes with:
 
    ~~~text
-   approve all
+   /coord plan approve all
    ~~~
 
-   or approve selected diff IDs:
+   or select changes by ID:
 
    ~~~text
-   approve D1,D2
+   /coord plan approve D1,D2
    ~~~
 
    Selected approvals accumulate; the coordinator applies changes only after
-   every line in the current diff is approved. A revised plan has a new
-   version and requires approval for its changed diff.
+   every proposed change is approved. A revised plan has a new
+   version and requires approval for its proposed changes.
 6. The coordinator creates or refines Jira tickets, records Definition of Done
    and verification, adds dependency links, sets agent or human lane labels,
    and dispatches eligible unblocked agent tickets. It notifies existing human
@@ -185,7 +185,7 @@ Post these commands on the control ticket.
 
 - `/coord status` requests a fresh project status.
 - `/coord tickets` lists direct Epic work tickets with a short description and acceptance criteria. Large tables show how many rows were omitted.
-- `/coord agents` shows the agent names and repository counts from the active shared catalog.
+- `/coord agents` lists every agent in the active shared catalog with its Team, role, trigger, and one bullet per repository in the Repositories cell.
 - `/coord ask <question>` asks a project question, for example `/coord ask What’s blocking phase 01?`. The Coordinator uses the current project context to answer. Plain-language questions also work.
 
 Definition of Ready means the ticket has a clear goal and boundaries,

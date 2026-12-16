@@ -34,6 +34,16 @@ def bot_memory(monkeypatch):
             next_id += 1
             tasks[task_key] = task
             return task
+        if tool == "task_update":
+            task = tasks[task_key]
+            if arguments.get("only_if_active") and (
+                task["status"] in {"paused", "archived"} or task.get("paused_reason")
+            ):
+                return None
+            if "paused_reason" in arguments:
+                task.update(status="paused", paused_reason=arguments["paused_reason"])
+            task.setdefault("metadata", {}).update(arguments.get("metadata") or {})
+            return task
         document_key = (*task_key, arguments.get("name"))
         if tool == "task_document_list":
             return [

@@ -73,9 +73,14 @@ PHASE_RE = re.compile(r"^phase:(\d{2})$")
 JQL_VALUE_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 COMPLETE_STATUSES = frozenset({"done", "closed", "resolved", "release pending"})
 COMPLETED_TICKET_EDIT_ACTIONS = frozenset({"refine", "split", "remove_from_epic"})
+JIRA_REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9_/-])([A-Z][A-Z0-9_]+-\d+(?:-\d+)*)(?![A-Za-z0-9_/-])")
+REVIEW_STATUSES = frozenset({"code review", "in review", "review"})
 START_STATUSES = frozenset({"new", "backlog", "refinement", "to do"})
 UNASSIGNED_MARKERS = frozenset({"", "unassigned", "unassigned user"})
-PLANNER_COMMAND = re.compile(r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?:[ \t]+(.+))?", re.IGNORECASE)
+PLANNER_COMMAND = re.compile(
+    r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?![ \t]+(?:approve|continue)(?:[ \t]|$))(?:[ \t]+(.+))?",
+    re.IGNORECASE,
+)
 PLANNER_ANSWER = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?(?:PLANNER:[ \t]*)?(?:(answer)[ \t]+)?(Q-[1-9][0-9]*)[ \t]*:",
     re.IGNORECASE | re.MULTILINE,
@@ -83,6 +88,9 @@ PLANNER_ANSWER = re.compile(
 PLANNER_HEADING = "PLANNER: Planner update - Technical plan"
 PLANNER_RECEIPT = "Planner request comment:"
 PLANNER_PUBLICATION_INPUT = "Planner publication input:"
+RESET_COMMAND = re.compile(r"/coord[ \t]+reset", re.IGNORECASE)
+RESET_HEADING = "COORDINATOR: Coordinator update - Reset"
+RESET_RECEIPT = "Coordinator reset completed:"
 COORD_STATES = frozenset(
     {
         "dev-bot-coordinator:needs-plan",
@@ -91,6 +99,7 @@ COORD_STATES = frozenset(
         "dev-bot-coordinator:complete",
     }
 )
+CONTROL_TICKET_LABELS = COORD_STATES | {"dev-bot-coordinator", "dev-bot-coordinator-test"}
 OWN_COMMENT_PREFIX = "Coordinator update"
 COORDINATOR_ROLE_PREFIX = "COORDINATOR:"
 AGENT_READY_LABEL = "dev-bot-agent-ready"
@@ -306,6 +315,10 @@ def labels(issue: dict) -> list[str]:
     return list(value(issue, "labels") or [])
 
 
+def is_control_ticket(issue: dict, control_label: str) -> bool:
+    return not (CONTROL_TICKET_LABELS | {control_label}).isdisjoint(labels(issue))
+
+
 def is_plan_repo_label(label: str) -> bool:
     return label.startswith("repo:") and "/" not in label
 
@@ -343,7 +356,7 @@ def implementation_children(siblings: list[dict], control: dict, field_id: str, 
         issue for issue in siblings
         if key_of(issue) != key_of(control)
         and parent_key(issue) == parent
-        and control_label not in labels(issue)
+        and not is_control_ticket(issue, control_label)
     ]
 
 
@@ -368,7 +381,11 @@ def requires_placement(issue: dict) -> bool:
     return not is_complete(issue) and HUMAN_ONLY_LABEL not in labels(issue)
 
 
-def comments(issue: dict) -> list[dict]:
+class IncompleteJiraHistory(RuntimeError):
+    """Jira did not return all comments needed to validate this action."""
+
+
+def comments(issue: dict, *, include_before_reset: bool = False) -> list[dict]:
     direct = issue.get("comments")
     if isinstance(direct, list):
         items = direct
@@ -378,11 +395,50 @@ def comments(issue: dict) -> list[dict]:
     comment_field = value(issue, "comment") or {}
     total = comment_field.get("total") if isinstance(comment_field, dict) else None
     if isinstance(total, int) and total > len(items):
-        raise RuntimeError(f"Jira returned only {len(items)} of {total} comments on {key_of(issue)}")
-    return items
+        raise IncompleteJiraHistory(f"Jira returned only {len(items)} of {total} comments on {key_of(issue)}")
+    if include_before_reset:
+        return items
+    cutoff = completed_reset_id(items)
+    if not cutoff:
+        return items
+    current = []
+    for item in items:
+        if jira_comment_number(item) <= cutoff:
+            continue
+        receipt = planner_receipt(item)
+        if receipt is None or int(receipt) > cutoff:
+            current.append(item)
+    return current
 
 
-def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
+def jira_comment_number(comment: dict) -> int:
+    value = str(comment.get("id") or "")
+    return int(value) if re.fullmatch(r"[1-9][0-9]*", value) else 0
+
+
+def completed_reset_id(items: list[dict]) -> int:
+    completed = 0
+    for item in items:
+        lines = comment_body(item).strip().splitlines()
+        if not lines or lines[0] != RESET_HEADING:
+            continue
+        match = re.fullmatch(rf"{re.escape(RESET_RECEIPT)} ([1-9][0-9]*)", lines[-1].strip())
+        if match and int(match[1]) < jira_comment_number(item) and is_bot_authored(item):
+            completed = max(completed, int(match[1]))
+    return completed
+
+
+def pending_reset_request(items: list[dict]) -> int:
+    pending = 0
+    for item in items:
+        body = comment_body(item).strip()
+        if (len(body.splitlines()) == 1 and RESET_COMMAND.fullmatch(coordinator_request_line(body))
+                and is_coordination_feedback(item)):
+            pending = max(pending, jira_comment_number(item))
+    return pending
+
+
+def comment_body(comment: dict, *, preserve_hard_breaks: bool = False, include_link_targets: bool = False) -> str:
     body = comment.get("body") or ""
     if isinstance(body, str):
         stripped = body.strip()
@@ -399,6 +455,7 @@ def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
             return body
 
     parts: list[str] = []
+    links: list[str] = []
 
     def collect(node) -> None:
         if isinstance(node, list):
@@ -408,6 +465,18 @@ def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
         if not isinstance(node, dict):
             return
         node_type = node.get("type")
+        if include_link_targets:
+            attrs = node.get("attrs")
+            if (
+                node_type in {"inlineCard", "blockCard"}
+                and isinstance(attrs, dict) and isinstance(attrs.get("url"), str)
+            ):
+                links.append(attrs["url"])
+            marks = node.get("marks")
+            for mark in marks if isinstance(marks, list) else []:
+                attrs = mark.get("attrs") if isinstance(mark, dict) and mark.get("type") == "link" else None
+                if isinstance(attrs, dict) and isinstance(attrs.get("href"), str):
+                    links.append(attrs["href"])
         if node_type == "text":
             text = node.get("text")
             if isinstance(text, str):
@@ -441,7 +510,7 @@ def comment_body(comment: dict, *, preserve_hard_breaks: bool = False) -> str:
             parts.append("\n")
 
     collect(body)
-    flattened = "".join(parts).strip()
+    flattened = "\n".join(["".join(parts).strip(), *links]).strip()
     return flattened if flattened else json.dumps(body, sort_keys=True)
 
 
@@ -578,11 +647,22 @@ def search_all(jql: str, requested_fields: str = "*all") -> list[dict]:
     raise RuntimeError("Jira search exceeded 100 pages")
 
 
-def get_issue(issue_key: str) -> dict:
-    issue = jira_call("jira_get_issue", {"issue_key": issue_key, "fields": "*all", "comment_limit": 100})
+def get_issue_with_history(issue_key: str, fields: str, call) -> dict:
+    comment_limit = 100
+    issue = call("jira_get_issue", {"issue_key": issue_key, "fields": fields, "comment_limit": comment_limit})
     if not isinstance(issue, dict) or issue.get("isError") or issue.get("success") is False:
         raise RuntimeError(f"Jira issue unavailable: {issue_key}")
+    # Stock Jira MCP does not expose a comment page offset and may omit the total.
+    if len(comments(issue, include_before_reset=True)) >= comment_limit:
+        raise IncompleteJiraHistory(
+            f"Full Jira comment history is unavailable for {issue_key}. "
+            f"Jira MCP returned its limit of {comment_limit} comments."
+        )
     return issue
+
+
+def get_issue(issue_key: str) -> dict:
+    return get_issue_with_history(issue_key, "*all", jira_call)
 
 
 def linked_issues(issue: dict) -> tuple[set[str], set[str]]:
@@ -770,6 +850,13 @@ def ticket_plan_digest(snapshot: dict[str, dict]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def refinement_search_text(description: str) -> str:
+    """Match the Jira search projection of automatic issue links in plain text."""
+    if any(mark in description for mark in ("\n", "`", "[", "*", "_", "<")):
+        return description
+    return "\n".join(filter(None, JIRA_REFERENCE_RE.split(description))).strip()
+
+
 def planner_ticket_snapshot(children: list[dict], team_field_id: str) -> dict[str, dict]:
     """Hash only ticket scope inputs; planner-assigned phase/repo labels are outputs."""
     snapshot = {}
@@ -855,8 +942,9 @@ def current_planner_plan(
         }
     plan_tickets = plan.get("tickets", [])
     plan_ids = {str(item.get("id") or "") for item in plan_tickets if isinstance(item, dict)}
-    from plan_contract import compatibility_assignments
+    from plan_contract import compatibility_assignments, excluded_from_execution
 
+    excluded = {ticket["id"] for ticket in plan_tickets if excluded_from_execution(ticket)}
     assignments = compatibility_assignments(plan, plan_ids)
     planned_by_id = {
         str(item.get("id") or ""): item for item in plan_tickets if isinstance(item, dict)
@@ -906,7 +994,7 @@ def current_planner_plan(
         original_keys = set(original_by_key)
         live_snapshot = planner_ticket_snapshot(original_children, team_field_id)
         current_hash = ticket_plan_digest(live_snapshot)
-        expected_plan_ids = original_keys | proposals | removed
+        expected_plan_ids = (original_keys | proposals | removed) - excluded
         source_snapshot = proposal.get("input_ticket_snapshot")
         valid = (
             isinstance(assignments, dict)
@@ -931,19 +1019,24 @@ def current_planner_plan(
                 stable_fields = {"priority", "issue_type", "team_id", "assignee", "related"}
                 planned = planned_by_id.get(key, {})
                 allowed_text = {(source.get("summary"), source.get("description"))}
-                if planned.get("action") in {"refine", "split"}:
-                    if applying:
-                        allowed_text.add(tuple(str(planned.get(field) or "").strip() for field in ("summary", "description")))
+                if applying and planned.get("action") in {"refine", "split"}:
+                    approved_summary = str(planned.get("summary") or "").strip()
+                    approved_description = str(planned.get("description") or "").strip()
+                    allowed_text.update({
+                        (approved_summary, approved_description),
+                        (approved_summary, refinement_search_text(approved_description)),
+                    })
                 live_text = (live.get("summary"), live.get("description"))
                 if live_text not in allowed_text or any(source.get(field) != live.get(field) for field in stable_fields):
                     valid = False
                 issue = original_by_key[key]
-                if placement_required and HUMAN_ONLY_LABEL in labels(issue) and (assignment or {}).get("lane") != "human":
-                    valid = False
-                if placement_required and requires_placement(issue):
-                    expected_repo = (assignment or {}).get("repository")
-                    if {label[5:] for label in labels(issue) if is_plan_repo_label(label)} != {expected_repo}:
+                if key not in excluded and placement_required:
+                    if HUMAN_ONLY_LABEL in labels(issue) and (assignment or {}).get("lane") != "human":
                         valid = False
+                    if requires_placement(issue):
+                        expected_repo = (assignment or {}).get("repository")
+                        if {label[5:] for label in labels(issue) if is_plan_repo_label(label)} != {expected_repo}:
+                            valid = False
                 original_blockers = set(source.get("blockers", []))
                 actual_blockers = set(live.get("blockers", []))
                 if actual_blockers != original_blockers and not (
@@ -985,6 +1078,8 @@ def current_planner_plan(
             "placement_required": placement_required,
             "input_ticket_snapshot": source_snapshot,
             "assignments": mapped_assignments,
+            "proposal_assignments": {key: assignments[key] for key in proposals if key in assignments},
+            "excluded_ticket_keys": sorted(excluded),
             "current": bool(valid),
             "input_snapshot_hash": proposal.get("input_snapshot_hash"),
             "current_snapshot_hash": proposal.get("input_snapshot_hash") if isinstance(source_snapshot, dict) else current_hash,
@@ -1020,6 +1115,7 @@ def evaluate(
     delegated_routes: dict[str, dict] | None = None,
     *,
     placement_team_id: str | None = None,
+    allow_empty_work: bool = False,
 ) -> dict:
     """Mechanical plan checks. The agent still judges requirement quality."""
     control_labels = labels(control)
@@ -1034,7 +1130,7 @@ def evaluate(
 
     repo_issues = [issue for issue in children if requires_placement(issue)] if placement_team_id is not None else [control]
     allowed_repos = {label[5:] for issue in repo_issues for label in labels(issue) if is_plan_repo_label(label)}
-    if not allowed_repos and (placement_team_id is None or repo_issues):
+    if not allowed_repos and (children or not allow_empty_work) and (placement_team_id is None or repo_issues):
         gaps.append("Control ticket needs one or more allowed repo: labels")
     unknown = allowed_repos - repo_names
     if unknown:
@@ -1062,7 +1158,7 @@ def evaluate(
         if len(phase_labels) == 1:
             phases[phase_labels[0]].append(ticket)
 
-    if not phases.get("phase:01") and (
+    if (tickets or not allow_empty_work) and not phases.get("phase:01") and (
         placement_team_id is None or not any(ticket["status"].lower() in COMPLETE_STATUSES for ticket in tickets)
     ):
         gaps.append("No direct Epic child has phase:01")

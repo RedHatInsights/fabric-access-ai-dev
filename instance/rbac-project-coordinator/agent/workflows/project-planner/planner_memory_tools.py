@@ -22,7 +22,7 @@ class InactiveCoordinatorTask(RuntimeError):
     """The control task no longer accepts work."""
 
 
-def require_active_task(control_key: str) -> None:
+def require_active_task(control_key: str) -> dict | None:
     """Allow a new control and stop work for a paused or archived task."""
     instance = os.environ.get("BOT_INSTANCE_ID", "")
     if not instance:
@@ -51,5 +51,6 @@ def require_active_task(control_key: str) -> None:
             raise RuntimeError("Bot Memory returned a task outside this Coordinator instance")
         if task.get("status") in {"paused", "archived"} or task.get("paused_reason"):
             raise InactiveCoordinatorTask(f"{control_key} is paused or archived in Bot Memory")
+        return task
     finally:
         cleanup()

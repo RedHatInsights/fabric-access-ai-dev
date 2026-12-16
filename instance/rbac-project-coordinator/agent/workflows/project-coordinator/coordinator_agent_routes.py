@@ -19,6 +19,29 @@ AGENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 ROUTE_MARKER = "Coordinator agent selection:"
 APPLYING_HEADING = "COORDINATOR: Coordinator update - Applying approved plan"
 
+STEP_SETTINGS_MARKER = "Coordinator step settings:"
+TRIAGE_MODES = ("false", "only-unclear", "always")
+TRIAGE_MODE_ALIASES = {"unclear": "only-unclear", "only unclear": "only-unclear",
+                       "only for unclear tickets": "only-unclear"}
+STEP_AGENTS = {
+    "triage": {
+        "built-in": (DEFAULT_AGENTS["triage"],),
+        "fullsend": ("fullsend-triage",),
+    },
+    "review": {
+        "review": (DEFAULT_AGENTS["review"],),
+        "fullsend": ("fullsend-review",),
+        "both": (DEFAULT_AGENTS["review"], "fullsend-review"),
+    },
+    "verify": {"review-bot": (DEFAULT_AGENTS["review"],)},
+}
+STEP_ALIASES = {
+    "triage": {"builtin": "built-in", "coordinator": "built-in", "fullsend-triage": "fullsend"},
+    "review": {"review-bot": "review", "review bot": "review", "rbac-config-review": "review",
+               "fullsend-review": "fullsend", "bot fullsend": "fullsend"},
+    "verify": {"review": "review-bot", "review bot": "review-bot", "rbac-config-review": "review-bot"},
+}
+
 
 def stage_agents(stage: str, value: str) -> list[str]:
     """Single choice for triage and implementation, a list for review."""
@@ -159,3 +182,112 @@ def stored_agent_choices(control: dict, plan_digest: str | None = None) -> dict[
                 raise ValueError("Saved Coordinator agent selection is invalid")
             return {stage: ",".join(stage_agents(stage, value)) for stage, value in choices.items()}
     return None
+
+
+def step_options(catalog: dict) -> dict[str, dict[str, tuple[str, ...]]]:
+    """Resolve the command's available choices for the Coordinator's catalog Team."""
+    agents = catalog["agents"]
+    team = agents["rbac-project-coordinator"]["teams"][0]
+    active = {DEFAULT_AGENTS["triage"]}
+    review_name = DEFAULT_AGENTS["review"]
+    review_bot = agents.get(review_name)
+    if isinstance(review_bot, dict) and review_bot.get("role") == "reviewer" and team in (review_bot.get("teams") or []):
+        trigger = (review_bot.get("trigger") or {}).get("github") or {}
+        if trigger.get("labels") and review_bot.get("repositories"):
+            active.add(review_name)
+    for stage in ("triage", "review"):
+        (name,) = STEP_AGENTS[stage]["fullsend"]
+        agent = agents.get(name)
+        if not isinstance(agent, dict):
+            continue
+        for repository in agent.get("repositories") or []:
+            if not isinstance(repository, dict) or not repository.get("name"):
+                continue
+            try:
+                comment_route(catalog, stage, name, repository["name"])
+            except ValueError:
+                continue
+            active.add(name)
+            break
+    options = {
+        step: {option: selected for option, selected in choices.items() if active.issuperset(selected)}
+        for step, choices in STEP_AGENTS.items()
+    }
+    return {"triage-mode": dict.fromkeys(TRIAGE_MODES, ()), **options}
+
+
+def parse_step_changes(text: str, options: dict) -> dict[str, str]:
+    changes = {}
+    for part in text.split(","):
+        fields = part.strip().lower().split(maxsplit=1)
+        if not fields or (fields[0] not in options and fields[0] != "triage-agent"):
+            raise ValueError("Use a step and its setting for each change. Separate changes with commas.")
+        if len(fields) == 1:
+            setting = "triage" if fields[0] == "triage-agent" else fields[0]
+            available = ", ".join(options[setting]) or "none"
+            raise ValueError(f"Choose a value for {fields[0].capitalize()}. Available settings are {available}.")
+        stage, value = fields
+        if stage == "triage-agent":
+            stage = "triage"
+        elif stage in {"triage", "triage-mode"}:
+            value = TRIAGE_MODE_ALIASES.get(value, value)
+            if value in TRIAGE_MODES:
+                stage = "triage-mode"
+        if stage in changes:
+            raise ValueError(f"Specify {stage} once per command")
+        value = STEP_ALIASES.get(stage, {}).get(value, value)
+        if value not in options[stage]:
+            available = ", ".join(options[stage]) or "none"
+            raise ValueError(f"{value} is unavailable for {stage}. Available settings are {available}.")
+        changes[stage] = value
+    return changes
+
+
+def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
+    """Read each step's latest authenticated receipt, ordered by the Jira request ID."""
+    selections: dict[str, tuple[int, str]] = {}
+    allowed_values = {**STEP_AGENTS, "triage-mode": TRIAGE_MODES}
+    for item in comments(control):
+        if not is_bot_authored(item):
+            continue
+        lines = comment_body(item).strip().splitlines()
+        if len(lines) < 3 or not lines[0].startswith("COORDINATOR: Coordinator update - Step settings #"):
+            continue
+        receipt = re.fullmatch(r"Coordinator action: reply-([1-9][0-9]*)", lines[-1])
+        if not receipt or not lines[-2].startswith(STEP_SETTINGS_MARKER + " "):
+            continue
+        changes = json.loads(lines[-2].removeprefix(STEP_SETTINGS_MARKER + " "))
+        if not isinstance(changes, dict) or any(
+            stage not in allowed_values or not isinstance(value, str) or value not in allowed_values[stage]
+            for stage, value in changes.items()
+        ):
+            raise ValueError("Stored Coordinator step settings are invalid")
+        request_id = int(receipt[1])
+        for stage, value in changes.items():
+            if stage not in selections or request_id > selections[stage][0]:
+                selections[stage] = request_id, value
+    return selections
+
+
+def effective_step_settings(
+    control: dict, options: dict, *, changes: dict[str, str] | None = None, request_id: int = 0,
+) -> tuple[dict[str, str | None], set[str]]:
+    recorded = recorded_step_changes(control)
+    legacy = stored_agent_choices(control) or {}
+    for stage, value in (changes or {}).items():
+        if stage not in recorded or request_id > recorded[stage][0]:
+            recorded[stage] = request_id, value
+    settings = {}
+    explicit = set()
+    for stage, available in options.items():
+        saved = recorded.get(stage)
+        selected = saved[1] if saved else None
+        if not saved and stage in legacy:
+            legacy_agents = set(stage_agents(stage, legacy[stage]))
+            selected = next((name for name, agents in available.items() if set(agents) == legacy_agents), None)
+        if selected in available:
+            explicit.add(stage)
+        else:
+            selected = next(iter(available), None)
+        settings[stage] = selected
+    return settings, explicit

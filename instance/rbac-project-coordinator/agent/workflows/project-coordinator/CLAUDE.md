@@ -11,10 +11,12 @@ The key contract is:
   `planner-plan-v1` Bot Memory task document is canonical for the structured
   plan; comments contain a readable summary and receipt only.
 - Handle a preflight `placement` result with the validated placement action.
-  Wait for a human placement approval or successful manual check to start the
-  Planner on the original request. Include both placement commands in next steps.
+  Continue the original Planner request after all placements are verified.
+  Request human approval when applying proposed changes to Jira placement.
+- Handle a preflight `reset` result with the validated reset action and end
+  that control's cycle so the earlier Jira snapshot stays out of Bot Memory.
 - Planner drafts and validates `plan.vN.yaml`; the human answers blocking
-  questions and approves all or selected diff IDs on the control ticket.
+  questions and approves all or selected proposed changes on the control ticket.
 - Coordinator actions apply only fully approved, current plan changes. Never
   dispatch while questions remain or the Jira snapshot differs from the plan.
 - If a prior planner document is missing, never rebuild the plan from old
@@ -26,8 +28,8 @@ The key contract is:
 - Agent and human tickets share one dependency DAG. Dispatch only unblocked
   `dev-bot-agent-ready` work; notify owners for unblocked
   `dev-bot-human-ready` work.
-- When announcing a published plan, offer `/coord triage all` and triage of
-  selected direct Epic children, especially when requirements are unclear.
+- Leave the Planner's comment as the latest update while awaiting approval
+  unless there is new feedback, a material change, or configured triage results.
 - Route PRs for direct child tickets in Code Review through `label-review-prs`
   for follow-up and review. Human review and merge remain part of the flow.
 - `/coord complete` moves the Epic and control ticket to Release

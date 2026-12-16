@@ -48,7 +48,8 @@ def git_catalog(tmp_path, monkeypatch):
     def local_git(directory, *args):
         if "fetch" in args:
             fetches.append(args)
-            assert args[-2:] == ("https://example.invalid/example/project.git", "main")
+            assert args[-1] == "main"
+            assert args[-2] in {"https://example.invalid/example/project.git", "ssh://git@example.invalid/example/project.git"}
             git(directory, "-c", "protocol.file.allow=always", "fetch", "--no-tags", "--depth=1", "--", str(repo), "main")
             return b""
         return original(directory, *args)
@@ -70,6 +71,15 @@ def test_gitlab_catalog_is_used_by_coordinator_registry_and_review(git_catalog):
     assert actions.bot_registry() == content
     assert review_config.repository_team_config("project-kessel/insights-rbac")["jira_team_id"] == "team-1"
     assert len(fetches) == 1
+    assert fetches[0][-2] == "https://example.invalid/example/project.git"
+
+
+def test_host_ssh_fetch_uses_same_catalog_ref_and_path(git_catalog):
+    content, fetches = git_catalog
+    assert json.loads(catalog.fetch_gitlab_catalog_over_ssh(URL)) == content
+    assert len(fetches) == 1
+    assert fetches[0][-2] == "ssh://git@example.invalid/example/project.git"
+    assert "protocol.ssh.allow=always" in fetches[0]
 
 
 @pytest.mark.parametrize("kind", ["blob", "raw"])

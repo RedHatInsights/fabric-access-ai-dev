@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path.cwd() / "presets" / "shared" / "preflight"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project-coordinator"))
 from actions import (  # noqa: E402
     COMMAND_HELP_FOOTER, bot_registry, comment_control, coordinator_repositories, coordinator_trigger_label,
-    delegated_handoff_labels, implementation_bot, require_config,
+    delegated_handoff_labels, implementation_bot, report_coordinator_failure, require_config,
 )
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_helpers import (  # noqa: E402
@@ -30,6 +30,7 @@ from coordinator_helpers import (  # noqa: E402
     comment_body,
     comments,
     delegated_implementations,
+    get_issue_with_history,
     is_bot_authored,
     is_plan_repo_label,
     key_of,
@@ -39,8 +40,10 @@ from coordinator_helpers import (  # noqa: E402
     planner_focus,
     planner_question_answers,
     planner_receipt,
+    pending_reset_request,
     planner_receipt_input,
     implementation_children,
+    is_control_ticket,
     linked_issues,
     planner_ticket_snapshot,
     search_all,
@@ -50,15 +53,18 @@ from coordinator_helpers import (  # noqa: E402
     value,
 )
 from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
-from plan_contract import load_plan, render_approval_sections, validate_plan  # noqa: E402
+from plan_contract import excluded_from_execution, load_plan, render_approval_sections, validate_plan  # noqa: E402
 from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
 import placement  # noqa: E402
 from repository_review import render_review, render_team_suggestions, unresolved_tickets, validate_review  # noqa: E402
 
-COMMENT_LIMIT = 100
 REVIEW_AGENT = Path(__file__).resolve().parents[4] / "rbac-config-review" / "agent"
 PARENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
+
+
+class PlannerRequestChanged(RuntimeError):
+    """The queued request is obsolete or the draft needs to be refreshed."""
 
 
 def in_sandbox() -> bool:
@@ -151,9 +157,10 @@ def call(tool: str, args: dict) -> dict:
 
 
 def get_issue(key: str, *, comments: bool = False, fields: str = "*all") -> dict:
-    issue = call("jira_get_issue", {
-        "issue_key": key, "fields": fields, "comment_limit": COMMENT_LIMIT if comments else 0,
-    })
+    if comments:
+        issue = get_issue_with_history(key, fields, jira_call)
+    else:
+        issue = call("jira_get_issue", {"issue_key": key, "fields": fields, "comment_limit": 0})
     if key_of(issue) != key:
         raise RuntimeError(f"Jira response did not contain issue {key}")
     return issue
@@ -290,12 +297,14 @@ def current_request(
         or not parent
         or (recorded_parent and recorded_parent != parent)
     ):
-        raise RuntimeError(f"{control_key}: the control label or parent changed after preflight")
+        raise PlannerRequestChanged(f"{control_key}: the control label or parent changed after preflight")
     items = comments(control)
+    if pending_reset_request(items):
+        raise PlannerRequestChanged(f"{control_key}: wait for the Coordinator to complete the reset")
     matched = [item for item in items if str(item.get("id") or "") == comment_id]
     focus = planner_focus(matched[0]) if len(matched) == 1 else None
     if focus is None:
-        raise RuntimeError(f"{control_key}: planner command comment was removed or changed")
+        raise PlannerRequestChanged(f"{control_key}: planner command comment was removed or changed")
     team = bot_team_config("rbac-project-coordinator")
     team_field_id = team["jira_team_field_id"]
     if control_key.split("-", 1)[0] != team["jira-project"]:
@@ -319,10 +328,10 @@ def current_request(
         and saved_plan["data"]["request_comment_id"] == comment_id
         and saved_plan["data"]["status"] == "prepared"
     ):
-        raise RuntimeError(f"{control_key}: that planner command already has a published plan")
+        raise PlannerRequestChanged(f"{control_key}: that planner command already has a published plan")
     command_index = items.index(matched[0])
     if not has_receipt and any(planner_focus(item) is not None for item in items[command_index + 1:]):
-        raise RuntimeError(f"{control_key}: a newer planner command superseded this request")
+        raise PlannerRequestChanged(f"{control_key}: a newer planner command superseded this request")
     previous_plan_index = None
     previous_plan = {}
     previous_review = None
@@ -335,7 +344,7 @@ def current_request(
             if state["request_comment_id"] != comment_id and any(
                 receipt_matches_draft(item, state["request_comment_id"], state) for item in items
             ):
-                raise RuntimeError(f"{control_key}: recover the earlier published plan receipt first")
+                raise PlannerRequestChanged(f"{control_key}: recover the earlier published plan receipt first")
             plan_version = state["plan_version"]
             prior_review = state.get("previous_repository_review")
             if prior_review:
@@ -351,7 +360,7 @@ def current_request(
                 ), None)
         else:
             if state["request_comment_id"] == comment_id:
-                raise RuntimeError(f"{control_key}: that planner command already has a published plan")
+                raise PlannerRequestChanged(f"{control_key}: that planner command already has a published plan")
             pending_review = state.get("pending_repository_review")
             plan_version = pending_review["plan_version"] if pending_review else state["plan_version"] + 1
             previous_plan = state["plan"]
@@ -433,6 +442,20 @@ def current_request(
     if re.fullmatch(r"customfield_\d+", team_field_id):
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
         children = implementation_children(siblings, control, team_field_id, control_label)
+        control_keys = {key_of(control)} | {
+            key_of(item) for item in siblings
+            if parent_key(item) == parent and is_control_ticket(item, control_label)
+        }
+        obsolete_questions = {
+            item["id"] for item in prior_questions
+            if item.get("ticket_ids") and control_keys.issuperset(item["ticket_ids"])
+        }
+        prior_questions = [item for item in prior_questions if item["id"] not in obsolete_questions]
+        answers = {key: answer for key, answer in answers.items() if key not in obsolete_questions}
+        carried_resolutions = [
+            record for record in carried_resolutions
+            if record["resolution"]["question_id"] not in obsolete_questions
+        ]
         if placement.enabled():
             try:
                 placement.require_accepted(
@@ -446,7 +469,7 @@ def current_request(
                         "action_id": f"placement-result-{comment_id}-{exc.command_id}",
                         "comment_type": "Ticket placement",
                         "body": str(exc),
-                        "next_steps": ["Review the Jira Team and repo labels, then post /coord placement check."],
+                        "next_steps": ["Review the Jira Team and repo labels, then post /coord placement status."],
                     }, require_config())
                 raise
         implementation_tickets = [
@@ -482,6 +505,12 @@ def current_request(
         }
     implementation = implementation_bot()
     catalog = bot_registry()
+    placement_teams = {}
+    if placement.enabled():
+        for (owner_id, repo), name in placement.catalog_pairs(
+            catalog, load_project_repos(), team_field_id, team["jira-project"],
+        ).items():
+            placement_teams.setdefault(repo, {})[owner_id] = name
     agent_name = next(name for name, agent in catalog["agents"].items() if agent == implementation)
     native_repositories = set(load_project_repos()) & coordinator_repositories() & {
         repo["name"] for repo in implementation["repositories"]
@@ -490,7 +519,7 @@ def current_request(
     delegated = {}
     warnings = []
     for repository, route in delegated_implementations().items():
-        if route["team_id"] not in child_teams:
+        if route["team_id"] not in child_teams and route["team_id"] not in placement_teams.get(repository, {}):
             continue
         try:
             delegated_handoff_labels(repository, route, catalog)
@@ -507,6 +536,7 @@ def current_request(
         agent = catalog["agents"][route["agent"]]
         agent_routes[name] = {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]}
     available_repositories = native_repositories | delegated.keys()
+    available_repositories.update(placement_teams.keys() & repo_catalog.keys())
     if placement.enabled():
         available_repositories.update(
             label[5:] for ticket in implementation_tickets for label in ticket["repo_labels"]
@@ -515,7 +545,7 @@ def current_request(
     data = {
         "control_key": control_key,
         "comment_id": comment_id,
-        **({"placement_required": True} if placement.enabled() else {}),
+        **({"placement_required": True, "placement_teams": placement_teams} if placement.enabled() else {}),
         "plan_version": plan_version,
         "control": control_context,
         "parent": parent_context,
@@ -552,7 +582,7 @@ def current_manifest_request(manifest: dict) -> dict:
     parent = manifest.get("parent") or {}
     request = current_request(manifest["control_key"], manifest["comment_id"], manifest.get("parent_key") or parent.get("key"))
     if manifest["request_id"] != request["request_id"]:
-        raise RuntimeError(f"{manifest['control_key']}: the planner inputs changed after the review was drafted")
+        raise PlannerRequestChanged(f"{manifest['control_key']}: the planner inputs changed after the review was drafted")
     return request
 
 
@@ -588,6 +618,7 @@ def planner_validation_manifest(manifest: dict) -> dict:
         "plan_version": manifest["plan_version"],
         "control_team_id": (manifest.get("team") or {}).get("jira_team_id", ""),
         **({"placement_required": True} if manifest.get("placement_required") else {}),
+        **({"placement_teams": manifest["placement_teams"]} if "placement_teams" in manifest else {}),
         "parent": {"key": manifest.get("parent_key") or parent.get("key")},
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),
@@ -681,11 +712,13 @@ def stage_repository_review(manifest: dict, record: dict) -> dict:
 
 def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    request = current_manifest_request(manifest)
+    if request.get("placement_required"):
+        return {"status": "skipped", "reason": "placement_confirmed"}
     review = load_plan(review_path.read_text(encoding="utf-8"))
     errors = validate_review(review, manifest)
     if errors:
         raise ValueError("Repository review invalid: " + "; ".join(errors))
-    request = current_manifest_request(manifest)
     selected = repository_label_hints(manifest)
     missing_labels = sorted({
         f"repo:{item['repository']}" for item in review["tickets"]
@@ -804,6 +837,8 @@ def require_repository_review(manifest: dict, plan: dict | None) -> dict:
         ticket = plan_tickets.get(ticket_id)
         if not ticket:
             raise ValueError(f"Plan omits repository-reviewed ticket {ticket_id}")
+        if excluded_from_execution(ticket):
+            continue
         routing = ticket.get("routing") or {}
         if repository is not None and routing.get("repository") != repository:
             raise ValueError(f"{ticket_id} repository differs from the published repository review; request a new plan")
@@ -832,7 +867,7 @@ def publish(manifest_path: Path) -> dict:
     errors = validate_plan(plan_data, manifest)
     if errors:
         raise ValueError("Plan validation failed: " + "; ".join(errors))
-    plan_body = render_approval_sections(plan_data)
+    plan_body = render_approval_sections(plan_data, manifest)
     team_suggestions = render_team_suggestions(manifest)
     if team_suggestions:
         plan_body += "\n\n" + team_suggestions
@@ -845,16 +880,30 @@ def publish(manifest_path: Path) -> dict:
     if request.get("recovered"):
         return {**request, "warnings": manifest["warnings"]}
     if manifest["request_id"] != request["request_id"]:
-        raise RuntimeError(f"{control_key}: the planner inputs changed after the plan was drafted")
-    repository_review = require_repository_review(manifest, plan_data)
+        raise PlannerRequestChanged(f"{control_key}: the planner inputs changed after the plan was drafted")
     parent_key_value = request["parent"]["key"]
     saved = read_state(control_key, parent_key_value)
+    current = saved["data"] if saved else None
+    placed = request.get("placement_required", False)
+    same_request = current is not None and current["request_comment_id"] == str(comment_id)
+    same_prepared_input = (
+        same_request and current["status"] == "prepared"
+        and current.get("publication_input", manifest["request_id"]) == manifest["request_id"]
+    )
+    if not placed:
+        repository_review = require_repository_review(manifest, plan_data)
+    elif same_prepared_input:
+        # Preserve a draft prepared before repository review became optional for placed tickets.
+        repository_review = current["repository_review"]
+    else:
+        repository_review = None
     if saved is None:
         previous_repository_review = None
-    elif saved["data"]["request_comment_id"] == str(comment_id):
-        previous_repository_review = saved["data"].get("previous_repository_review")
+    elif current["status"] != "published":
+        previous_repository_review = current.get("previous_repository_review")
     else:
-        previous_repository_review = saved["data"].get("repository_review")
+        previous_repository_review = current.get("repository_review")
+    validation_manifest = planner_validation_manifest({**manifest, **request} if placed else manifest)
     document = {
         "schema_version": 1,
         "task_key": control_key,
@@ -868,27 +917,26 @@ def publish(manifest_path: Path) -> dict:
         "input_snapshot_hash": manifest["ticket_snapshot_hash"],
         "ticket_snapshot": manifest.get("ticket_snapshot", {}),
         "validation_manifest": (
-            repository_review["validation_manifest"] if repository_review else planner_validation_manifest(manifest)
+            repository_review["validation_manifest"] if repository_review else validation_manifest
         ),
         "repository_review": repository_review,
         "previous_repository_review": previous_repository_review,
         "pending_repository_review": None,
         "plan": plan_data,
     }
-    if saved and saved["data"]["request_comment_id"] == comment_id:
-        current = saved["data"]
+    if same_request:
         if current["status"] == "published":
-            raise RuntimeError(f"{control_key}: that planner command already has a published plan")
+            raise PlannerRequestChanged(f"{control_key}: that planner command already has a published plan")
         live_comments = comments(get_issue(control_key, comments=True))
         recovered = recover_prepared_publication(control_key, current, live_comments, comment_id)
         if recovered is not None:
             return {**recovered, "warnings": manifest["warnings"]}
-        if current["status"] == "prepared":
+        if current["status"] == "prepared" and (not placed or same_prepared_input):
             if "publication_input" not in current:
                 document.pop("publication_input")
             if current != document:
                 raise RuntimeError("Saved prepared planner document differs from the validated draft")
-        if current["status"] == "mapping" and current.get("pending_repository_review") != repository_review:
+        if not placed and current["status"] == "mapping" and current.get("pending_repository_review") != repository_review:
             raise RuntimeError("Saved repository review differs from the validated draft")
         if any(receipt_matches_draft(item, comment_id, current) for item in live_comments):
             raise RuntimeError("A Jira publication receipt exists without a matching prepared plan")
@@ -906,25 +954,25 @@ def publish(manifest_path: Path) -> dict:
         selection = ",".join(question_keys[:3] or existing_keys[:1])
         offer = "Start with tickets that have blocking questions" if question_keys else "Check a specific ticket"
         body += (
-            f"- {offer} with `/coord triage {selection}`. "
-            "Use `/coord triage all` to check every direct Epic child.\n"
+            f"- {offer} with /coord triage {selection}. "
+            "Use /coord triage all to check every direct Epic child.\n"
         )
     if plan_data.get("questions"):
         body += (
-            "- Answer blocking questions in one comment with a line like `answer Q-1: <answer>` "
-            "for each question. Then request `/coord plan` to publish the revised plan.\n"
+            "- Answer blocking questions in one comment with a line like answer Q-1: <answer> "
+            "for each question. Then request /coord plan to publish the revised plan.\n"
         )
     if plan_data.get("diff"):
         body += (
-            "- After all blocking questions are resolved, approve all proposed changes with `approve all`, "
-            "or approve selected diff IDs with `approve D1,D2`.\n"
+            "- After all blocking questions are resolved, approve all proposed changes with /coord plan approve all, "
+            "or select changes by ID with /coord plan approve D1,D2.\n"
             "- The coordinator applies approved changes and dispatches unblocked agent tickets.\n"
         )
     elif not plan_data.get("questions"):
         if plan_data.get("tickets"):
-            body += "- Post `approve all` to apply the plan and start eligible implementation work.\n"
+            body += "- Post /coord plan approve all to apply the plan and start eligible implementation work.\n"
         else:
-            body += "- Provide project scope and request `/coord plan` again.\n"
+            body += "- Provide project scope and request /coord plan again.\n"
     if plan_data.get("tickets"):
         catalog = bot_registry()
         implementations = alternative_agents(catalog, "implementation", plan_data["tickets"])
@@ -933,14 +981,15 @@ def publish(manifest_path: Path) -> dict:
         default_review = DEFAULT_AGENTS["review"]
         body += f"- **Implementation** defaults to `{default_implementation}` for the control Team's tickets."
         if implementations:
-            commands = ", ".join(f"`implementation: {name}`" for name in implementations)
+            commands = ", ".join(f"implementation: {name}" for name in implementations)
             body += f" Add {commands} below your approval to choose an alternative."
         body += f"\n- **Review** defaults to `{default_review}`."
+        body += " Use /coord steps to view or change this control ticket’s Review setting."
         if reviewers:
-            commands = ", ".join(f"`review: {name}`" for name in reviewers)
+            commands = ", ".join(f"review: {name}" for name in reviewers)
             body += (
                 f" Add {commands} below your approval to choose another reviewer, "
-                f"or use `review: {default_review}, {reviewers[0]}` to run both on the same PR."
+                f"or use review: {default_review}, {reviewers[0]} to run both on the same PR."
             )
         body += "\n"
     body += "\n"
@@ -950,7 +999,7 @@ def publish(manifest_path: Path) -> dict:
     body += f"{PLANNER_RECEIPT} {comment_id}"
     # Store the validated plan before publishing its readable Jira summary.
     # The task document is the durable source; Jira carries the request receipt.
-    store_state(control_key, document)
+    store_state(control_key, document, restart_from=saved if placed and current != document else None)
     comment = call("jira_add_comment", {"issue_key": control_key, "comment": body})
     published = dict(document)
     published["status"] = "published"
@@ -977,7 +1026,10 @@ def main() -> None:
     review.add_argument("manifest", type=Path)
     review.add_argument("review", type=Path)
     args = parser.parse_args()
+    control_key = getattr(args, "control_key", None)
     try:
+        if args.action in {"publish", "review-repositories"}:
+            control_key = json.loads(args.manifest.read_text(encoding="utf-8"))["control_key"]
         if args.action == "build":
             from build_planner_context import build_context
 
@@ -994,9 +1046,14 @@ def main() -> None:
                 print(json.dumps(result))
                 raise SystemExit(2)
         print(json.dumps(result))
+    except placement.PlacementConfirmationPending:
+        print(json.dumps({"status": "waiting_for_placement"}))
     except InactiveCoordinatorTask:
         print(json.dumps({"status": "skipped", "reason": "inactive_task"}))
-    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+    except (PlannerRequestChanged, ValueError, KeyError) as exc:
+        parser.exit(1, f"Planner: {exc}\n")
+    except Exception as exc:
+        report_coordinator_failure(control_key, f"planner {args.action}", exc)
         parser.exit(1, f"Planner: {exc}\n")
     finally:
         jira_cleanup()

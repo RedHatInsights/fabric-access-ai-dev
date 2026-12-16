@@ -22,6 +22,7 @@ MAX_DOC_FILES = 20
 MAX_DOC_BYTES = 128 * 1024
 MAX_TOTAL_DOC_BYTES = 512 * 1024
 SAFE_ERRORS = (ContextError, OSError, ValueError, subprocess.TimeoutExpired)
+GITHUB_AUTH_ERROR = re.compile(r"\bHTTP 401\b|could not read Username|Authentication failed", re.I)
 DOC_DECLARATION = re.compile(r"^[ \t]*project documentation[ \t]*:[ \t]*(.*)$", re.I | re.M)
 FILTER_DECLARATION = re.compile(r"^[ \t]*project documentation filter[ \t]*:[ \t]*(.*)$", re.I | re.M)
 JIRA_KEY = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", re.IGNORECASE | re.ASCII)
@@ -357,14 +358,23 @@ def review_sources(labels: list[str], directory: Path) -> tuple[list[dict], list
         repo_jobs = [(item["repo"], pool.submit(checkout, i, item)) for i, item in enumerate(repos.values())]
         doc_jobs = [(url, pool.submit(fetch, i, url, name)) for i, (url, name) in enumerate(docs.items())]
         results = []
+        authentication_failed = False
         for jobs in (repo_jobs, doc_jobs):
             collection = []
             for name, job in jobs:
                 try:
                     collection.append(job.result())
                 except SAFE_ERRORS as exc:
-                    warnings.append(f"Could not load review context from `{name}`: {exc}.")
+                    if isinstance(exc, ContextError) and GITHUB_AUTH_ERROR.search(str(exc)):
+                        authentication_failed = True
+                    else:
+                        warnings.append(f"Could not load review context from `{name}`: {exc}.")
             results.append(collection)
+    if authentication_failed:
+        warnings.append(
+            "GitHub authentication failed while loading source or documentation. "
+            "Verify the GitHub credential used by the runner."
+        )
     return results[0], results[1], warnings
 
 
@@ -426,6 +436,7 @@ def build_context(
         "team": request["team"],
         "agent_routes": request["agent_routes"],
         **({"placement_required": True} if request.get("placement_required") else {}),
+        **({"placement_teams": request["placement_teams"]} if "placement_teams" in request else {}),
         **({"delegated_implementations": request["delegated_implementations"]}
            if request.get("delegated_implementations") else {}),
         "focus": request["focus"],
