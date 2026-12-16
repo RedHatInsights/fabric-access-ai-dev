@@ -1,0 +1,33 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/planner.ts b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+index b37bb80..247c254 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/planner.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+@@ -27,6 +27,14 @@ const REMOVED_ID = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/;
+ const PLAN_TICKET_LABEL = "plan-ticket:";
+ const COMMENT_ID = /^[1-9][0-9]*$/;
+ const CONTROL_KEY = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/;
++const JIRA_REFERENCE = /(?<![A-Za-z0-9_/-])([A-Z][A-Z0-9_]+-\d+(?:-\d+)*)(?![A-Za-z0-9_/-])/;
++
++function refinementSearchText(description: string): string {
++  // The Jira Markdown converter splits automatic issue links into their own
++  // nodes, and the MCP search response flattens them with line separators.
++  if (["\n", "`", "[", "*", "_", "<"].some((mark) => description.includes(mark))) return description;
++  return description.split(JIRA_REFERENCE).filter(Boolean).join("\n").trim();
++}
+-
++
+ function ticketSnapshot(value: unknown): Record<string, RecordData> | undefined {
+   const candidate = record(value);
+@@ -227,7 +235,11 @@ export function currentPlannerPlan(
+     const normalized = { ...source };
+     if (planned && (planned.action === "refine" || planned.action === "split")) {
+       if (typeof planned.summary === "string") normalized.summary = planned.summary.trim();
+-      if (typeof planned.description === "string") normalized.description = planned.description;
++      if (typeof planned.description === "string") {
++        const description = planned.description.trim();
++        normalized.description =
++          live.description === refinementSearchText(description) ? live.description : description;
++      }
+     }
+     const stableFields = [
+       "summary",
