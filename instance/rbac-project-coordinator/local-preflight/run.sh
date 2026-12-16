@@ -136,7 +136,11 @@ source = update_pattern(
 snapshot.write_text(source)
 PYTHON
 fi
-apply_rehor_patch "$runner_dir/fabric-project-state-open-tickets.patch"
+if ! grep -Fq 'const allowedBlockers = new Set([...sourceBlockers, ...plannedDependencies(key)]);' \
+    "$build_dir/packages/preflights/src/preflights/fabric-project-state/planner.ts"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-open-tickets.patch"
+fi
+apply_rehor_patch "$runner_dir/fabric-project-state-active-tickets.patch"
 
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"
