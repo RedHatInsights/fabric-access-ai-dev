@@ -95,9 +95,7 @@ from coordinator_tables import (  # noqa: E402
 )
 
 import placement  # noqa: E402
-from planner_memory_tools import (
-    InactiveCoordinatorTask, pause_active_task, require_active_task, resolve_memory_tools,
-)  # noqa: E402
+from planner_memory_tools import InactiveCoordinatorTask, require_active_task, resolve_memory_tools  # noqa: E402
 
 STATES = COORD_STATES
 IMPLEMENTATION_HANDOFF_STATE = Path("data/coordinator-handoffs")
@@ -2728,11 +2726,26 @@ def record_coordinator_failure(control_key: object, operation: str, error: Excep
 
     identity = {"external_key": control_key, "source_type": "jira"}
     failure = {"operation": operation, "error_type": type(error).__name__, "reason": reason}
-    if not pause_active_task(control_key, f"{operation}: {reason}"):
+
+    try:
+        task = require_active_task(control_key)
+    except InactiveCoordinatorTask:
+        return
+    if not task or task.get("status") not in {"in_progress", "pr_open", "pr_changes"}:
         return
 
     memory_call, cleanup = resolve_memory_tools()
     try:
+        # Set status alone so an intervening dashboard pause keeps its reason.
+        paused = memory_call("task_update", {**identity, "status": "paused"})
+        if (
+            not isinstance(paused, dict) or paused.get("external_key") != control_key
+            or paused.get("source_type") != "jira" or paused.get("instance_id") != task["instance_id"]
+            or paused.get("status") != "paused"
+        ):
+            raise RuntimeError("Bot Memory did not confirm the Coordinator task pause")
+        if paused.get("paused_reason"):
+            return
         try:
             receipt = call_write("jira_add_comment", {
                 "issue_key": control_key,
