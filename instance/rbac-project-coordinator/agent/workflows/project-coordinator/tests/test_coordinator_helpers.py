@@ -851,7 +851,8 @@ def test_approval_refuses_edits_to_children_closed_after_publication(jira_store,
     assert writes == []
 
 
-def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_store, monkeypatch):
+@pytest.mark.parametrize("different_jira_formats", [False, True])
+def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_store, monkeypatch, different_jira_formats):
     store, writes = jira_store
     control, ticket = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"]["labels"] = [CONFIG[0], "dev-bot-coordinator:needs-plan"]
@@ -862,6 +863,34 @@ def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_sto
         "description": "Refined description", "definition_of_done": ["Routing succeeds"],
         "verification": ["Check the routing result"],
     }
+    if different_jira_formats:
+        original = "Description\nBranch naming"
+        ticket["fields"].update(description=original, updated="2026-12-16T13:52:00Z")
+        planned["description"] = "Refined description. See RHCLOUD-104."
+        get_issue, search_all = actions.get_issue, actions.search_all
+
+        def issue_details(key):
+            item = get_issue(key)
+            if key != ticket_key:
+                return item
+            fields = item["fields"]
+            description = (
+                "## Description\n\n- Branch naming" if fields["description"] == original
+                else "Refined description. See [RHCLOUD-104](https://jira.example/browse/RHCLOUD-104)."
+            )
+            return {**item, "browse_url": f"https://jira.example/browse/{key}", "fields": {**fields, "description": description}}
+
+        def issue_search(query, fields="*all"):
+            if query == f'key = "{ticket_key}"':
+                return [ticket]
+            return [
+                {**item, "fields": {**item["fields"], "description": "Refined description. See \nRHCLOUD-104\n."}}
+                if item["key"] == ticket_key and item["fields"]["description"] == planned["description"] else item
+                for item in search_all(query, fields)
+            ]
+
+        monkeypatch.setattr(actions, "get_issue", issue_details)
+        monkeypatch.setattr(actions, "search_all", issue_search)
     add_planner_comment(control, [ticket], {
         ticket_key: {"phase": "phase:01", "repository": "rbac-config", "lane": "agent"},
     }, diff=[{"id": "D1", "ticket_id": ticket_key, "operation": "refine"}], tickets=[planned])
@@ -889,6 +918,22 @@ def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_sto
     assert result["handed_off"] == [ticket_key]
     assert any("Coordinator plan applied:" in comment["body"] for comment in coordinator.comments(control))
     assert sum("Coordinator plan application:" in comment["body"] for comment in coordinator.comments(control)) == 1
+
+
+@pytest.mark.parametrize("search_updated", ["2026-12-16T13:51:00Z", "2026-12-16T13:52:00Z"])
+def test_refinement_blocks_real_edits_and_outdated_search_results(jira_store, monkeypatch, search_updated):
+    store, writes = jira_store
+    control, ticket = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    ticket["fields"].update(description="## Updated requirements", updated="2026-12-16T13:52:00Z")
+    indexed = {
+        **ticket, "fields": {**ticket["fields"], "description": "Updated requirements", "updated": search_updated},
+    }
+    monkeypatch.setattr(actions, "search_all", lambda *_args: [indexed])
+    source = {"summary": ticket["fields"]["summary"], "description": "Original requirements"}
+    approved = {"action": "refine", "summary": "Refined summary", "description": "Refined description"}
+    with pytest.raises((RuntimeError, ValueError), match="disagree|changed while applying"):
+        actions.update_planned_ticket(control, ticket["key"], approved, source, CONFIG[0])
+    assert writes == []
 
 
 def test_review_label_is_added_to_matching_open_prs_only(jira_store, monkeypatch):

@@ -30,6 +30,7 @@ from coordinator_helpers import (  # noqa: E402
     HUMAN_ONLY_LABEL,
     HUMAN_READY_LABEL,
     JQL_VALUE_RE,
+    JIRA_REFERENCE_RE,
     OWN_COMMENT_PREFIX,
     NEEDS_INFO_LABEL,
     PHASE_RE,
@@ -68,6 +69,7 @@ from coordinator_helpers import (  # noqa: E402
     search_all,
     is_complete,
     requires_placement,
+    refinement_search_text,
     status_name,
     team_id,
     ticket_plan_digest,
@@ -523,9 +525,37 @@ def require_open_for_plan_edit(issue: dict, action: str) -> None:
         raise ValueError(f"{key_of(issue)} is completed. Cannot apply {action}. Run /coord plan again.")
 
 
-def update_planned_ticket(ticket_key: str, ticket: dict, source: dict) -> bool:
+def refinement_search_description(issue: dict) -> str:
+    """Read the same description format the Planner saved, for the same Jira revision."""
+    key = key_of(issue)
+    rows = search_all(f'key = "{key}"', "summary,description,updated")
+    if len(rows) != 1 or key_of(rows[0]) != key:
+        raise RuntimeError(f"Could not verify the planner snapshot for {key}")
+    projected = rows[0]
+    updated = value(issue, "updated")
+    if (not updated or value(projected, "updated") != updated
+            or value(projected, "summary") != value(issue, "summary")):
+        raise RuntimeError(f"Jira search and issue details disagree for {key}; retry the approved refinement")
+    return str(value(projected, "description") or "").strip()
+
+
+def matches_planned_description(issue: dict, planned: str) -> bool:
+    actual = str(value(issue, "description") or "").strip()
+    if actual == planned:
+        return True
+    # Jira can turn a bare issue key in approved text into a Markdown link
+    # when reading the issue back. Only unwrap links to the same Jira site's issue.
+    browse_url = str(issue.get("browse_url") or "")
+    base, _, key = browse_url.rpartition("/browse/")
+    if key == key_of(issue) and base.startswith(("http://", "https://")):
+        for reference in set(JIRA_REFERENCE_RE.findall(planned)):
+            actual = actual.replace(f"[{reference}]({base}/browse/{reference})", reference)
+    return actual == planned
+
+
+def update_planned_ticket(control: dict, ticket_key: str, ticket: dict, source: dict, control_label: str) -> bool:
     """Apply an approved refinement to an existing ticket's title and scope."""
-    issue = get_issue(ticket_key)
+    issue = checked_child(control, ticket_key, control_label)
     require_open_for_plan_edit(issue, ticket["action"])
     summary = str(ticket.get("summary") or "").strip()
     description = str(ticket.get("description") or "").strip()
@@ -533,12 +563,13 @@ def update_planned_ticket(ticket_key: str, ticket: dict, source: dict) -> bool:
         raise ValueError(f"{ticket_key} refinement needs a summary and description")
     current_summary = str(value(issue, "summary") or "").strip()
     current_description = str(value(issue, "description") or "").strip()
-    if current_summary == summary and current_description == description:
+    if current_summary == summary and matches_planned_description(issue, description):
         return False
-    if (current_summary, current_description) != (
-        str(source.get("summary") or "").strip(),
-        str(source.get("description") or "").strip(),
-    ):
+    original_summary = str(source.get("summary") or "").strip()
+    original_description = str(source.get("description") or "").strip()
+    if current_summary != original_summary:
+        raise ValueError(f"{ticket_key} changed while applying the approved refinement")
+    if current_description != original_description and refinement_search_description(issue) != original_description:
         raise ValueError(f"{ticket_key} changed while applying the approved refinement")
     call_write("jira_update_issue", {
         "issue_key": ticket_key,
@@ -547,7 +578,8 @@ def update_planned_ticket(ticket_key: str, ticket: dict, source: dict) -> bool:
     refreshed = get_issue(ticket_key)
     if str(value(refreshed, "summary") or "").strip() != summary:
         raise RuntimeError(f"Updated summary was not verified for {ticket_key}")
-    if str(value(refreshed, "description") or "").strip() != description:
+    if (not matches_planned_description(refreshed, description)
+            and refinement_search_description(refreshed) != refinement_search_text(description)):
         raise RuntimeError(f"Updated description was not verified for {ticket_key}")
     return True
 
@@ -1825,8 +1857,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
                 source = (planner_plan.get("input_ticket_snapshot") or {}).get(proposal_id)
                 if not isinstance(source, dict):
                     raise ValueError(f"Planner refinement {proposal_id} has no original ticket snapshot")
-                checked_child(control, proposal_id, control_label)
-                update_planned_ticket(proposal_id, planned, source)
+                update_planned_ticket(control, proposal_id, planned, source, control_label)
             elif action == "remove_from_epic" and proposal_id in child_keys:
                 checked_child(control, proposal_id, control_label)
                 remove_ticket_from_epic(proposal_id, parent)

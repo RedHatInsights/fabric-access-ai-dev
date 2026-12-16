@@ -73,6 +73,7 @@ PHASE_RE = re.compile(r"^phase:(\d{2})$")
 JQL_VALUE_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 COMPLETE_STATUSES = frozenset({"done", "closed", "resolved", "release pending"})
 COMPLETED_TICKET_EDIT_ACTIONS = frozenset({"refine", "split", "remove_from_epic"})
+JIRA_REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9_/-])([A-Z][A-Z0-9_]+-\d+(?:-\d+)*)(?![A-Za-z0-9_/-])")
 REVIEW_STATUSES = frozenset({"code review", "in review", "review"})
 START_STATUSES = frozenset({"new", "backlog", "refinement", "to do"})
 UNASSIGNED_MARKERS = frozenset({"", "unassigned", "unassigned user"})
@@ -845,6 +846,13 @@ def ticket_plan_digest(snapshot: dict[str, dict]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def refinement_search_text(description: str) -> str:
+    """Match the Jira search projection of automatic issue links in plain text."""
+    if any(mark in description for mark in ("\n", "`", "[", "*", "_", "<")):
+        return description
+    return "\n".join(filter(None, JIRA_REFERENCE_RE.split(description))).strip()
+
+
 def planner_ticket_snapshot(children: list[dict], team_field_id: str) -> dict[str, dict]:
     """Hash only ticket scope inputs; planner-assigned phase/repo labels are outputs."""
     snapshot = {}
@@ -1007,9 +1015,13 @@ def current_planner_plan(
                 stable_fields = {"priority", "issue_type", "team_id", "assignee", "related"}
                 planned = planned_by_id.get(key, {})
                 allowed_text = {(source.get("summary"), source.get("description"))}
-                if planned.get("action") in {"refine", "split"}:
-                    if applying:
-                        allowed_text.add(tuple(str(planned.get(field) or "").strip() for field in ("summary", "description")))
+                if applying and planned.get("action") in {"refine", "split"}:
+                    approved_summary = str(planned.get("summary") or "").strip()
+                    approved_description = str(planned.get("description") or "").strip()
+                    allowed_text.update({
+                        (approved_summary, approved_description),
+                        (approved_summary, refinement_search_text(approved_description)),
+                    })
                 live_text = (live.get("summary"), live.get("description"))
                 if live_text not in allowed_text or any(source.get(field) != live.get(field) for field in stable_fields):
                     valid = False
