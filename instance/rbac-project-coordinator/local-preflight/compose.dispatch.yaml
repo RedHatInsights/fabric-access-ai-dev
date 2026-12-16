@@ -1,0 +1,95 @@
+services:
+  dispatcher:
+    image: localhost/rbac-coordinator-preflight:local
+    command: ["node", "dispatcher.mjs"]
+    environment:
+      BOT_LABEL: ${LOCAL_COORDINATOR_LABEL:?Run ./run.sh to configure the local label}
+      AGENT_DISPATCHER_SERVICE_GATEWAY_URL: http://services-gateway:8080
+      BOT_MEMORY_URL: http://services-gateway:8080/memory/mcp
+      BOT_MEMORY_TOKEN: ${BOT_MEMORY_TOKEN:?Run ./run.sh to generate the local bearer}
+    depends_on:
+      services-gateway:
+        condition: service_healthy
+      coordinator:
+        condition: service_healthy
+    volumes:
+      - ../agent:/config/instance/rbac-project-coordinator/agent:ro
+    read_only: true
+
+  coordinator:
+    build:
+      context: ${REHOR_PREFLIGHT_BUILD_CONTEXT:?Run ./run.sh to stage the Rehor checkout}
+      dockerfile: dev-bot/Dockerfile.runner
+    entrypoint: ["/usr/local/bin/tini", "--", "/usr/local/bin/node", "/local/coordinator-service.mjs"]
+    environment:
+      LOCAL_DISPATCH_TOKEN: ${BOT_MEMORY_TOKEN:?Run ./run.sh to generate the local bearer}
+      BOT_INSTANCE_ID: Bob a Bot
+      BOT_LABEL: ${LOCAL_COORDINATOR_LABEL:?Run ./run.sh to configure the local label}
+      BOT_CONFIG_PATH: instance/rbac-project-coordinator
+      BOT_COORDINATOR_PLACEMENT_REQUIRED: "true"
+      BOT_MEMORY_URL: http://memory-server:8080/mcp
+      JIRA_MCP_URL: http://runtime-proxy:8444/mcp
+      REHOR_MODEL_PROXY_URL: http://runtime-proxy:8450/v1
+      REHOR_MODEL_PROXY_TOKEN: rehor-runtime
+      REHOR_OPENCODE_DEPLOYMENT_CONFIG: /home/botuser/app/instance/rbac-project-coordinator/opencode-deployment.json
+      EXECUTOR_ADDR: runtime-proxy:9090
+      FABRIC_PLANNER_DOCS_BASE_URL: ${FABRIC_PLANNER_DOCS_BASE_URL:-}
+      GH_USER_NAME: ${GH_USER_NAME:-platex-rehor-bot}
+      GH_USER_EMAIL: ${GH_USER_EMAIL:-platex-rehor-bot@users.noreply.github.com}
+      GL_USER_NAME: ${GL_USER_NAME:-platex-rehor-bot}
+      GL_USER_EMAIL: ${GL_USER_EMAIL:-platex-rehor-bot@users.noreply.github.com}
+      LOCAL_GITLAB_ENABLED: ${GITLAB_TOKEN:+true}
+    volumes:
+      - type: bind
+        source: ${REHOR_LOCAL_CATALOG_FILE:?Run ./run.sh to fetch the shared agent catalog}
+        target: /opt/rehor/app/instance/rbac-project-coordinator/shared-agents.yaml
+        read_only: true
+      - ../agent:/opt/rehor/app/instance/rbac-project-coordinator/agent:ro
+    depends_on:
+      memory-server:
+        condition: service_healthy
+      runtime-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8082/health').then(r => process.exit(r.ok ? 0 : 1))"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      - default
+      - memory
+    stop_grace_period: 30s
+
+  runtime-proxy:
+    build:
+      context: ${REHOR_PREFLIGHT_BUILD_CONTEXT:?Run ./run.sh to stage the Rehor checkout}/dev-bot/proxy
+      dockerfile: Dockerfile
+    environment:
+      EXECUTOR_LISTEN: ":9090"
+      GIT_AUTH_ENABLED: "true"
+      JIRA_URL: ${JIRA_URL:?locauthn must supply tokens:JIRA_URL}
+      JIRA_USERNAME: ${JIRA_USERNAME:?locauthn must supply tokens:JIRA_USER_REHOR}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:?locauthn must supply tokens:JIRA_API_TOKEN_REHOR}
+      GH_TOKEN: ${GH_TOKEN:?locauthn must supply tokens:GITHUB_TOKEN_REHOR}
+      GH_USERNAME: ${GH_USER_NAME:-platex-rehor-bot}
+      GITLAB_TOKEN: ${GITLAB_TOKEN:?locauthn must supply tokens:GITLAB_TOKEN_DDR}
+      GL_USERNAME: ${GL_USERNAME:?locauthn must supply tokens:GITLAB_USERNAME}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?locauthn must supply tokens:OPENAI_API_KEY}
+      OPENAI_ALLOWED_MODELS: gpt-6.1-sol,gpt-6.1-terra
+    healthcheck:
+      test: ["CMD", "python3.11", "-c", "import socket; [socket.create_connection(('127.0.0.1', port), 1).close() for port in (8444, 8450, 9090)]"]
+      interval: 2s
+      timeout: 4s
+      retries: 30
+
+  memory-server:
+    build:
+      target: memory-dashboard
+    ports:
+      - "127.0.0.1:${BOT_MEMORY_DASHBOARD_PORT:-18080}:8080"
+    networks:
+      - memory
+      - dashboard
+
+networks:
+  dashboard: {}

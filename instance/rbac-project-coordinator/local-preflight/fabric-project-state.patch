@@ -1,0 +1,390 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/packages/preflights/src/preflights/fabric-project-state/index.ts
+index 79bb122..0ac9a91 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -77,6 +77,13 @@ function newCoordinationComments(
+     throw new Error(`Invalid processed comment IDs on task for ${controlKey}`);
+   }
+   const processedIds = new Set(Array.isArray(processed) ? processed : []);
++  for (const comment of comments) {
++    if (comment.botAuthor !== true) continue;
++    const lastLine = comment.body.trim().split(/\r?\n/).at(-1)?.trim() ?? "";
++    const receipt =
++      /^Coordinator action: (?:reply|triage|list-(?:agents|tickets))-([1-9][0-9]*)$/.exec(lastLine);
++    if (receipt) processedIds.add(receipt[1]);
++  }
+   return comments
+     .filter(isCoordinationFeedback)
+     .filter(({ id }) => !processedIds.has(id))
+@@ -99,44 +106,57 @@ function planRoute(
+   const proposal = comments.findIndex(
+     (item) => placementMarker(item) === `placement-proposal-${requestId}`,
+   );
+-  if (proposal === -1) return { placement };
++  const requestIndex = comments.findIndex((item) => item.id === requestId);
++  const autoReady = comments.findIndex(
++    (item, index) =>
++      index > requestIndex && placementMarker(item) === `placement-ready-${requestId}-${requestId}`,
++  );
++  const anchor = proposal === -1 ? autoReady : proposal;
++  if (anchor === -1) return { placement };
+   const command = comments
+-    .slice(proposal + 1)
++    .slice(anchor + 1)
+     .reverse()
+     .find(isPlacementCommand);
+-  if (!command) return undefined;
+-  const operationId = `${requestId}-${command.id}`;
++  if (!command && autoReady === -1) return undefined;
++  const operationId = `${requestId}-${command?.id ?? requestId}`;
+   const ready = `placement-ready-${operationId}`;
+   const rejected = `placement-result-${operationId}`;
+   const result = comments
+-    .slice(comments.indexOf(command) + 1)
++    .slice((command ? comments.indexOf(command) : requestIndex) + 1)
+     .reverse()
+     .map(placementMarker)
+     .find((marker) => marker === ready || marker === rejected);
+   if (result === ready) return { planner };
+-  if (result === rejected) return undefined;
++  if (result === rejected || !command) return undefined;
+   return { placement: { ...placement, request_comment_id: command.id } };
+ }
+
+-// Placement offers can fail before either Jira or Bot Memory records the outcome.
+-const placementOffers = new Map<string, number>();
++// A run can fail before Jira or Bot Memory records its outcome.
++const requestOffers = new Map<string, number>();
+
+-function placementRetry(
++function requestRetry(
+   instanceId: string,
+   route: PlanRoute,
++  comments: readonly CommentRecord[],
+   minutes: number | undefined,
+ ): { waiting: boolean; onSandboxProvisioned?: () => void } {
+-  if (!("placement" in route) || minutes === undefined) return { waiting: false };
+-  const { control_key, plan_comment_id, request_comment_id } = route.placement;
+-  const key = JSON.stringify([instanceId, control_key, plan_comment_id, request_comment_id]);
++  if (minutes === undefined) return { waiting: false };
++  const humanComments =
++    "planner" in route
++      ? comments
++          .filter((comment) => comment.botAuthor === false && comment.authorId)
++          .map(({ id }) => id)
++          .sort()
++      : [];
++  const key = JSON.stringify([instanceId, route, humanComments]);
+   const now = Date.now();
+-  for (const [offer, expiry] of placementOffers) {
+-    if (expiry <= now) placementOffers.delete(offer);
++  for (const [offer, expiry] of requestOffers) {
++    if (expiry <= now) requestOffers.delete(offer);
+   }
+-  if (placementOffers.has(key)) return { waiting: true };
++  if (requestOffers.has(key)) return { waiting: true };
+   return {
+     waiting: false,
+-    onSandboxProvisioned: () => placementOffers.set(key, Date.now() + minutes * 60_000),
++    onSandboxProvisioned: () => requestOffers.set(key, Date.now() + minutes * 60_000),
+   };
+ }
+
+@@ -240,6 +260,19 @@ function cyclicDependencies(
+   return ready.length !== tickets.length;
+ }
+
++function hasUnfinishedPrerequisite(ticket: Ticket, byKey: ReadonlyMap<string, Ticket>): boolean {
++  const pending = [...ticket.blockers];
++  const visited = new Set<string>();
++  for (const key of pending) {
++    if (visited.has(key)) continue;
++    visited.add(key);
++    const blocker = byKey.get(key);
++    if (!blocker || !COMPLETE.has(blocker.status.toLowerCase())) return true;
++    pending.push(...blocker.blockers);
++  }
++  return false;
++}
++
+ function assess(
+   control: RecordData,
+   children: readonly RecordData[],
+@@ -264,7 +297,11 @@ function assess(
+   const allowed = params.placement_required
+     ? new Set(placementChildren.flatMap((issue) => [...repoNames(labels(issue))]))
+     : repoNames(controlLabels);
+-  if (!params.placement_required && !allowed.size)
++  if (
++    !params.placement_required &&
++    !allowed.size &&
++    (children.length || !plannerPlan.current || !plannerPlan.excluded_ticket_keys?.length)
++  )
+     gaps.push("Control ticket needs one or more allowed repo: labels");
+   const unknown = sorted([...allowed].filter((name) => !Object.hasOwn(repoMap, name)));
+   if (unknown.length) {
+@@ -297,7 +334,11 @@ function assess(
+       phases.set(phase, phaseTickets);
+     }
+   }
+-  if (!phases.has("phase:01") && (!params.placement_required || !tickets.some(complete)))
++  if (
++    (tickets.length || !plannerPlan.current || !plannerPlan.excluded_ticket_keys?.length) &&
++    !phases.has("phase:01") &&
++    (!params.placement_required || !tickets.some(complete))
++  )
+     gaps.push("No direct Epic child has phase:01");
+   if (cyclicDependencies(tickets, byKey))
+     gaps.push("Implementation ticket dependency links form a cycle");
+@@ -308,23 +349,18 @@ function assess(
+   const waiting: string[] = [];
+   const blocked_tickets: { key: string; reasons: string[] }[] = [];
+   const ready: { key: string; repo_candidates: string[] }[] = [];
+-  if (current && !gaps.length && (team || !params.placement_required)) {
++  if (!gaps.length && (team || !params.placement_required)) {
+     const humanOnly = new Set(
+       children.filter((issue) => labels(issue).includes(HUMAN_ONLY)).map(issueKey),
+     );
+-    for (const ticket of phases.get(current) ?? []) {
++    for (const ticket of tickets) {
+       if (
+         complete(ticket) ||
+         ticket.implementation_labeled ||
+         (params.placement_required && humanOnly.has(ticket.key))
+       )
+         continue;
+-      if (
+-        ticket.blockers.some((key) => {
+-          const blocker = byKey.get(key);
+-          return !blocker || !complete(blocker);
+-        })
+-      ) {
++      if (hasUnfinishedPrerequisite(ticket, byKey)) {
+         waiting.push(ticket.key);
+         continue;
+       }
+@@ -450,13 +486,14 @@ export const fabricProjectState = definePreflight({
+           // comment, same recorded task blockers) for the configured window,
+           // while a new human comment or changed blockers still wakes
+           // immediately through a different fingerprint.
+-          const { waiting, onSandboxProvisioned } = placementRetry(
++          const { waiting, onSandboxProvisioned } = requestRetry(
+             ctx.instanceId,
+             route,
+-            params.blocked_retry_minutes,
++            comments,
++            params.placement_required ? params.blocked_retry_minutes : undefined,
+           );
+           let paced = waiting;
+-          if ("planner" in route && blockedRetry) {
++          if (!paced && "planner" in route && blockedRetry) {
+             paced =
+               task !== undefined &&
+               blockedRetry.check(
+@@ -490,6 +527,7 @@ export const fabricProjectState = definePreflight({
+         comments: CommentRecord[];
+         task: Awaited<ReturnType<typeof ctx.memory.getTaskByKey>>;
+         plannerDocument: Awaited<ReturnType<typeof ctx.memory.getTaskDocument>>;
++        newComments: ReturnType<typeof newCoordinationComments>;
+       }[] = [];
+       for (const { control, comments, task } of scannedControls) {
+         const controlKey = issueKey(control);
+@@ -548,10 +586,11 @@ export const fabricProjectState = definePreflight({
+         if (planner) {
+           const route = planRoute(planner, comments, params.placement_required);
+           if (route) {
+-            const { waiting, onSandboxProvisioned } = placementRetry(
++            const { waiting, onSandboxProvisioned } = requestRetry(
+               ctx.instanceId,
+               route,
+-              params.blocked_retry_minutes,
++              comments,
++              params.placement_required ? params.blocked_retry_minutes : undefined,
+             );
+             if (!waiting)
+               return {
+@@ -565,20 +604,31 @@ export const fabricProjectState = definePreflight({
+         const coordinationComments = params.placement_required
+           ? comments.filter((comment) => !isPlacementCommand(comment))
+           : comments;
++        const newComments = newCoordinationComments(
++          controlKey,
++          coordinationComments,
++          taskMetadata?.processed_comment_ids,
++        );
++        const hasPublishedPlan =
++          record(plannerDocument?.data)?.status === "published" ||
++          !!taskMetadata?.approved_plan_snapshot_hash ||
++          comments.some((comment) => plannerReceipt(comment) !== null);
+         if (
+-          !planner &&
+-          blockedRequestCommentId &&
+-          newCoordinationComments(
+-            controlKey,
+-            coordinationComments,
+-            taskMetadata?.processed_comment_ids,
+-          ).length === 0
++          !newComments.length &&
++          ((!planner && blockedRequestCommentId) ||
++            (params.placement_required && !hasPublishedPlan))
+         )
+           continue;
+-        controls.push({ control, comments: coordinationComments, task, plannerDocument });
++        controls.push({
++          control,
++          comments: coordinationComments,
++          task,
++          plannerDocument,
++          newComments,
++        });
+       }
+       const projects: RecordData[] = [];
+-      for (const { control, comments, task, plannerDocument } of controls) {
++      for (const { control, comments, task, plannerDocument, newComments } of controls) {
+         const controlKey = issueKey(control);
+         operation = `assess Jira control ${controlKey}`;
+         requireFields(control, ["summary", "description", "status", "parent", teamFieldId]);
+@@ -605,11 +655,7 @@ export const fabricProjectState = definePreflight({
+               ...identity,
+               snapshot_hash,
+               error: "Control ticket has no parent issue",
+-              new_comments: newCoordinationComments(
+-                controlKey,
+-                comments,
+-                metadata?.processed_comment_ids,
+-              ),
++              new_comments: newComments,
+             });
+           continue;
+         }
+@@ -679,9 +725,15 @@ export const fabricProjectState = definePreflight({
+             issueDelegation(issue, teamFieldId, ctx.repos),
+           ]),
+         );
++        const excluded = new Set(
++          planner_plan.current && !planner_plan.questions?.length
++            ? planner_plan.excluded_ticket_keys
++            : [],
++        );
++        const executingChildren = children.filter((issue) => !excluded.has(issueKey(issue)));
+         const assessment = assess(
+           control,
+-          children,
++          executingChildren,
+           ctx.repos,
+           params,
+           team,
+@@ -705,7 +757,7 @@ export const fabricProjectState = definePreflight({
+         operation = `read GitHub PR snapshot for ${controlKey}`;
+         const pullRequests = await reads.prSnapshot(
+           assessment.allowed_repos,
+-          children,
++          executingChildren,
+           implementationLabel,
+           ctx.repos,
+           delegated,
+@@ -776,7 +828,12 @@ export const fabricProjectState = definePreflight({
+           typeof approvedHash === "string" && approvedHash !== plan_snapshot_hash;
+         const plan_change_required =
+           plan_approval_pending || approved_plan_snapshot_changed || has_ticket_delta;
+-        if (previous !== snapshot_hash || !assessment.state || planner_reinitialization_required) {
++        if (
++          previous !== snapshot_hash ||
++          (params.placement_required && newComments.length > 0) ||
++          (!params.placement_required && !assessment.state) ||
++          planner_reinitialization_required
++        ) {
+           projects.push({
+             ...identity,
+             parent_key: parent,
+@@ -792,11 +849,7 @@ export const fabricProjectState = definePreflight({
+             plan_change_required,
+             plan_approval_pending,
+             first_run: !previous,
+-            new_comments: newCoordinationComments(
+-              controlKey,
+-              comments,
+-              metadata?.processed_comment_ids,
+-            ),
++            new_comments: newComments,
+             open_pull_requests: pullRequests.tickets,
+             github_pr_errors: pullRequests.errors,
+             ...assessment,
+diff --git a/packages/preflights/src/preflights/fabric-project-state/planner.ts b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+index aa2b572..b37bb80 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/planner.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+@@ -52,6 +52,7 @@ export type PlannerPlan = {
+   questions?: unknown[];
+   assumptions?: unknown[];
+   tickets?: RecordData[];
++  excluded_ticket_keys?: string[];
+   state_missing?: boolean;
+   reinitialization_required?: boolean;
+   reinitialization_action_id?: string;
+@@ -134,10 +135,29 @@ export function currentPlannerPlan(
+     return phase;
+   };
+   const assignments: RecordData = {};
++  const excluded = new Set<string>();
+   for (const ticket of planTickets) {
+     const id = String(ticket.id ?? "");
+     const routing = record(ticket.routing);
+     if (!id || !routing) continue;
++    if (routing.lane === "excluded") {
++      if (
++        !expected.has(id) ||
++        ticket.action !== "keep" ||
++        !Array.isArray(ticket.criterion_ids) ||
++        ticket.criterion_ids.length !== 0 ||
++        !Array.isArray(ticket.dependencies) ||
++        ticket.dependencies.length !== 0 ||
++        ticket.parent_id ||
++        routing.repository != null ||
++        routing.agent != null ||
++        typeof routing.reason !== "string" ||
++        !routing.reason.trim()
++      )
++        return empty();
++      excluded.add(id);
++      continue;
++    }
+     assignments[id] = {
+       phase: `phase:${String(phaseOf(id)).padStart(2, "0")}`,
+       repository: placementRequired ? (routing.repository ?? "") : routing.repository,
+@@ -175,6 +195,7 @@ export function currentPlannerPlan(
+   const liveSnapshot = plannerTicketSnapshot(originalChildren, teamFieldId);
+   currentHash = planDigest(liveSnapshot);
+   const expectedPlanIds = new Set([...originalKeys, ...proposals, ...removed]);
++  for (const key of excluded) expectedPlanIds.delete(key);
+   const assignmentKeys = Object.keys(assignments);
+   let valid =
+     assignmentKeys.length === expectedPlanIds.size &&
+@@ -224,7 +245,7 @@ export function currentPlannerPlan(
+       )
+     )
+       valid = false;
+-    if (placementRequired) {
++    if (placementRequired && !excluded.has(key)) {
+       const issue = originalByKey.get(key);
+       const assignment = record(assignments[key]);
+       if (issue && requiresPlacement(issue)) {
+@@ -251,6 +272,11 @@ export function currentPlannerPlan(
+   for (const [ticketId, assignment] of Object.entries(assignments)) {
+     const item = record(assignment);
+     const original = originalByKey.get(ticketId);
++    if (
++      Array.isArray(item?.dependencies) &&
++      item.dependencies.some((key) => excluded.has(String(key)))
++    )
++      return empty();
+     const noRepository =
+       placementRequired &&
+       original &&
+@@ -322,5 +348,6 @@ export function currentPlannerPlan(
+     questions: Array.isArray(plan.questions) ? plan.questions : [],
+     assumptions: Array.isArray(plan.assumptions) ? plan.assumptions : [],
+     tickets: planTickets,
++    ...(excluded.size ? { excluded_ticket_keys: [...excluded].sort() } : {}),
+   };
+ }

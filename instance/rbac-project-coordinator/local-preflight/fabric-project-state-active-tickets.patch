@@ -1,0 +1,116 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/packages/preflights/src/preflights/fabric-project-state/index.ts
+index 86da4d5..1b7b88f 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -30,6 +30,7 @@ import {
+   isAssigned,
+   isCoordinationFeedback,
+   isPlacementCommand,
++  isPlanningTicket,
+   isPlanRepoLabel,
+   issueComments,
+   keyOf,
+@@ -330,21 +331,23 @@ function assess(
+   const byKey = new Map(tickets.map((ticket) => [ticket.key, ticket]));
+   const phases = new Map<string, Ticket[]>();
+   const complete = (ticket: Ticket) => COMPLETE.has(ticket.status.toLowerCase());
++  const planningKeys = new Set(children.filter(isPlanningTicket).map(issueKey));
+   for (const ticket of tickets) {
+     if (complete(ticket)) continue;
+-    const phase = ticket.phase_labels[0];
+-    if (ticket.phase_labels.length === 0) gaps.push(`${ticket.key} has no phase label`);
+-    else if (ticket.phase_labels.length > 1) gaps.push(`${ticket.key} has multiple phase labels`);
+-    else {
++    if (ticket.phase_labels.length === 1) {
++      const [phase] = ticket.phase_labels;
+       const phaseTickets = phases.get(phase) ?? [];
+       phaseTickets.push(ticket);
+       phases.set(phase, phaseTickets);
++    } else if (planningKeys.has(ticket.key)) {
++      const reason = ticket.phase_labels.length === 0 ? "no phase label" : "multiple phase labels";
++      gaps.push(`${ticket.key} has ${reason}`);
+     }
+   }
+   if (
+     (tickets.length || !plannerPlan.current || !plannerPlan.excluded_ticket_keys?.length) &&
+     !phases.has("phase:01") &&
+-    !tickets.some(complete)
++    planningKeys.size === tickets.length
+   )
+     gaps.push("No direct Epic child has phase:01");
+   if (cyclicDependencies(tickets, byKey))
+diff --git a/packages/preflights/src/preflights/fabric-project-state/planner.ts b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+index 26547b8..31dea24 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/planner.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+@@ -9,10 +9,10 @@ import { mcpDescription } from "./mcp.js";
+ import { descriptionText, planDigest, plannerTicketSnapshot } from "./plan.js";
+ import { issueKey } from "./reads.js";
+ import {
+-  COMPLETE,
+   type CommentRecord,
+   field,
+   HUMAN_ONLY,
++  isPlanningTicket,
+   isPlanRepoLabel,
+   keyOf,
+   labels,
+@@ -22,7 +22,6 @@ import {
+   type RecordData,
+   record,
+   requiresPlacement,
+-  statusName,
+ } from "./snapshot.js";
+ 
+ const PHASE = /^phase:\d{2}$/;
+@@ -191,9 +190,7 @@ export function currentPlannerPlan(
+       .map((ticket) => String(ticket.id ?? ""))
+       .filter((id) => REMOVED_ID.test(id)),
+   );
+-  const completedKeys = new Set(
+-    children.filter((child) => COMPLETE.has(statusName(child).toLowerCase())).map(issueKey),
+-  );
++  const planningKeys = new Set(children.filter(isPlanningTicket).map(issueKey));
+   const generated = new Map<string, string>();
+   for (const child of children) {
+     const key = issueKey(child);
+@@ -204,7 +201,7 @@ export function currentPlannerPlan(
+       if (!proposals.has(proposalId)) continue;
+       const marker = `Coordinator proposal: ${controlKey}#${state.published_comment_id} ${proposalId}`;
+       if (
+-        !completedKeys.has(key) ||
++        planningKeys.has(key) ||
+         descriptionText(mcpDescription(field(child, "description")))
+           .split(/\r?\n/)
+           .includes(marker)
+@@ -215,9 +212,7 @@ export function currentPlannerPlan(
+   const generatedKeys = new Set(generated.values());
+   const originalChildren = children.filter((child) => {
+     const key = issueKey(child);
+-    return (
+-      !generatedKeys.has(key) && (Object.hasOwn(sourceSnapshot, key) || !completedKeys.has(key))
+-    );
++    return !generatedKeys.has(key) && (Object.hasOwn(sourceSnapshot, key) || planningKeys.has(key));
+   });
+   const originalByKey = new Map(originalChildren.map((issue) => [issueKey(issue), issue]));
+   const originalKeys = new Set(originalByKey.keys());
+diff --git a/packages/preflights/src/preflights/fabric-project-state/snapshot.ts b/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
+index 9d913cd..9d1e3a4 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/snapshot.ts
+@@ -40,6 +40,15 @@ export const labels = (issue: RecordData): string[] => {
+ };
+ 
+ export const COMPLETE = new Set(["done", "closed", "resolved", "release pending"]);
++const REVIEW = new Set(["code review", "in review", "review"]);
++export const isPlanningTicket = (issue: RecordData): boolean => {
++  const status = statusName(issue).trim().toLowerCase();
++  return (
++    !COMPLETE.has(status) &&
++    !REVIEW.has(status) &&
++    !(status === "in progress" && isAssigned(field(issue, "assignee")))
++  );
++};
+ export const HUMAN_ONLY = "dev-bot-human-only";
+ export const requiresPlacement = (issue: RecordData): boolean =>
+   !COMPLETE.has(statusName(issue).toLowerCase()) && !labels(issue).includes(HUMAN_ONLY);
