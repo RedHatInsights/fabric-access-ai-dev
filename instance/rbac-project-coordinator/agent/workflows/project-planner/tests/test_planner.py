@@ -1237,16 +1237,24 @@ def test_planner_starts_from_version_one_after_a_verified_reset(planner, coordin
     assert request["prior_questions"] == request["answers"] == []
 
 
-@pytest.mark.parametrize("status", ["Closed", "Release Pending"])
-def test_planner_inventory_contains_only_open_epic_work(planner, jira, status):
+@pytest.mark.parametrize(("status", "assignee", "planned"), [
+    ("Closed", None, False),
+    ("Release Pending", None, False),
+    ("Code Review", None, False),
+    ("In Progress", {"accountId": "human"}, False),
+    ("In Progress", {"displayName": "Unassigned"}, True),
+    ("New", {"accountId": "human"}, True),
+])
+def test_planner_inventory_contains_work_still_in_scope(planner, jira, status, assignee, planned):
     store, _ = jira
     child = store["RHCLOUD-102"]
-    child["fields"]["status"] = {"name": status}
+    child["fields"].update(status={"name": status}, assignee=assignee)
 
     request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
 
-    assert request["implementation_tickets"] == []
-    assert request["ticket_snapshot"] == {}
+    expected = [child["key"]] if planned else []
+    assert [ticket["key"] for ticket in request["implementation_tickets"]] == expected
+    assert list(request["ticket_snapshot"]) == expected
 
 
 def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):

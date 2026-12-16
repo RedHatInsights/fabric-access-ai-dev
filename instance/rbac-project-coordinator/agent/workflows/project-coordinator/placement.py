@@ -5,10 +5,9 @@ import re
 import sys
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from coordinator_helpers import (
-    comment_body, comments, coordinator_request_line, is_bot_authored, is_complete,
+    comment_body, comments, coordinator_request_line, is_bot_authored, is_complete, is_planning_ticket,
     is_coordination_feedback, is_plan_repo_label, key_of, labels, parent_key, planner_focus,
     requires_placement, team_id, value,
 )
@@ -110,13 +109,13 @@ def assignments(children, field):
             "team": team_id(child, field),
             "repos": sorted({label[5:] for label in labels(child) if is_plan_repo_label(label)}),
         }
-        for child in children if requires_placement(child)
+        for child in children if is_planning_ticket(child) and requires_placement(child)
     }
 
 
-def without_completed_rows(rows, children):
-    completed = {key_of(child) for child in children if is_complete(child)}
-    return {key: row for key, row in rows.items() if key not in completed}
+def planning_rows(rows, children):
+    skipped = {key_of(child) for child in children if not is_planning_ticket(child)}
+    return {key: row for key, row in rows.items() if key not in skipped}
 
 
 def catalog_pairs(catalog, repositories, field, project):
@@ -130,37 +129,19 @@ def catalog_pairs(catalog, repositories, field, project):
     }
 
 
-def qualified_repo_aliases(repositories):
-    aliases = {}
-    for name, configured in repositories.items():
-        upstream = configured.get("upstream") if isinstance(configured, dict) else None
-        if not isinstance(upstream, str) or not upstream:
-            continue
-        path = urlsplit(upstream).path.strip("/").removesuffix(".git")
-        if "/" in path:
-            aliases[f"repo:{path.casefold()}"] = name
-    return aliases
-
-
-def qualified_repository(issue, aliases):
-    candidates = {label.casefold() for label in labels(issue) if label.startswith("repo:") and "/" in label}
-    return aliases.get(next(iter(candidates))) if len(candidates) == 1 else None
-
-
-def matches_placement_approval(issue, current, original, approved, aliases):
-    if current in (original, approved):
-        return True
-    # The implementation trigger can retain the configured upstream label
-    # after the short placement label is removed. Restore the approved short
-    # label below while preserving the trigger and the confirmed Jira Team.
-    return (
-        not current["repos"]
-        and current["team"] == approved["team"]
-        and approved["repos"] == [qualified_repository(issue, aliases)]
+def has_recorded_placement(issue, row):
+    return bool(row["team"]) or any(
+        label.casefold().startswith(("repo:", "team:")) for label in labels(issue)
     )
 
 
-def proposals(children, before, hints, pairs, aliases=None):
+def matches_placement_approval(issue, current, original, approved):
+    return current == approved or (
+        current == original and not has_recorded_placement(issue, current)
+    )
+
+
+def proposals(children, before, hints, pairs):
     repositories = {repo for _, repo in pairs}
 
     def mentioned_repositories(issue, field):
@@ -174,31 +155,16 @@ def proposals(children, before, hints, pairs, aliases=None):
     for child in children:
         key = key_of(child)
         current = before[key]
-        team = current["team"]
-        eligible_pairs = [pair for pair in pairs if not team or pair[0] == team]
-        qualified = qualified_repository(child, aliases or {}) if not current["repos"] else None
-        existing_repos = current["repos"] or ([qualified] if qualified else [])
-        title_repos = mentioned_repositories(child, "summary")
-        description_repos = mentioned_repositories(child, "description")
-        if team and eligible_pairs:
-            # min keeps the first catalog entry when the evidence is tied.
-            _, repo = min(eligible_pairs, key=lambda pair: (
-                pair[1] not in existing_repos, pair[1] not in title_repos,
-                pair[1] not in description_repos, pair[1] not in hints,
-            ))
-            rows[key] = {"team": team, "repos": [repo]}
+        if has_recorded_placement(child, current):
+            rows[key] = current
             continue
-
-        preferred = existing_repos or title_repos or description_repos or hints
-        candidates = [pair for pair in eligible_pairs if not preferred or pair[1] in preferred]
+        preferred = mentioned_repositories(child, "summary") or mentioned_repositories(child, "description") or hints
+        candidates = [pair for pair in pairs if not preferred or pair[1] in preferred]
         if len(candidates) == 1:
             team, repo = candidates[0]
             rows[key] = {"team": team, "repos": [repo]}
         else:
-            rows[key] = {
-                "team": current["team"],
-                "repos": current["repos"] if len(current["repos"]) == 1 else [],
-            }
+            rows[key] = current
     return rows
 
 
@@ -286,7 +252,7 @@ def require_accepted(control, request_id, children, field, pairs):
     live = assignments(children, field)
     if (
         not data or data["request"] != request_id or data["command"] != command_id
-        or not data["accepted"] or without_completed_rows(data["rows"], children) != live or gaps(live, pairs)
+        or not data["accepted"] or planning_rows(data["rows"], children) != live or gaps(live, pairs)
     ):
         raise PlacementConfirmationError(
             "Child placement is missing or changed. Check the Jira Team and repo on each child, then post /coord placement status.",
@@ -403,7 +369,6 @@ def run(actions, request, config):
     try:
         repositories = actions.load_project_repos()
         pairs = catalog_pairs(actions.bot_registry(), repositories, team_field, control_key.split("-", 1)[0])
-        aliases = qualified_repo_aliases(repositories)
     except (ValueError, KeyError, TypeError):
         return failed("The Coordinator could not load the Team and repository catalog.")
     try:
@@ -412,13 +377,16 @@ def run(actions, request, config):
         return failed("Bot Memory could not read the saved placement. The Planner is waiting for a successful check.")
     previous = stored["data"] if stored else None
     if not command_id and gaps(live, pairs):
-        if not previous or previous["request"] != request_id or set(previous["rows"]) != set(live):
+        if not previous or previous["request"] != request_id or previous["before"] != live or any(
+            previous["rows"].get(key) != current and has_recorded_placement(children_by_key[key], current)
+            for key, current in live.items()
+        ):
             try:
                 epic = actions.get_issue(epic_key)
             except Exception:
                 return failed("The Coordinator could not read the Epic from Jira.")
             hints = {label[5:] for issue in (epic, control) for label in labels(issue) if is_plan_repo_label(label)}
-            rows = proposals([children_by_key[key] for key in live], live, hints, pairs, aliases)
+            rows = proposals([children_by_key[key] for key in live], live, hints, pairs)
             previous = {
                 "control": control_key, "parent": epic_key, "request": request_id,
                 "command": None, "accepted": False, "before": live, "rows": rows,
@@ -442,13 +410,17 @@ def run(actions, request, config):
         if not previous or previous["request"] != request_id:
             post(reject, "The saved proposal is unavailable. Use /coord placement status to verify the current Jira assignments.", manual_steps)
             return {"status": "placement_incomplete"}
-        rows = without_completed_rows(previous["rows"], children)
-        before = without_completed_rows(previous["before"], children)
+        rows = planning_rows(previous["rows"], children)
+        before = planning_rows(previous["before"], children)
         added = sorted(live.keys() - rows.keys())
         removed = sorted(rows.keys() - live.keys())
+        for key in live.keys() & rows.keys():
+            # Use live manual placement and keep it out of this approval's writes.
+            if rows[key] == before[key] or has_recorded_placement(children_by_key[key], live[key]):
+                rows[key] = before[key] = live[key]
         changed = sorted(
             key for key in rows.keys() & live.keys()
-            if not matches_placement_approval(children_by_key[key], live[key], before[key], rows[key], aliases)
+            if not matches_placement_approval(children_by_key[key], live[key], before[key], rows[key])
         )
         if added or removed or changed:
             details = ["Placement needs another review. Check these tickets against the proposal:"]
@@ -458,10 +430,6 @@ def run(actions, request, config):
             post(reject, "\n".join(details), manual_steps)
             return {"status": "placement_incomplete", "tickets": sorted(added + removed + changed)}
     missing = gaps(rows, pairs)
-    if verb == "approve":
-        for key, row in rows.items():
-            if before[key]["team"] and row["team"] != before[key]["team"]:
-                missing[key] = "manual Jira confirmation of the existing Team assignment"
     if missing:
         post(reject, "These child tickets still need placement:\n\n" + "\n".join(
             f"- {key}: {problem}" for key, problem in missing.items()
@@ -473,14 +441,14 @@ def run(actions, request, config):
                 child = actions.checked_child(control, key, control_label)
             except Exception:
                 return failed(f"The Coordinator could not verify {key} in Jira before applying placement.")
-            if is_complete(child):
+            if not is_planning_ticket(child):
                 continue
             if control_label in labels(child) or not requires_placement(child):
                 return failed(f"{key} left the placement scope while the Coordinator was applying it.")
             current = assignments([child], team_field)[key]
             if current == row:
                 continue
-            if not matches_placement_approval(child, current, before[key], row, aliases):
+            if not matches_placement_approval(child, current, before[key], row):
                 post(reject, f"{key} changed while applying placement.", manual_steps)
                 return {"status": "placement_incomplete"}
             new_labels = [label for label in labels(child) if not is_plan_repo_label(label)]
@@ -498,8 +466,8 @@ def run(actions, request, config):
         )
     except Exception:
         return failed("The Coordinator could not verify the final placement in Jira.")
-    rows = without_completed_rows(rows, fresh)
-    before = without_completed_rows(before, fresh)
+    rows = planning_rows(rows, fresh)
+    before = planning_rows(before, fresh)
     if assignments(fresh, team_field) != rows:
         post(reject, "Jira assignments changed or could not be verified.", manual_steps)
         return {"status": "placement_incomplete"}

@@ -69,6 +69,7 @@ from coordinator_helpers import (  # noqa: E402
     planner_ticket_snapshot,
     search_all,
     is_complete,
+    is_planning_ticket,
     requires_placement,
     refinement_search_text,
     status_name,
@@ -524,6 +525,8 @@ def write_definition_of_done(issue_key: str, plan_version: object, ticket: dict,
 def require_open_for_plan_edit(issue: dict, action: str) -> None:
     if is_complete(issue):
         raise ValueError(f"{key_of(issue)} is completed. Cannot apply {action}. Run /coord plan again.")
+    if not is_planning_ticket(issue):
+        raise ValueError(f"{key_of(issue)} is already under implementation or review. Run /coord plan again.")
 
 
 def refinement_search_description(issue: dict) -> str:
@@ -1930,7 +1933,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     excluded = set(planner_plan.get("excluded_ticket_keys", []))
     execution_keys = {
         key_of(item) for item in children
-        if not is_complete(item) or key_of(item) in planner_plan["assignments"]
+        if is_planning_ticket(item) or key_of(item) in planner_plan["assignments"]
     } - excluded
     if execution_keys and (not phase_by_ticket or "phase:01" not in assignments):
         raise ValueError("Setup proposal must assign at least one phase:01 ticket")
@@ -1995,7 +1998,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     }
     for ticket_key, phase in phase_by_ticket.items():
         child = fresh_children[ticket_key]
-        if is_complete(child):
+        if not is_planning_ticket(child):
             continue
         existing = labels(child)
         existing_phases = {label for label in existing if PHASE_RE.fullmatch(label)}
@@ -2056,7 +2059,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     dependency_links_created: list[dict[str, str]] = []
     current_keys = {key_of(item) for item in fresh_children.values()}
     for blocked_key, assignment in planner_plan["assignments"].items():
-        if blocked_key not in current_keys or is_complete(fresh_children[blocked_key]):
+        if blocked_key not in current_keys or not is_planning_ticket(fresh_children[blocked_key]):
             continue
         for blocker_key in assignment.get("dependencies", []):
             if blocker_key not in current_keys or is_complete(fresh_children[blocker_key]):
@@ -2074,7 +2077,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             continue
         plan_id = str(planned_ticket.get("id") or "")
         ticket_key = plan_ticket_to_issue.get(plan_id, plan_id)
-        if ticket_key in current_keys - excluded and not is_complete(fresh_children[ticket_key]):
+        if ticket_key in current_keys - excluded and is_planning_ticket(fresh_children[ticket_key]):
             if write_definition_of_done(ticket_key, planner_plan.get("plan_version"), planned_ticket, plan_ref=plan_ref):
                 definitions_written.append(ticket_key)
     refreshed_control = get_issue(key_of(control))

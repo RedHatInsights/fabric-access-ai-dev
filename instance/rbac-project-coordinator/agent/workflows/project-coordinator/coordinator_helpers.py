@@ -377,6 +377,14 @@ def is_complete(issue: dict) -> bool:
     return status_name(issue).lower() in COMPLETE_STATUSES
 
 
+def is_planning_ticket(issue: dict) -> bool:
+    """Select Jira work whose placement and plan can still be revised."""
+    status = status_name(issue).strip().casefold()
+    return status not in COMPLETE_STATUSES | REVIEW_STATUSES and not (
+        status == "in progress" and is_assigned(value(issue, "assignee"))
+    )
+
+
 def requires_placement(issue: dict) -> bool:
     return not is_complete(issue) and HUMAN_ONLY_LABEL not in labels(issue)
 
@@ -997,13 +1005,13 @@ def current_planner_plan(
                     continue
                 # Older completed tickets can carry a reused P-number.
                 marker = f"Coordinator proposal: {key_of(control)}#{plan_comment_id} {proposal_id}"
-                if not is_complete(child) or marker in str(value(child, "description") or "").splitlines():
+                if is_planning_ticket(child) or marker in str(value(child, "description") or "").splitlines():
                     generated[proposal_id] = child_key
         generated_keys = set(generated.values())
         original_children = [
             child for child in children
             if key_of(child) not in generated_keys
-            and (key_of(child) in source_snapshot or not is_complete(child))
+            and (key_of(child) in source_snapshot or is_planning_ticket(child))
         ]
         original_by_key = {key_of(item): item for item in original_children}
         original_keys = set(original_by_key)
@@ -1162,19 +1170,21 @@ def evaluate(
         ticket["implementation_labeled"] = bool(release_labels.intersection(labels(issue)))
     by_key = {ticket["key"]: ticket for ticket in tickets}
     phases: dict[str, list[dict]] = defaultdict(list)
+    planning_keys = {key_of(issue) for issue in children if is_planning_ticket(issue)}
     for ticket in tickets:
         if ticket["status"].lower() in COMPLETE_STATUSES:
             continue
         phase_labels = ticket["phase_labels"]
-        if not phase_labels:
-            gaps.append(f"{ticket['key']} has no phase label")
-        if len(phase_labels) > 1:
-            gaps.append(f"{ticket['key']} has multiple phase labels")
+        if ticket["key"] in planning_keys:
+            if not phase_labels:
+                gaps.append(f"{ticket['key']} has no phase label")
+            elif len(phase_labels) > 1:
+                gaps.append(f"{ticket['key']} has multiple phase labels")
         if len(phase_labels) == 1:
             phases[phase_labels[0]].append(ticket)
 
     if (tickets or not allow_empty_work) and not phases.get("phase:01") and (
-        not any(ticket["status"].lower() in COMPLETE_STATUSES for ticket in tickets)
+        len(planning_keys) == len(tickets)
     ):
         gaps.append("No direct Epic child has phase:01")
     blockers_by_key = {ticket["key"]: set(ticket["blockers"]) for ticket in tickets}

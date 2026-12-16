@@ -12,7 +12,9 @@ its direct parent's description as the project brief and the open direct Epic wo
 tickets in the manifest as the starting inventory, across Jira Teams. Leave
 coordinator control tickets on the Epic and omit them from the plan, its
 questions, and its human answer summaries. Also omit tickets in Done, Closed,
-Resolved, and Release Pending.
+Resolved, and Release Pending. Skip tickets in review or assigned and In
+Progress. Existing Jira blockers outside the inventory still apply at handoff.
+Keep those links in Jira and use `dependencies` only for tickets in the plan.
 The command's optional focus guides the plan. These Jira inputs are sufficient
 context, but the planner must still draft when every context source is missing. In that case,
 publish a minimal question-led plan and invent no implementation scope. The
