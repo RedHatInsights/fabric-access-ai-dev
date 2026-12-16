@@ -256,6 +256,10 @@ class PlacementConfirmationError(ValueError):
         self.command_id = command_id
 
 
+class PlacementConfirmationPending(PlacementConfirmationError):
+    """Wait for the current placement command to produce a valid receipt."""
+
+
 def require_accepted(control, request_id, children, field, pairs):
     items = comments(control)
     auto_receipt = receipt(control, f"placement-ready-{request_id}-{request_id}")
@@ -267,7 +271,7 @@ def require_accepted(control, request_id, children, field, pairs):
             if str(item.get("id") or "") == request_id and planner_focus(item) is not None
         ), None)
     if command is None or latest_result(items, request_id, command) != "ready":
-        raise PlacementConfirmationError("Wait for the Coordinator to publish the placement confirmation")
+        raise PlacementConfirmationPending("Wait for the Coordinator to publish the placement confirmation")
     command_id = str(command["id"])
     try:
         stored = read(key_of(control), parent_key(control))

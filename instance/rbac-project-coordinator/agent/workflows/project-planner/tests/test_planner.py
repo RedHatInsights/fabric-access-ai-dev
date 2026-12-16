@@ -991,6 +991,18 @@ def test_cli_build_receives_exact_preflight_payload(planner, jira, monkeypatch, 
     assert captured[-1] == ("RHCLOUD-101", "504", None, True)
 
 
+def test_cli_build_leaves_pending_placement_quiet(planner, monkeypatch, capsys):
+    def waiting(*args, **kwargs):
+        raise planner.placement.PlacementConfirmationPending("Waiting for confirmation")
+
+    monkeypatch.setattr(planner, "current_request", waiting)
+    monkeypatch.setattr(sys, "argv", ["planner.py", "build", "RHCLOUD-101", "504", "RHCLOUD-100"])
+    planner.main()
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {"status": "waiting_for_placement"}
+    assert output.err == ""
+
+
 def test_cli_build_rejects_wrong_argument_shapes(planner, jira, monkeypatch, capsys):
     store, tmp_path = jira
     monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")

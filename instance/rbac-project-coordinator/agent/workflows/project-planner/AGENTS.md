@@ -53,6 +53,9 @@ create, update, and read.
    The runner image also contains the workflow under
    `/home/botuser/app/instance/rbac-project-coordinator/agent/workflows/project-planner/`.
    Use the script from the same config as preflight. If `build` returns
+   `status: waiting_for_placement`, end this cycle quietly and leave the
+   original request pending for preflight.
+   If `build` returns
    `status: published` with `recovered: true`, it finalized an existing Jira
    receipt. Report recovery and end this run; the next scan can route a newer
    command. If live inputs change during drafting, rebuild context before

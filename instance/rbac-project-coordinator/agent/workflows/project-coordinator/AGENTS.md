@@ -180,6 +180,9 @@ their selected Team and short repository label. Report the new Jira keys.
 1. When preflight routes a `/coord plan` request, follow
    `../project-planner/AGENTS.md` and build the pinned context. With placement
    enabled, use the confirmed Jira Teams and repositories in the draft.
+   If the Planner reports `waiting_for_placement`, leave the request pending
+   for preflight and end this cycle quietly. The placement action posts any
+   required Jira update.
    For profiles without placement, publish the early ticket-to-repository review
    and carry unresolved mappings into the plan as blocking questions. Ask the
    planner subagent to draft `plan.vN.yaml` using the available evidence.

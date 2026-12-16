@@ -58,7 +58,6 @@ from planner_task_document_state import ensure_task_record, read_state, store_st
 import placement  # noqa: E402
 from repository_review import render_review, render_team_suggestions, unresolved_tickets, validate_review  # noqa: E402
 
-COMMENT_LIMIT = 100
 REVIEW_AGENT = Path(__file__).resolve().parents[4] / "rbac-config-review" / "agent"
 PARENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
 
@@ -154,7 +153,7 @@ def call(tool: str, args: dict) -> dict:
 
 def get_issue(key: str, *, comments: bool = False, fields: str = "*all") -> dict:
     issue = call("jira_get_issue", {
-        "issue_key": key, "fields": fields, "comment_limit": COMMENT_LIMIT if comments else 0,
+        "issue_key": key, "fields": fields, "comment_limit": "all" if comments else 0,
     })
     if key_of(issue) != key:
         raise RuntimeError(f"Jira response did not contain issue {key}")
@@ -1038,6 +1037,8 @@ def main() -> None:
                 print(json.dumps(result))
                 raise SystemExit(2)
         print(json.dumps(result))
+    except placement.PlacementConfirmationPending:
+        print(json.dumps({"status": "waiting_for_placement"}))
     except InactiveCoordinatorTask:
         print(json.dumps({"status": "skipped", "reason": "inactive_task"}))
     except (OSError, RuntimeError, ValueError, KeyError) as exc:

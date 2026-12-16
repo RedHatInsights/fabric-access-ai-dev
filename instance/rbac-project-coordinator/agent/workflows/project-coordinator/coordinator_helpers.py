@@ -643,7 +643,7 @@ def search_all(jql: str, requested_fields: str = "*all") -> list[dict]:
 
 
 def get_issue(issue_key: str) -> dict:
-    issue = jira_call("jira_get_issue", {"issue_key": issue_key, "fields": "*all", "comment_limit": 100})
+    issue = jira_call("jira_get_issue", {"issue_key": issue_key, "fields": "*all", "comment_limit": "all"})
     if not isinstance(issue, dict) or issue.get("isError") or issue.get("success") is False:
         raise RuntimeError(f"Jira issue unavailable: {issue_key}")
     return issue
