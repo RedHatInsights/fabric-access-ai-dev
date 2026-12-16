@@ -2,11 +2,9 @@ diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/
 index 82b93df..6f0339d 100644
 --- a/packages/preflights/src/preflights/fabric-project-state/index.ts
 +++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
-@@ -62,5 +62,6 @@ const input = z.strictObject({
-
- const PHASE = /^phase:\d{2}$/;
-+const CLOSED_CONTROL_STATUSES = new Set(["done", "closed", "resolved"]);
+@@ -65,3 +65,4 @@ const PHASE = /^phase:\d{2}$/;
  const NOT_STARTED = new Set(["new", "backlog", "refinement", "to do"]);
++const CLOSED_CONTROL_STATUSES = new Set(["done", "closed", "resolved"]);
  const repoLabels = (items: string[]) => items.filter(isPlanRepoLabel);
  const repoNames = (items: string[]) => new Set(repoLabels(items).map((label) => label.slice(5)));
 @@ -442,13 +443,11 @@ export const fabricProjectState = definePreflight({

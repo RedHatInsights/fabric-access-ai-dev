@@ -88,7 +88,10 @@ PATCH
 apply_rehor_patch() {
     local patch_file="$1"
     if ! patch -s -f -C -R -F 0 -d "$build_dir" -p1 < "$patch_file" >/dev/null 2>&1; then
-        patch -s -f -F 0 -d "$build_dir" -p1 < "$patch_file" >&2
+        if ! patch -s -f -F 0 -d "$build_dir" -p1 < "$patch_file" >&2; then
+            printf 'Could not apply %s to Rehor checkout %s.\n' "${patch_file##*/}" "$rehor_checkout" >&2
+            return 1
+        fi
     fi
 }
 state_preflight="$build_dir/packages/preflights/src/preflights/fabric-project-state/index.ts"
