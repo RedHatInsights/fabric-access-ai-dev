@@ -161,8 +161,8 @@ Planner, apply plan changes, or post a duplicate status in this cycle.
    Jira confirmation and then `/coord placement status`.
 2. `/coord placement approve` applies the proposal. If a row is unclear or
    a suggestion is wrong, edit the child Teams or labels in Jira and post
-   `/coord placement status`. The Coordinator lists remaining gaps and shows
-   the shared agent catalog with Teams, roles, triggers, and repositories.
+   `/coord placement status`. The Coordinator shows the next steps and a
+   placement status table. Use `/coord agents` for the shared agent catalog.
    After a failed approval, review the reported ticket and earlier writes
    before posting a new placement status request. After a failed proposal,
    use `/coord plan` to request a fresh proposal.

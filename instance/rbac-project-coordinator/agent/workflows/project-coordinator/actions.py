@@ -2483,7 +2483,9 @@ def create_ticket(request: dict, config: tuple[str, str, str]) -> dict:
 
 
 def comment_control(
-    request: dict, config: tuple[str, str, str], *, step_changes: dict[str, str] | None = None,
+    request: dict, config: tuple[str, str, str], *,
+    step_changes: dict[str, str] | None = None,
+    compact: bool = False,
 ) -> dict:
     control = checked_control(request["control_key"], config, require_parent=False, require_team=False)
     action_id = str(request.get("action_id") or "")
@@ -2548,7 +2550,10 @@ def comment_control(
     footer = "### Possible next steps\n" + "\n".join(f"- {step.strip()}" for step in next_steps)
     heading = f"COORDINATOR: {OWN_COMMENT_PREFIX} - {comment_type} #{update_number}"
     receipt = f"{STEP_SETTINGS_MARKER} {json.dumps(step_changes, sort_keys=True)}\n" if step_changes else ""
-    comment = f"{heading}\n\n{body}\n\n{footer}\n\n{COMMAND_HELP_FOOTER}\n\n{receipt}{marker}"
+    if compact:
+        comment = f"{heading}\n\n{footer}\n\n{body}\n\n{receipt}{marker}"
+    else:
+        comment = f"{heading}\n\n{body}\n\n{footer}\n\n{COMMAND_HELP_FOOTER}\n\n{receipt}{marker}"
     call_write("jira_add_comment", {"issue_key": key_of(control), "comment": comment})
     return {"control_key": key_of(control), "commented": True, "action_id": action_id}
 

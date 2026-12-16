@@ -11,7 +11,7 @@ from coordinator_helpers import (
     is_coordination_feedback, is_plan_repo_label, key_of, labels, parent_key, planner_focus,
     requires_placement, team_id, value,
 )
-from coordinator_tables import jira_field_text, table_cell
+from coordinator_tables import bounded_table, jira_field_text, table_cell
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project-planner"))
 from planner_memory_tools import resolve_memory_tools  # noqa: E402
@@ -285,15 +285,22 @@ def proposal_table(before, rows, pairs):
     return "\n".join(lines)
 
 
-def assignment_table(rows, pairs):
+def assignment_table(rows, pairs, problems=None):
     if not rows:
         return "The Epic has no open child tickets that require placement."
-    lines = ["| Ticket | Jira Team | Repository |", "| --- | --- | --- |"]
-    for key, row in sorted(rows.items()):
-        repository, = row["repos"]
-        team = pairs[(row["team"], repository)]
-        lines.append(f"| {key} | {table_cell(team)} | {table_cell(repository)} |")
-    return "\n".join(lines)
+    problems = problems or {}
+    team_names = {team: name for (team, _), name in pairs.items()}
+    lines = [
+        "| Ticket | Jira Team | Repository | Placement status |",
+        "| --- | --- | --- | --- |",
+    ]
+    for key in sorted(rows, key=lambda key: (key not in problems, key)):
+        row = rows[key]
+        team = team_names.get(row["team"], row["team"]) or "—"
+        repository = ", ".join(row["repos"]) or "—"
+        status = problems.get(key, "Verified").replace("`", "")
+        lines.append(f"| {key} | {table_cell(team)} | {table_cell(repository)} | {table_cell(status)} |")
+    return bounded_table(lines, "tickets")
 
 
 def run(actions, request, config):
@@ -319,8 +326,8 @@ def run(actions, request, config):
     def post(marker, body, steps):
         return actions.comment_control({
             "control_key": control_key, "action_id": marker, "comment_type": "Ticket placement",
-            "body": body, "next_steps": steps, "include_agent_catalog": verb in ("status", "check"),
-        }, config)
+            "body": body, "next_steps": steps,
+        }, config, compact=verb in ("status", "check"))
 
     manual_steps = [
         "Set a Jira Team and one short repo:<name> label on each child that needs a correction.",
@@ -423,17 +430,17 @@ def run(actions, request, config):
             if not matches_placement_approval(children_by_key[key], live[key], before[key], rows[key])
         )
         if added or removed or changed:
-            details = ["Placement needs another review. Check these tickets against the proposal:"]
-            details.extend(f"- {key}: now requires placement." for key in added)
-            details.extend(f"- {key}: no longer in the placement scope." for key in removed)
-            details.extend(f"- {key}: current Team or repository differs from the proposal." for key in changed)
-            post(reject, "\n".join(details), manual_steps)
-            return {"status": "placement_incomplete", "tickets": sorted(added + removed + changed)}
+            problems = {
+                **dict.fromkeys(added, "Now requires placement"),
+                **dict.fromkeys(removed, "No longer in the placement scope"),
+                **dict.fromkeys(changed, "Current Team or repository differs from the proposal"),
+            }
+            affected = {key: live[key] if key in live else before[key] for key in problems}
+            post(reject, assignment_table(affected, pairs, problems), manual_steps)
+            return {"status": "placement_incomplete", "tickets": sorted(problems)}
     missing = gaps(rows, pairs)
     if missing:
-        post(reject, "These child tickets still need placement:\n\n" + "\n".join(
-            f"- {key}: {problem}" for key, problem in missing.items()
-        ), manual_steps)
+        post(reject, assignment_table(live, pairs, gaps(live, pairs)), manual_steps)
         return {"status": "placement_incomplete", "tickets": sorted(missing)}
     if verb == "approve":
         for key, row in sorted(rows.items()):

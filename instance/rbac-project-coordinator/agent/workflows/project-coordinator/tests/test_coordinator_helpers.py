@@ -2068,11 +2068,13 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
 
     if manual:
         assert command("1100", f"/coord placement {verb}")["tickets"] == ["RHCLOUD-102", "RHCLOUD-103"]
-        assert catalog_header in items[-1]["body"]
-        assert (
-            "| framework-config | Console - Framework | implementation | Jira labels `hcc-ai-bot`"
-            " + repository label | insights-chrome |" in items[-1]["body"]
-        )
+        comment = items[-1]["body"]
+        status_header = "| Ticket | Jira Team | Repository | Placement status |"
+        assert comment.index("### Possible next steps") < comment.index(status_header)
+        assert "| RHCLOUD-103 | Console - Framework | — | one configured short" in comment
+        assert "- RHCLOUD-103:" not in comment
+        assert catalog_header not in comment
+        assert "### Commands" not in comment
         assert not any(name == "jira_update_issue" for name, _ in writes)
         # A proposal written by the earlier version must not overwrite ownership.
         mismatched = initial["data"]
@@ -2092,9 +2094,11 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     else:
         command_id = "1100"
     assert command(command_id, f"/coord placement {verb}\nThanks.")["status"] == "placement_accepted"
-    assert (catalog_header in items[-1]["body"]) == manual
+    assert catalog_header not in items[-1]["body"]
     if manual:
-        assert "app-interface, cloudwatch-aggregator" in items[-1]["body"]
+        comment = items[-1]["body"]
+        assert comment.index("### Possible next steps") < comment.index("| Ticket | Jira Team | Repository | Placement status |")
+        assert "| RHCLOUD-103 | Console - Framework | insights-chrome | Verified |" in comment
     assert items[-1]["body"].splitlines()[-1] == f"Coordinator action: placement-ready-500-{command_id}"
     assert coordinator.team_id(framework, TEAM_FIELD) == route["team_id"]
     assert coordinator.team_id(access, TEAM_FIELD) == TEAM_ID
