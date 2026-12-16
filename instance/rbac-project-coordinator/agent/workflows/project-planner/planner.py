@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path.cwd() / "presets" / "shared" / "preflight"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project-coordinator"))
 from actions import (  # noqa: E402
     COMMAND_HELP_FOOTER, bot_registry, comment_control, coordinator_repositories, coordinator_trigger_label,
-    delegated_handoff_labels, implementation_bot, require_config,
+    delegated_handoff_labels, implementation_bot, report_coordinator_failure, require_config,
 )
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_helpers import (  # noqa: E402
@@ -61,6 +61,10 @@ from repository_review import render_review, render_team_suggestions, unresolved
 
 REVIEW_AGENT = Path(__file__).resolve().parents[4] / "rbac-config-review" / "agent"
 PARENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
+
+
+class PlannerRequestChanged(RuntimeError):
+    """The queued request is obsolete or the draft needs to be refreshed."""
 
 
 def in_sandbox() -> bool:
@@ -293,14 +297,14 @@ def current_request(
         or not parent
         or (recorded_parent and recorded_parent != parent)
     ):
-        raise RuntimeError(f"{control_key}: the control label or parent changed after preflight")
+        raise PlannerRequestChanged(f"{control_key}: the control label or parent changed after preflight")
     items = comments(control)
     if pending_reset_request(items):
-        raise RuntimeError(f"{control_key}: wait for the Coordinator to complete the reset")
+        raise PlannerRequestChanged(f"{control_key}: wait for the Coordinator to complete the reset")
     matched = [item for item in items if str(item.get("id") or "") == comment_id]
     focus = planner_focus(matched[0]) if len(matched) == 1 else None
     if focus is None:
-        raise RuntimeError(f"{control_key}: planner command comment was removed or changed")
+        raise PlannerRequestChanged(f"{control_key}: planner command comment was removed or changed")
     team = bot_team_config("rbac-project-coordinator")
     team_field_id = team["jira_team_field_id"]
     if control_key.split("-", 1)[0] != team["jira-project"]:
@@ -324,10 +328,10 @@ def current_request(
         and saved_plan["data"]["request_comment_id"] == comment_id
         and saved_plan["data"]["status"] == "prepared"
     ):
-        raise RuntimeError(f"{control_key}: that planner command already has a published plan")
+        raise PlannerRequestChanged(f"{control_key}: that planner command already has a published plan")
     command_index = items.index(matched[0])
     if not has_receipt and any(planner_focus(item) is not None for item in items[command_index + 1:]):
-        raise RuntimeError(f"{control_key}: a newer planner command superseded this request")
+        raise PlannerRequestChanged(f"{control_key}: a newer planner command superseded this request")
     previous_plan_index = None
     previous_plan = {}
     previous_review = None
@@ -340,7 +344,7 @@ def current_request(
             if state["request_comment_id"] != comment_id and any(
                 receipt_matches_draft(item, state["request_comment_id"], state) for item in items
             ):
-                raise RuntimeError(f"{control_key}: recover the earlier published plan receipt first")
+                raise PlannerRequestChanged(f"{control_key}: recover the earlier published plan receipt first")
             plan_version = state["plan_version"]
             prior_review = state.get("previous_repository_review")
             if prior_review:
@@ -356,7 +360,7 @@ def current_request(
                 ), None)
         else:
             if state["request_comment_id"] == comment_id:
-                raise RuntimeError(f"{control_key}: that planner command already has a published plan")
+                raise PlannerRequestChanged(f"{control_key}: that planner command already has a published plan")
             pending_review = state.get("pending_repository_review")
             plan_version = pending_review["plan_version"] if pending_review else state["plan_version"] + 1
             previous_plan = state["plan"]
@@ -578,7 +582,7 @@ def current_manifest_request(manifest: dict) -> dict:
     parent = manifest.get("parent") or {}
     request = current_request(manifest["control_key"], manifest["comment_id"], manifest.get("parent_key") or parent.get("key"))
     if manifest["request_id"] != request["request_id"]:
-        raise RuntimeError(f"{manifest['control_key']}: the planner inputs changed after the review was drafted")
+        raise PlannerRequestChanged(f"{manifest['control_key']}: the planner inputs changed after the review was drafted")
     return request
 
 
@@ -876,7 +880,7 @@ def publish(manifest_path: Path) -> dict:
     if request.get("recovered"):
         return {**request, "warnings": manifest["warnings"]}
     if manifest["request_id"] != request["request_id"]:
-        raise RuntimeError(f"{control_key}: the planner inputs changed after the plan was drafted")
+        raise PlannerRequestChanged(f"{control_key}: the planner inputs changed after the plan was drafted")
     parent_key_value = request["parent"]["key"]
     saved = read_state(control_key, parent_key_value)
     current = saved["data"] if saved else None
@@ -922,7 +926,7 @@ def publish(manifest_path: Path) -> dict:
     }
     if same_request:
         if current["status"] == "published":
-            raise RuntimeError(f"{control_key}: that planner command already has a published plan")
+            raise PlannerRequestChanged(f"{control_key}: that planner command already has a published plan")
         live_comments = comments(get_issue(control_key, comments=True))
         recovered = recover_prepared_publication(control_key, current, live_comments, comment_id)
         if recovered is not None:
@@ -1022,7 +1026,10 @@ def main() -> None:
     review.add_argument("manifest", type=Path)
     review.add_argument("review", type=Path)
     args = parser.parse_args()
+    control_key = getattr(args, "control_key", None)
     try:
+        if args.action in {"publish", "review-repositories"}:
+            control_key = json.loads(args.manifest.read_text(encoding="utf-8"))["control_key"]
         if args.action == "build":
             from build_planner_context import build_context
 
@@ -1043,7 +1050,10 @@ def main() -> None:
         print(json.dumps({"status": "waiting_for_placement"}))
     except InactiveCoordinatorTask:
         print(json.dumps({"status": "skipped", "reason": "inactive_task"}))
-    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+    except (PlannerRequestChanged, ValueError, KeyError) as exc:
+        parser.exit(1, f"Planner: {exc}\n")
+    except Exception as exc:
+        report_coordinator_failure(control_key, f"planner {args.action}", exc)
         parser.exit(1, f"Planner: {exc}\n")
     finally:
         jira_cleanup()

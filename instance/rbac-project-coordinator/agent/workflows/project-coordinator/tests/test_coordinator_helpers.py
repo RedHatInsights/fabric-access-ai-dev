@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -1313,6 +1314,69 @@ def test_approval_places_proposed_ticket_with_its_owning_team(jira_store, monkey
             "epicKey": "RHCLOUD-100", TEAM_FIELD: route["team_id"],
             "labels": ["repo:insights-chrome", "plan-ticket:P-1"],
         }
+
+
+@pytest.mark.parametrize("failure", ["history", "runtime", "unavailable"])
+def test_runtime_failure_pauses_the_control_and_posts_once(
+    jira_store, monkeypatch, bot_memory, tmp_path, failure,
+):
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    key = control["key"]
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"action": "triage-planned", "control_key": key}))
+    from planner_memory_tools import require_active_task
+
+    monkeypatch.setattr(actions, "require_active_task", require_active_task)
+    monkeypatch.setattr(sys, "argv", ["actions.py", "--request-file", str(request)])
+    jira_call = actions.jira_call
+    memory_calls = []
+    if failure == "unavailable":
+        bot_memory.memory_call("task_add", {
+            "external_key": key, "source_type": "jira", "instance_id": os.environ["BOT_INSTANCE_ID"],
+            "status": "in_progress", "metadata": {},
+        })
+
+    def memory(tool, args):
+        memory_calls.append(tool)
+        return bot_memory.memory_call(tool, args)
+
+    def jira(tool, args):
+        if failure == "unavailable":
+            if tool == "jira_add_comment":
+                writes.append((tool, args))
+            return None
+        if tool == "jira_get_issue" and args["issue_key"] == key and args.get("comment_limit") == 0:
+            return control
+        if tool == "jira_get_issue" and args["issue_key"] == key and args.get("comment_limit") == 100:
+            if failure == "runtime":
+                raise RuntimeError("raw upstream error details")
+            return {"key": key, "comments": [{"id": str(i)} for i in range(1, 101)]}
+        return jira_call(tool, args)
+
+    monkeypatch.setattr(actions, "resolve_memory_tools", lambda: (memory, lambda: None))
+    monkeypatch.setattr(actions, "jira_call", jira)
+    monkeypatch.setattr(actions, "get_issue", lambda key: coordinator.get_issue_with_history(key, "*all", jira))
+
+    with pytest.raises(RuntimeError):
+        actions.main()
+    task = bot_memory.memory_call("task_get", {"external_key": key, "source_type": "jira"})
+    assert task["status"] == "paused"
+    saved = task["metadata"]["coordinator_failure"]
+    if failure == "unavailable":
+        assert saved["jira_notification"] == "unconfirmed"
+        assert saved["jira_comment_id"] is None
+    else:
+        assert saved["jira_comment_id"]
+    [(tool, args)] = writes
+    assert tool == "jira_add_comment" and args["issue_key"] == key
+    assert memory_calls == ["task_update", "task_update"]
+    expected = "complete comment history" if failure == "history" else "runtime error"
+    assert expected in args["comment"]
+    assert "raw upstream error details" not in args["comment"]
+
+    assert actions.dispatch({"action": "triage-planned", "control_key": key})["reason"] == "inactive_task"
+    assert len(writes) == 1
 
 
 def test_stock_mcp_rejects_comment_history_at_its_limit():

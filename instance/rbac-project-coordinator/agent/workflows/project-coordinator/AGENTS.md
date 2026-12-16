@@ -2,6 +2,11 @@
 
 If an action returns status skipped with reason inactive_task, stop processing that control. Leave Jira, GitHub, and Bot Memory state as it is.
 
+Validated actions pause the Bot Memory task and post a Jira notice on a runtime
+failure. If an action pauses the task, end this control's cycle. The recorded
+Jira comment is the failure update. Draft validation errors and obsolete
+requests follow the normal review and refresh flow.
+
 The coordinator executes a human-approved planner DAG for one parent and all
 its direct Epic children. Team ownership controls bot routing, not plan scope.
 Jira is the source of truth for tickets, links, labels, and

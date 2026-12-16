@@ -381,6 +381,10 @@ def requires_placement(issue: dict) -> bool:
     return not is_complete(issue) and HUMAN_ONLY_LABEL not in labels(issue)
 
 
+class IncompleteJiraHistory(RuntimeError):
+    """Jira did not return all comments needed to validate this action."""
+
+
 def comments(issue: dict, *, include_before_reset: bool = False) -> list[dict]:
     direct = issue.get("comments")
     if isinstance(direct, list):
@@ -391,7 +395,7 @@ def comments(issue: dict, *, include_before_reset: bool = False) -> list[dict]:
     comment_field = value(issue, "comment") or {}
     total = comment_field.get("total") if isinstance(comment_field, dict) else None
     if isinstance(total, int) and total > len(items):
-        raise RuntimeError(f"Jira returned only {len(items)} of {total} comments on {key_of(issue)}")
+        raise IncompleteJiraHistory(f"Jira returned only {len(items)} of {total} comments on {key_of(issue)}")
     if include_before_reset:
         return items
     cutoff = completed_reset_id(items)
@@ -650,7 +654,7 @@ def get_issue_with_history(issue_key: str, fields: str, call) -> dict:
         raise RuntimeError(f"Jira issue unavailable: {issue_key}")
     # Stock Jira MCP does not expose a comment page offset and may omit the total.
     if len(comments(issue, include_before_reset=True)) >= comment_limit:
-        raise RuntimeError(
+        raise IncompleteJiraHistory(
             f"Full Jira comment history is unavailable for {issue_key}. "
             f"Jira MCP returned its limit of {comment_limit} comments."
         )

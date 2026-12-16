@@ -28,6 +28,7 @@ from coordinator_helpers import (  # noqa: E402
     COORD_STATES,
     COMPLETED_TICKET_EDIT_ACTIONS,
     HUMAN_ONLY_LABEL,
+    IncompleteJiraHistory,
     HUMAN_READY_LABEL,
     JQL_VALUE_RE,
     JIRA_REFERENCE_RE,
@@ -2669,13 +2670,116 @@ def dispatch(request: dict) -> dict:
     raise ValueError("Unknown coordinator action")
 
 
+def record_coordinator_failure(control_key: object, operation: str, error: Exception) -> None:
+    """Pause a control after a runtime failure and record the Jira notification."""
+    from planner_task_document_state import ensure_task_record
+
+    if not isinstance(control_key, str) or not ISSUE_KEY_RE.fullmatch(control_key):
+        return
+    try:
+        task = require_active_task(control_key)
+    except InactiveCoordinatorTask:
+        return
+
+    team = bot_team_config("rbac-project-coordinator")
+    if control_key.split("-", 1)[0] != team["jira-project"]:
+        return
+    issue = jira_call("jira_get_issue", {
+        "issue_key": control_key, "fields": "summary,parent,status,labels", "comment_limit": 0,
+    })
+    issue_available = isinstance(issue, dict) and not issue.get("isError") and issue.get("success") is not False
+    if issue_available and (
+        key_of(issue) != control_key or coordinator_trigger_label() not in labels(issue) or is_complete(issue)
+    ):
+        return
+    if task is None:
+        if not issue_available:
+            raise RuntimeError("The control could not be verified in Jira and has no Bot Memory task")
+        ensure_task_record(control_key, str(value(issue, "summary") or control_key), parent_key(issue))
+
+    if isinstance(error, IncompleteJiraHistory):
+        reason = (
+            "Jira MCP did not return the complete comment history required by the Coordinator. "
+            "The stock Jira MCP integration reads only the first 100 comments."
+        )
+        recovery = (
+            "Restore complete comment access and resume the task in Bot Memory, or close this control "
+            "ticket and open a fresh one under the same Epic. Link the new ticket to this one."
+        )
+    else:
+        reason = "The Coordinator encountered a runtime error. The run log contains the details."
+        recovery = "Resolve the runtime error, then resume the task in Bot Memory."
+
+    identity = {"external_key": control_key, "source_type": "jira"}
+    failure = {"operation": operation, "error_type": type(error).__name__, "reason": reason}
+    memory_call, cleanup = resolve_memory_tools()
+    try:
+        paused = memory_call("task_update", {
+            **identity,
+            "only_if_active": True,
+            "paused_reason": f"{operation}: {reason}",
+            "metadata": {"coordinator_failure": {**failure, "jira_comment_id": None}},
+        })
+        if not isinstance(paused, dict) or paused.get("status") != "paused":
+            try:
+                require_active_task(control_key)
+            except InactiveCoordinatorTask:
+                return
+            raise RuntimeError("Bot Memory did not confirm that the failed control task was paused")
+        try:
+            receipt = call_write("jira_add_comment", {
+                "issue_key": control_key,
+                "comment": (
+                    f"COORDINATOR: Coordinator runtime failure\n\n"
+                    f"The Coordinator paused this task after a failure during {operation}.\n\n"
+                    f"{reason}\n\n{recovery}"
+                ),
+            })
+            comment_id = str(receipt.get("id") or "")
+            if not comment_id:
+                raise RuntimeError("Jira did not confirm the failure comment")
+        except Exception as notice_error:
+            memory_call("task_update", {
+                **identity,
+                "metadata": {"coordinator_failure": {
+                    **failure, "jira_comment_id": None, "jira_notification": "unconfirmed",
+                }},
+            })
+            raise RuntimeError("The task is paused. Jira did not confirm the failure comment") from notice_error
+        saved = memory_call("task_update", {
+            **identity,
+            "metadata": {"coordinator_failure": {**failure, "jira_comment_id": comment_id}},
+        })
+        if not isinstance(saved, dict) or saved.get("external_key") != control_key:
+            raise RuntimeError("The task is paused and the Jira comment was posted, but its receipt could not be saved")
+    finally:
+        cleanup()
+
+
+def report_coordinator_failure(control_key: object, operation: str, error: Exception) -> None:
+    try:
+        record_coordinator_failure(control_key, operation, error)
+    except Exception as reporting_error:
+        print(json.dumps({"failure_report_error": str(reporting_error)}), file=sys.stderr)
+
+
 def main() -> None:
     if len(sys.argv) != 3 or sys.argv[1] != "--request-file":
         raise ValueError("Pass --request-file PATH")
     request = json.loads(Path(sys.argv[2]).read_text())
     if not isinstance(request, dict):
         raise ValueError("Request must be a JSON object")
-    print(json.dumps(dispatch(request)))
+    try:
+        result = dispatch(request)
+    except (ValueError, KeyError):
+        # Invalid requests are handled through the ordinary command response.
+        raise
+    except Exception as error:
+        action = request.get("action")
+        operation = action if isinstance(action, str) and re.fullmatch(r"[a-z-]{1,32}", action) else "coordinator action"
+        report_coordinator_failure(request.get("control_key"), operation, error)
+        raise
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":
