@@ -1,0 +1,24 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/packages/preflights/src/preflights/fabric-project-state/index.ts
+index 0758943..82b93df 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -799,6 +799,19 @@ export const fabricProjectState = definePreflight({
+           comments,
+           pullRequests,
+         );
++        // An idle scan can observe Jira while the approved baseline remains older.
++        const observation = record(metadata?.latest_scan_observation);
++        if (
++          params.placement_required &&
++          planner_plan.current &&
++          metadata?.plan_applied === false &&
++          newComments.length === 0 &&
++          observation?.approval_attempted === false &&
++          observation.planner_comment_id === planner_plan.comment_id &&
++          observation.snapshot_hash === snapshot_hash
++        )
++          continue;
++
+         const plan_snapshot = planSnapshot(children, teamFieldId, implementationLabel, delegated);
+         const plan_snapshot_hash = planDigest(plan_snapshot);
+         const previousPlanSnapshot = record(metadata?.plan_snapshot);

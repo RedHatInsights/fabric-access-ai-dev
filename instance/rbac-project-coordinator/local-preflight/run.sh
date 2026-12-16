@@ -97,6 +97,7 @@ if ! grep -Fq 'if (task?.status === "archived" || isPausedTask(task)) continue;'
 fi
 apply_rehor_patch "$runner_dir/fabric-project-state.patch"
 apply_rehor_patch "$runner_dir/fabric-project-state-refinements.patch"
+apply_rehor_patch "$runner_dir/fabric-project-state-observation.patch"
 reset_patch="$runner_dir/fabric-project-state-reset.patch"
 if ! git -C "$build_dir" apply --reverse --check "$reset_patch" >/dev/null 2>&1; then
     git -C "$build_dir" apply "$reset_patch" >&2
