@@ -13,6 +13,13 @@ const routes = [
   { method: "GET", path: /^\/jira\/rest\/api\/2\/(myself|issue\/[\w-]+(\/comment)?)$/, prefix: "/jira", upstream: jira },
   { method: "GET", path: /^\/github\/repos\/[\w.-]+\/[\w.-]+\/pulls$/, prefix: "/github", upstream: github },
   { method: "GET", path: /^\/memory\/api\/tasks$/, prefix: "/memory", upstream: memory },
+  {
+    method: "POST",
+    path: /^\/memory\/api\/tasks\/[A-Z][A-Z0-9]+-[0-9]+\/pause$/,
+    search: "?source_type=jira",
+    prefix: "/memory",
+    upstream: memory,
+  },
   { method: "POST", path: /^\/memory\/mcp$/, prefix: "/memory", upstream: memory },
   { method: "DELETE", path: /^\/memory\/mcp$/, prefix: "/memory", upstream: memory },
 ];
@@ -33,7 +40,8 @@ createServer(async (request, response) => {
   response.once("close", () => controller.abort());
   try {
     const { pathname, search } = new URL(request.url, "http://services-gateway");
-    const route = routes.find(({ method, path }) => method === request.method && path.test(pathname));
+    const route = routes.find(({ method, path, search: requiredQuery }) =>
+      method === request.method && path.test(pathname) && (requiredQuery === undefined || requiredQuery === search));
     if (!route) {
       response.writeHead(404).end();
       return;
