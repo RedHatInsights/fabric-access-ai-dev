@@ -171,10 +171,9 @@ Planner, apply plan changes, or post a duplicate status in this cycle.
    summaries and plan approvals preserve those Jira fields. Agent handoff
    uses the confirmed Team and repo to find the applicable catalog trigger.
 
-If an approved plan or `/coord create` introduces new tickets, they enter
-Jira without a placement or handoff label. When the action returns
-`next_action: place_new_tickets`, report the new Jira keys and ask the user
-to post `/coord plan` to place them and refresh the plan before dispatch.
+The Planner lists the Team and repository for each proposed new ticket in
+Proposed changes. Plan approval or `/coord create` creates those tickets with
+their selected Team and short repository label. Report the new Jira keys.
 
 ## Planner handoff and approval
 

@@ -283,7 +283,11 @@ def jira_store(monkeypatch, tmp_path):
             store[inward]["fields"].setdefault("issuelinks", []).append(relates(outward))
             return {"success": True}
         if name == "jira_create_issue":
-            created = issue("RHCLOUD-105", labels=json.loads(args["additional_fields"])["labels"], summary=args["summary"], description=args["description"])
+            additional = json.loads(args["additional_fields"])
+            created = issue(
+                "RHCLOUD-105", team=additional.get(TEAM_FIELD, TEAM_ID), labels=additional["labels"],
+                summary=args["summary"], description=args["description"],
+            )
             store["RHCLOUD-105"] = created
             return {"key": "RHCLOUD-105"}
         return {"success": True}
@@ -1185,6 +1189,52 @@ def test_normal_ticket_creation_requires_explicit_named_proposal(jira_store):
     assert set(store["RHCLOUD-105"]["fields"]["labels"]) == {
         "phase:01", "repo:rbac-config", "dev-bot-agent-ready", "plan-ticket:P-1",
     }
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_approval_places_proposed_ticket_with_its_owning_team(jira_store, monkeypatch, existing):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    child["fields"]["labels"].append("repo:rbac-config")
+    route = coordinator.delegated_implementations()["insights-chrome"]
+    state = PLANNER_STATES[control["key"]]
+    state["validation_manifest"] = {"placement_required": True}
+    state["plan"]["tickets"].append({
+        "id": "P-1", "action": "create", "summary": "Document Chrome routing",
+        "description": "Describe how routing works.", "dependencies": [],
+        "definition_of_done": ["Chrome routing is documented."],
+        "verification": ["Review the routing documentation."],
+        "routing": {"lane": "agent", "repository": "insights-chrome",
+                    "team_id": route["team_id"], "agent": route["agent"]},
+    })
+    state["plan"]["diff"] = [{"id": "D1", "operation": "create", "ticket_id": "P-1"}]
+    if existing:
+        store["RHCLOUD-105"] = issue(
+            "RHCLOUD-105", team="", labels=["plan-ticket:P-1"],
+            description="Coordinator proposal: RHCLOUD-101#499 P-1",
+        )
+    control["fields"]["comment"]["comments"].append({
+        "id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all",
+    })
+
+    result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+
+    assert result["tickets"] == [{"proposal_id": "P-1", "ticket_key": "RHCLOUD-105", "created": not existing}]
+    assert result["next_action"] == "report_handoff_results"
+    created = store["RHCLOUD-105"]
+    assert coordinator.team_id(created, TEAM_FIELD) == route["team_id"]
+    assert "repo:insights-chrome" in coordinator.labels(created)
+    create_writes = [args for name, args in writes if name == "jira_create_issue"]
+    if existing:
+        assert create_writes == []
+    else:
+        [args] = create_writes
+        assert json.loads(args["additional_fields"]) == {
+            "epicKey": "RHCLOUD-100", TEAM_FIELD: route["team_id"],
+            "labels": ["repo:insights-chrome", "plan-ticket:P-1"],
+        }
 
 
 def test_truncated_control_comments_fail_closed():

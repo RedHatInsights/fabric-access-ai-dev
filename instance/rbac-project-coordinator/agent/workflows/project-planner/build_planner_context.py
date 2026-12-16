@@ -436,6 +436,7 @@ def build_context(
         "team": request["team"],
         "agent_routes": request["agent_routes"],
         **({"placement_required": True} if request.get("placement_required") else {}),
+        **({"placement_teams": request["placement_teams"]} if "placement_teams" in request else {}),
         **({"delegated_implementations": request["delegated_implementations"]}
            if request.get("delegated_implementations") else {}),
         "focus": request["focus"],

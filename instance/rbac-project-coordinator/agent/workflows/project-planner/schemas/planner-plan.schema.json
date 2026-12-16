@@ -91,6 +91,13 @@
         "plan_version": { "type": "integer", "minimum": 1 },
         "control_team_id": { "type": "string" },
         "placement_required": { "type": "boolean" },
+        "placement_teams": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": { "$ref": "#/$defs/text" }
+          }
+        },
         "parent": {
           "type": "object",
           "required": ["key"],
@@ -232,6 +239,7 @@
           "properties": {
             "lane": { "enum": ["agent", "human", "excluded"] },
             "repository": { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] },
+            "team_id": { "$ref": "#/$defs/text" },
             "agent": { "$ref": "#/$defs/text" },
             "reason": { "$ref": "#/$defs/text" }
           },

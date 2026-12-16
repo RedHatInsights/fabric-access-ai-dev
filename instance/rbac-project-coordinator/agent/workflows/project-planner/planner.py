@@ -500,6 +500,12 @@ def current_request(
         }
     implementation = implementation_bot()
     catalog = bot_registry()
+    placement_teams = {}
+    if placement.enabled():
+        for (owner_id, repo), name in placement.catalog_pairs(
+            catalog, load_project_repos(), team_field_id, team["jira-project"],
+        ).items():
+            placement_teams.setdefault(repo, {})[owner_id] = name
     agent_name = next(name for name, agent in catalog["agents"].items() if agent == implementation)
     native_repositories = set(load_project_repos()) & coordinator_repositories() & {
         repo["name"] for repo in implementation["repositories"]
@@ -508,7 +514,7 @@ def current_request(
     delegated = {}
     warnings = []
     for repository, route in delegated_implementations().items():
-        if route["team_id"] not in child_teams:
+        if route["team_id"] not in child_teams and route["team_id"] not in placement_teams.get(repository, {}):
             continue
         try:
             delegated_handoff_labels(repository, route, catalog)
@@ -525,6 +531,7 @@ def current_request(
         agent = catalog["agents"][route["agent"]]
         agent_routes[name] = {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]}
     available_repositories = native_repositories | delegated.keys()
+    available_repositories.update(placement_teams.keys() & repo_catalog.keys())
     if placement.enabled():
         available_repositories.update(
             label[5:] for ticket in implementation_tickets for label in ticket["repo_labels"]
@@ -533,7 +540,7 @@ def current_request(
     data = {
         "control_key": control_key,
         "comment_id": comment_id,
-        **({"placement_required": True} if placement.enabled() else {}),
+        **({"placement_required": True, "placement_teams": placement_teams} if placement.enabled() else {}),
         "plan_version": plan_version,
         "control": control_context,
         "parent": parent_context,
@@ -606,6 +613,7 @@ def planner_validation_manifest(manifest: dict) -> dict:
         "plan_version": manifest["plan_version"],
         "control_team_id": (manifest.get("team") or {}).get("jira_team_id", ""),
         **({"placement_required": True} if manifest.get("placement_required") else {}),
+        **({"placement_teams": manifest["placement_teams"]} if "placement_teams" in manifest else {}),
         "parent": {"key": manifest.get("parent_key") or parent.get("key")},
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),

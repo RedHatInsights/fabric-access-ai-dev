@@ -203,6 +203,11 @@ recursively into one-PR tickets.
    team and trigger. Human-owned
    work needs a routing reason; an unknown repository may stay unset only when
    a linked blocking question explains the gap.
+   For each proposed new ticket, set `routing.repository` and `routing.team_id`
+   from the same entry in `placement_teams` when placement is enabled. Use the
+   selected agent's Team for agent work. If ownership is unclear, ask a
+   blocking question before creating the ticket. The create change shows the
+   proposed Team and repository for approval.
 7. Build one acyclic dependency graph across existing and proposed work in
    both lanes. Record assumptions; a failed assumption triggers a targeted
    replan.

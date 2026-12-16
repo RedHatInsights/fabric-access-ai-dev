@@ -1051,6 +1051,7 @@ def current_planner_plan(
             "placement_required": placement_required,
             "input_ticket_snapshot": source_snapshot,
             "assignments": mapped_assignments,
+            "proposal_assignments": {key: assignments[key] for key in proposals if key in assignments},
             "excluded_ticket_keys": sorted(excluded),
             "current": bool(valid),
             "input_snapshot_hash": proposal.get("input_snapshot_hash"),

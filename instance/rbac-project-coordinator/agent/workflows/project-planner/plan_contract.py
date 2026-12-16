@@ -260,6 +260,16 @@ def validate_plan(
         elif (not isinstance(repository, str)
                 or repository not in set(manifest.get("available_repositories", []))):
             errors.append(f"{ticket_id} routing needs a configured repository")
+        ticket_team_id = str((existing_ticket or {}).get("team_id") or "").strip()
+        placed_proposal = action == "create" and "placement_teams" in manifest
+        if placed_proposal:
+            ticket_team_id = routing.get("team_id")
+            placement_teams = manifest["placement_teams"]
+            if repository is None and question_blocked_human and ticket_team_id is None:
+                pass
+            elif (not isinstance(repository, str) or not isinstance(ticket_team_id, str)
+                  or ticket_team_id not in placement_teams.get(repository, {})):
+                errors.append(f"{ticket_id} needs a routing.team_id supported by its Jira repository")
         if existing_ticket and manifest.get("placement_required") and (
             not exempt or repository is not None
         ) and existing_ticket.get("repo_labels") != [f"repo:{repository}"]:
@@ -272,18 +282,17 @@ def validate_plan(
         )
         if routing.get("lane") == "agent" and (delegation or routing.get("agent")):
             if (
-                not delegation or not existing_ticket or existing_ticket.get("team_id") != delegation["team_id"]
+                not delegation or not (existing_ticket or placed_proposal) or ticket_team_id != delegation["team_id"]
                 or routing.get("agent") != delegation["agent"]
             ):
                 errors.append(f"{ticket_id} requires its Jira Team's configured delegation for {repository}")
-        elif existing_ticket and "team_id" in existing_ticket and routing.get("lane") == "agent":
+        elif (placed_proposal or (existing_ticket and "team_id" in existing_ticket)) and routing.get("lane") == "agent":
             team = manifest.get("team") if isinstance(manifest.get("team"), dict) else {}
             control_team_id = str(
                 manifest.get("control_team_id")
                 or team.get("jira_team_id")
                 or ""
             ).strip()
-            ticket_team_id = str(existing_ticket.get("team_id") or "").strip()
             if control_team_id and ticket_team_id != control_team_id:
                 errors.append(
                     f"{ticket_id} has no control-Team assignment or belongs to another Team; "
@@ -676,8 +685,17 @@ def render_approval_sections(plan: dict, manifest: dict | None = None) -> str:
             "adding dependencies, and selecting agents. Use the change IDs to select what to approve.",
             "",
         ]
+        proposals = {ticket["id"]: ticket["routing"] for ticket in plan.get("tickets", []) if ticket.get("action") == "create"}
+        placement_teams = (manifest or {}).get("placement_teams", {})
         for item in diffs:
-            lines.append(f"- [ ] **{item.get('id')}** `{item.get('operation')}` `{item.get('ticket_id')}` — {item.get('summary')}")
+            line = f"- [ ] **{item.get('id')}** `{item.get('operation')}` `{item.get('ticket_id')}` — {item.get('summary')}"
+            if item.get("operation") == "create":
+                routing = proposals.get(item.get("ticket_id"), {})
+                repository = routing.get("repository")
+                team = placement_teams.get(repository, {}).get(routing.get("team_id"))
+                if team:
+                    line += f" · Team **{team}** · Repository `{repository}`"
+            lines.append(line)
     else:
         lines.append("- No Jira changes proposed.")
     retained = [

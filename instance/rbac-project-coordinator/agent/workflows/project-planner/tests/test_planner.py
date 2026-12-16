@@ -884,6 +884,18 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     assert "## Proposed changes" in rendered
     assert "Use the change IDs to select what to approve." in rendered
     assert "**D1** `create` `P-1`" in rendered
+    placed_manifest = {
+        **manifest, "placement_required": True, "control_team_id": "access",
+        "placement_teams": {"rbac-config": {"access": "Console - Access", "other": "Other Team"}},
+    }
+    assert any("routing.team_id" in error for error in contract.validate_plan(plan, placed_manifest))
+    plan["tickets"][0]["routing"]["team_id"] = "other"
+    assert contract.validate_plan(plan, placed_manifest)
+    plan["tickets"][0]["routing"]["team_id"] = "access"
+    assert contract.validate_plan(plan, placed_manifest) == []
+    rendered = contract.render_approval_sections(plan, placed_manifest)
+    assert "**D1** `create` `P-1` — Create endpoint implementation ticket · Team **Console - Access** · Repository `rbac-config`" in rendered
+    del plan["tickets"][0]["routing"]["team_id"]
     retained = {
         "id": "RHCLOUD-103",
         "action": "keep",
