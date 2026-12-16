@@ -336,6 +336,85 @@ def approved_handoff(store):
     }
 
 
+def test_reset_retries_safely_and_retires_only_this_controls_history(jira_store, monkeypatch):
+    store, writes = jira_store
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    original_child_labels = list(child["fields"]["labels"])
+    history = control["fields"]["comment"]["comments"]
+    history.extend([
+        {"id": "501", "author": {"account_id": "jira-bot"}, "body": (
+            'COORDINATOR: Coordinator update - Step settings #1\n\n'
+            'Coordinator step settings: {"triage": "fullsend"}\nCoordinator action: reply-497'
+        )},
+        {"id": "502", "author": {"account_id": "reviewer"}, "body": (
+            f"{coordinator.RESET_HEADING}\n\n{coordinator.RESET_RECEIPT} 500"
+        )},
+        {"id": "503", "author": {"account_id": "reviewer"}, "body": "/coord reset"},
+        {"id": "504", "author": {"account_id": "reviewer"}, "body": "/coord plan"},
+    ])
+    task = {
+        "instance_id": "test", "external_key": control["key"], "source_type": "jira", "status": "in_progress",
+        "metadata": {"snapshot_hash": "old", "approved_plan_snapshot_hash": "old", "processed_comment_ids": ["498"]},
+    }
+    documents = {
+        "planner-plan-v1": {"id": 1, "revision": 4},
+        "coordinator-placement-v1": {"id": 2, "revision": 3},
+        "other-document": {"id": 3, "revision": 1},
+    }
+    fail_placement = True
+
+    def memory_call(tool, args):
+        nonlocal fail_placement
+        assert args["external_key"] == control["key"] and args["source_type"] == "jira"
+        if tool == "task_get":
+            return task
+        if tool == "task_document_list":
+            return [{"name": name, **record} for name, record in documents.items()]
+        if tool == "task_document_delete":
+            name = args["name"]
+            assert documents[name] == {"id": args["expected_id"], "revision": args["expected_revision"]}
+            if name == "coordinator-placement-v1" and fail_placement:
+                fail_placement = False
+                return None
+            documents.pop(name)
+            if name == "planner-plan-v1":
+                PLANNER_STATES.pop(control["key"])
+            return {"deleted": True}
+        if tool == "task_update":
+            task.update({field: args[field] for field in ("metadata", "status", "summary")})
+            return task
+        pytest.fail(f"Unexpected memory call {tool}")
+
+    monkeypatch.setenv("BOT_INSTANCE_ID", "test")
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    monkeypatch.setattr(actions, "require_active_task", lambda _key: task)
+    monkeypatch.setattr(actions, "resolve_memory_tools", lambda: (memory_call, lambda: None))
+    request = {"action": "reset", "control_key": control["key"], "request_comment_id": "503"}
+    with pytest.raises(ValueError, match="latest explicit"):
+        actions.dispatch({**request, "request_comment_id": "502"})
+    with pytest.raises(RuntimeError, match="did not confirm deletion"):
+        actions.dispatch(request)
+    assert writes == []
+    with pytest.raises(ValueError, match="pending /coord reset"):
+        actions.dispatch({**request, "action": "status"})
+
+    assert actions.dispatch(request)["status"] == "reset"
+    assert set(documents) == {"other-document"}
+    assert task["metadata"]["snapshot_hash"] is None
+    assert task["metadata"]["approved_plan_snapshot_hash"] is None
+    assert task["metadata"]["processed_comment_ids"] == []
+    assert control["fields"]["labels"] == [CONFIG[0], "repo:rbac-config"]
+    assert child["fields"]["labels"] == original_child_labels
+    assert {args["issue_key"] for _, args in writes} == {control["key"]}
+    assert coordinator.completed_reset_id(history) == 503
+    assert coordinator.pending_reset_request(coordinator.comments(control)) == 0
+    assert [item["id"] for item in coordinator.comments(control) if coordinator.planner_focus(item) is not None] == ["504"]
+    settings, _ = actions.effective_step_settings(control, actions.step_options(actions.bot_registry()))
+    assert settings["triage"] == "built-in"
+    assert actions.dispatch(request)["status"] == "already_reset"
+    assert len(writes) == 2
+
+
 def test_approved_framework_handoff_keeps_team_and_waits_for_access_dependency(jira_store, monkeypatch):
     store, writes = jira_store
     monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
@@ -1141,6 +1220,7 @@ def test_coordinator_comment_appends_dynamic_next_steps_footer(jira_store):
     assert "- /coord plan approve all or /coord plan approve D1,D2 —" in action_help
     assert "- /coord status —" in action_help
     assert "- /coord steps —" in action_help
+    assert "**Jira · Agent settings**" in action_help
     assert "Add implementation:" not in action_help
     assert "review: <agent" not in action_help
     assert "- /coord complete —" in action_help
@@ -1161,18 +1241,24 @@ def test_coord_steps_persists_multiple_settings_per_control_ticket(jira_store, m
         return actions.dispatch({"action": "steps", "control_key": issue["key"], "request_comment_id": ident})
 
     initial = steps(control, "501", "/coord steps")
-    assert initial["settings"] == {"triage": "built-in", "review": "review", "verify": "review-bot"}
+    assert initial["settings"] == {"triage-mode": "false", "triage": "built-in", "review": "review", "verify": "review-bot"}
     initial_comment = writes[-1][1]["comment"]
     assert "| Step | Team | Current setting | Available settings | Trigger |" in initial_comment
-    assert "| Triage | Console - Access | built-in (coordinator) | built-in, fullsend |" in initial_comment
+    assert "| Triage | Console - Access | false | false, only-unclear, always |" in initial_comment
+    assert "| Triage agent | Console - Access | built-in (coordinator) | built-in, fullsend |" in initial_comment
     assert "| Review | Console - Access | review (rbac-config-review) | review, fullsend, both |" in initial_comment
     assert "/review-bot verify on the PR" in initial_comment
+    for team in ("Console - Framework", "Console - Kessel"):
+        assert f"| Triage agent | {team} | — | built-in | /coord triage |" in initial_comment
+        assert f"| Review | {team} | — | — | — |" in initial_comment
+        assert f"| Verify | {team} | — | — | — |" in initial_comment
 
-    changed = steps(control, "502", "/coord steps triage fullsend, review both")
-    assert changed["settings"] == {"triage": "fullsend", "review": "both", "verify": "review-bot"}
+    changed = steps(control, "502", "/coord steps team console_access triage only-unclear, triage-agent fullsend, review both")
+    assert changed["settings"] == {"triage-mode": "only-unclear", "triage": "fullsend", "review": "both", "verify": "review-bot"}
     saved = writes[-1][1]["comment"]
-    assert 'Coordinator step settings: {"review": "both", "triage": "fullsend"}' in saved
-    assert "/coord steps triage fullsend, review both" in saved
+    assert 'Coordinator step settings: {"review": "both", "triage": "fullsend", "triage-mode": "only-unclear"}' in saved
+    assert "- /coord steps team console_access triage only-unclear, triage-agent fullsend\n" in saved
+    assert "Settings are saved on RHCLOUD-101 for Console - Access (console_access)." in saved
     assert "/fs-review" in saved and "dev-bot-review" in saved
 
     # Settings belong to the verified Coordinator receipt, not quoted Jira text.
@@ -1182,25 +1268,47 @@ def test_coord_steps_persists_multiple_settings_per_control_ticket(jira_store, m
     assert steps(other, "505", "/coord steps")["settings"] == initial["settings"]
 
     # Earlier or retried commands cannot win over a newer update to the same step.
-    after = steps(control, "508", "/coord steps review fullsend")
-    earlier = steps(control, "507", "/coord steps review review")
-    assert after["settings"] == earlier["settings"] == {"triage": "fullsend", "review": "fullsend", "verify": "review-bot"}
+    after = steps(control, "508", "/coord steps team console_access review fullsend")
+    earlier = steps(control, "507", "/coord steps team console_access review review")
+    assert after["settings"] == earlier["settings"] == {**changed["settings"], "review": "fullsend"}
 
 
-def test_coord_steps_rejects_an_unavailable_choice_without_saving_partial_changes(jira_store, monkeypatch):
+@pytest.mark.parametrize(("command", "error"), [
+    (
+        "/coord steps triage fullsend, review both",
+        "Specify the Team key console_access",
+    ),
+    (
+        "/coord steps team console_framework triage fullsend, review both",
+        "This control ticket stores settings for Console - Access (console_access).",
+    ),
+    (
+        "/coord steps team console_access triage fullsend,review",
+        "Choose a value for Review. Available settings are review.",
+    ),
+    (
+        "/coord steps team console_access triage fullsend, review both",
+        "both is unavailable for review",
+    ),
+])
+def test_coord_steps_rejects_invalid_updates_without_saving_partial_changes(jira_store, monkeypatch, command, error):
     store, writes = jira_store
     catalog = actions.bot_registry()
     catalog["agents"].pop("fullsend-review")
+    catalog["agents"]["framework-review"] = {
+        "role": "reviewer", "teams": ["console_framework"], "trigger": {"github": {"labels": ["framework-review"]}},
+    }
     monkeypatch.setattr(actions, "bot_registry", lambda: catalog)
     control = store["RHCLOUD-101"]
     control["fields"]["comment"]["comments"].append({
-        "id": "501", "body": "/coord steps triage fullsend, review both", "author": {"account_id": "reviewer"},
+        "id": "501", "body": command, "author": {"account_id": "reviewer"},
     })
     request = {"control_key": control["key"], "request_comment_id": "501"}
     result = actions.step_settings(request, CONFIG)
-    assert result["settings"] == {"triage": "built-in", "review": "review", "verify": "review-bot"}
+    assert result["settings"] == {"triage-mode": "false", "triage": "built-in", "review": "review", "verify": "review-bot"}
     assert result["available_settings"]["review"] == ["review"]
-    assert "both is unavailable for review" in writes[-1][1]["comment"]
+    assert error in writes[-1][1]["comment"]
+    assert "| Review | Console - Framework | — | framework-review | GitHub labels `framework-review` |" in writes[-1][1]["comment"]
     assert "Coordinator step settings:" not in writes[-1][1]["comment"]
     assert actions.step_settings(request, CONFIG)["commented"] is False
     assert len(writes) == 1
@@ -1214,7 +1322,7 @@ def test_step_settings_route_triage_and_review_without_plan_approval(jira_store,
     monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
     entries = control["fields"]["comment"]["comments"]
     entries.append({
-        "id": "501", "body": "/coord steps triage fullsend, review both", "author": {"account_id": "reviewer"},
+        "id": "501", "body": "/coord steps team console_access triage fullsend, review both", "author": {"account_id": "reviewer"},
     })
     actions.step_settings({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
     assert [name for name, _ in writes] == ["jira_add_comment"]
@@ -1245,6 +1353,63 @@ def test_step_settings_route_triage_and_review_without_plan_approval(jira_store,
     assert result["review_failures"] == []
     assert {"name": "dev-bot-review"} in pr_labels
     assert requests == [{"body": "/fs-review"}]
+
+
+@pytest.mark.parametrize(("mode", "agent", "expected"), [
+    ("false", "fullsend", []),
+    ("only-unclear", "built-in", ["RHCLOUD-102", "RHCLOUD-104"]),
+    ("only-unclear", "fullsend", ["RHCLOUD-102", "RHCLOUD-104"]),
+    ("always", "built-in", ["RHCLOUD-102", "RHCLOUD-103", "RHCLOUD-104"]),
+])
+def test_automatic_triage_follows_the_ticket_mode_and_agent(jira_store, monkeypatch, mode, agent, expected):
+    store, writes = jira_store
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control = store["RHCLOUD-101"]
+    control["fields"]["labels"] = [CONFIG[0], "repo:insights-rbac", "dev-bot-coordinator:needs-plan"]
+    history = control["fields"]["comment"]["comments"] = [
+        {"id": "498", "body": "/coord plan", "author": {"account_id": "reviewer"}},
+    ]
+    for number in range(102, 106):
+        key = f"RHCLOUD-{number}"
+        store[key] = issue(key, labels=["repo:insights-rbac"], status="Closed" if number == 105 else "New")
+    store["RHCLOUD-104"]["fields"]["labels"].append("dev-bot-needs-info")
+    children = [store[f"RHCLOUD-{number}"] for number in range(102, 106)]
+    add_planner_comment(control, children, {item["key"]: {"repository": "insights-rbac"} for item in children},
+                        tickets=[{"id": "RHCLOUD-102", "criterion_ids": ["AC-1"]}])
+    PLANNER_STATES[control["key"]]["plan"]["questions"] = [
+        {"id": "Q-1", "criterion_id": "AC-1", "question": "What is the expected behavior?"},
+        {"id": "Q-2", "ticket_ids": ["RHCLOUD-105"], "question": "Is more work needed?"},
+    ]
+    history.append({
+        "id": "501", "author": {"account_id": "reviewer"},
+        "body": f"/coord steps team console_access triage {mode}, triage-agent {agent}",
+    })
+    actions.step_settings({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+    writes.clear()
+    request = {"control_key": control["key"], "action": "triage-planned"}
+    result = actions.dispatch(request)
+    if mode == "false":
+        assert result["status"] == "skipped"
+        assert writes == []
+        return
+    assert result["status"] == "ready"
+    if agent == "fullsend":
+        assert result["agent"] == "fullsend-triage"
+        assert [item["key"] for item in result["queued"] if item["triggered"]] == expected
+        writes.clear()
+        assert not any(item["triggered"] for item in actions.dispatch(request)["queued"])
+    else:
+        assert result["agent"] == "coordinator"
+        assert [item["key"] for item in result["tickets"]] == expected
+    assert writes == []
+    actions.comment_control({
+        "control_key": control["key"], "action_id": result["action_id"],
+        "comment_type": "Ticket triage", "body": "Triage summary.", "next_steps": ["Check the open questions."],
+    }, CONFIG)
+    assert actions.dispatch(request)["reason"] == "triage_already_reported"
+    history.append({"id": "999", "body": "/coord plan", "author": {"account_id": "reviewer"}})
+    assert actions.dispatch(request)["reason"] == "no_current_plan"
 
 
 def test_coord_status_posts_steps_current_phases_and_ticket_lists(jira_store, monkeypatch):
@@ -1301,6 +1466,38 @@ def test_coord_status_marks_placement_then_draft(jira_store, monkeypatch):
     first, second = [args["comment"] for name, args in writes if name == "jira_add_comment"]
     assert "| **Jira ticket placement · Active** | — | RHCLOUD-102 |" in first
     assert "| **Plan draft · Active** | — | — |" in second
+
+
+def test_plan_continue_reports_capacity_and_hands_off_when_a_slot_opens(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    request = approved_handoff(store)
+    control_key, ticket_key = request["control_key"], request["ticket_key"]
+    control = store[control_key]
+    for number in range(200, 204):
+        key = f"RHCLOUD-{number}"
+        store[key] = issue(key, parent="RHCLOUD-199", labels=["repo:rbac-config", CONFIG[2]])
+    command = {"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan continue"}
+    history = control["fields"]["comment"]["comments"]
+    history.append(command)
+    assert coordinator.planner_focus(command) is None
+    assert not actions.is_plan_feedback({**command, "body": "Coordinator: /coord plan continue"})
+    action = {"action": "continue-plan", "control_key": control_key, "request_comment_id": "501"}
+
+    assert actions.dispatch(action)["commented"]
+    assert CONFIG[2] not in store[ticket_key]["fields"]["labels"]
+    assert "rbac-config has 4 implementation tickets for rbac-config" in writes[-1][1]["comment"]
+    assert "| Step | Phase | Tickets |" in writes[-1][1]["comment"]
+
+    store["RHCLOUD-200"]["fields"]["status"]["name"] = "Code Review"
+    history.append({**command, "id": "502"})
+    action["request_comment_id"] = "502"
+    assert actions.dispatch(action)["commented"]
+    assert CONFIG[2] in store[ticket_key]["fields"]["labels"]
+    assert f"Sent to implementation · {ticket_key}" in writes[-1][1]["comment"]
+    count = len(writes)
+    assert not actions.dispatch(action)["commented"]
+    assert len(writes) == count
 
 
 def test_coordinator_comment_requires_footer_suggestions(jira_store):

@@ -76,7 +76,10 @@ COMPLETED_TICKET_EDIT_ACTIONS = frozenset({"refine", "split", "remove_from_epic"
 REVIEW_STATUSES = frozenset({"code review", "in review", "review"})
 START_STATUSES = frozenset({"new", "backlog", "refinement", "to do"})
 UNASSIGNED_MARKERS = frozenset({"", "unassigned", "unassigned user"})
-PLANNER_COMMAND = re.compile(r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?![ \t]+approve(?:[ \t]|$))(?:[ \t]+(.+))?", re.IGNORECASE)
+PLANNER_COMMAND = re.compile(
+    r"(?:PLANNER:[ \t]*)?/coord[ \t]+plan(?![ \t]+(?:approve|continue)(?:[ \t]|$))(?:[ \t]+(.+))?",
+    re.IGNORECASE,
+)
 PLANNER_ANSWER = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?(?:PLANNER:[ \t]*)?(?:(answer)[ \t]+)?(Q-[1-9][0-9]*)[ \t]*:",
     re.IGNORECASE | re.MULTILINE,
@@ -84,6 +87,9 @@ PLANNER_ANSWER = re.compile(
 PLANNER_HEADING = "PLANNER: Planner update - Technical plan"
 PLANNER_RECEIPT = "Planner request comment:"
 PLANNER_PUBLICATION_INPUT = "Planner publication input:"
+RESET_COMMAND = re.compile(r"/coord[ \t]+reset", re.IGNORECASE)
+RESET_HEADING = "COORDINATOR: Coordinator update - Reset"
+RESET_RECEIPT = "Coordinator reset completed:"
 COORD_STATES = frozenset(
     {
         "dev-bot-coordinator:needs-plan",
@@ -92,6 +98,7 @@ COORD_STATES = frozenset(
         "dev-bot-coordinator:complete",
     }
 )
+CONTROL_TICKET_LABELS = COORD_STATES | {"dev-bot-coordinator", "dev-bot-coordinator-test"}
 OWN_COMMENT_PREFIX = "Coordinator update"
 COORDINATOR_ROLE_PREFIX = "COORDINATOR:"
 AGENT_READY_LABEL = "dev-bot-agent-ready"
@@ -307,6 +314,10 @@ def labels(issue: dict) -> list[str]:
     return list(value(issue, "labels") or [])
 
 
+def is_control_ticket(issue: dict, control_label: str) -> bool:
+    return not (CONTROL_TICKET_LABELS | {control_label}).isdisjoint(labels(issue))
+
+
 def is_plan_repo_label(label: str) -> bool:
     return label.startswith("repo:") and "/" not in label
 
@@ -344,7 +355,7 @@ def implementation_children(siblings: list[dict], control: dict, field_id: str, 
         issue for issue in siblings
         if key_of(issue) != key_of(control)
         and parent_key(issue) == parent
-        and control_label not in labels(issue)
+        and not is_control_ticket(issue, control_label)
     ]
 
 
@@ -369,7 +380,7 @@ def requires_placement(issue: dict) -> bool:
     return not is_complete(issue) and HUMAN_ONLY_LABEL not in labels(issue)
 
 
-def comments(issue: dict) -> list[dict]:
+def comments(issue: dict, *, include_before_reset: bool = False) -> list[dict]:
     direct = issue.get("comments")
     if isinstance(direct, list):
         items = direct
@@ -380,7 +391,46 @@ def comments(issue: dict) -> list[dict]:
     total = comment_field.get("total") if isinstance(comment_field, dict) else None
     if isinstance(total, int) and total > len(items):
         raise RuntimeError(f"Jira returned only {len(items)} of {total} comments on {key_of(issue)}")
-    return items
+    if include_before_reset:
+        return items
+    cutoff = completed_reset_id(items)
+    if not cutoff:
+        return items
+    current = []
+    for item in items:
+        if jira_comment_number(item) <= cutoff:
+            continue
+        receipt = planner_receipt(item)
+        if receipt is None or int(receipt) > cutoff:
+            current.append(item)
+    return current
+
+
+def jira_comment_number(comment: dict) -> int:
+    value = str(comment.get("id") or "")
+    return int(value) if re.fullmatch(r"[1-9][0-9]*", value) else 0
+
+
+def completed_reset_id(items: list[dict]) -> int:
+    completed = 0
+    for item in items:
+        lines = comment_body(item).strip().splitlines()
+        if not lines or lines[0] != RESET_HEADING:
+            continue
+        match = re.fullmatch(rf"{re.escape(RESET_RECEIPT)} ([1-9][0-9]*)", lines[-1].strip())
+        if match and int(match[1]) < jira_comment_number(item) and is_bot_authored(item):
+            completed = max(completed, int(match[1]))
+    return completed
+
+
+def pending_reset_request(items: list[dict]) -> int:
+    pending = 0
+    for item in items:
+        body = comment_body(item).strip()
+        if (len(body.splitlines()) == 1 and RESET_COMMAND.fullmatch(coordinator_request_line(body))
+                and is_coordination_feedback(item)):
+            pending = max(pending, jira_comment_number(item))
+    return pending
 
 
 def comment_body(comment: dict, *, preserve_hard_breaks: bool = False, include_link_targets: bool = False) -> str:

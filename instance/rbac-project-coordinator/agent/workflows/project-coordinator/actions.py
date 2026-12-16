@@ -33,10 +33,13 @@ from coordinator_helpers import (  # noqa: E402
     OWN_COMMENT_PREFIX,
     NEEDS_INFO_LABEL,
     PHASE_RE,
+    RESET_HEADING,
+    RESET_RECEIPT,
     REVIEW_STATUSES,
     START_STATUSES,
     comments,
     comment_body,
+    completed_reset_id,
     delegated_implementation,
     delegated_implementations,
     evaluate,
@@ -46,6 +49,7 @@ from coordinator_helpers import (  # noqa: E402
     implementation_children,
     linked_issues,
     is_coordination_feedback,
+    is_control_ticket,
     is_bot_authored,
     is_own_comment,
     is_assigned,
@@ -54,6 +58,7 @@ from coordinator_helpers import (  # noqa: E402
     labels,
     load_project_repos,
     parent_key,
+    pending_reset_request,
     current_planner_plan,
     planner_focus,
     planner_receipt,
@@ -82,10 +87,12 @@ from coordinator_agent_routes import (  # noqa: E402
     step_options,
     stored_agent_choices,
 )
-from coordinator_tables import project_status_table, render_agent_catalog, table_cell, ticket_table  # noqa: E402
+from coordinator_tables import (  # noqa: E402
+    bounded_table, catalog_team_step_rows, project_status_table, render_agent_catalog, table_cell, ticket_table,
+)
 
 import placement  # noqa: E402
-from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
+from planner_memory_tools import InactiveCoordinatorTask, require_active_task, resolve_memory_tools  # noqa: E402
 
 STATES = COORD_STATES
 IMPLEMENTATION_HANDOFF_STATE = Path("data/coordinator-handoffs")
@@ -108,7 +115,9 @@ TRIAGE_SELECTOR_RE = re.compile(
     re.IGNORECASE,
 )
 STEPS_RE = re.compile(r"/coord[ \t]+steps(?:[ \t]+(.+))?", re.IGNORECASE)
+STEP_TEAM_RE = re.compile(r"team[ \t]+([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]+(.+)", re.IGNORECASE)
 STATUS_RE = re.compile(r"/coord[ \t]+status", re.IGNORECASE)
+CONTINUE_PLAN_RE = re.compile(r"/coord[ \t]+plan[ \t]+continue", re.IGNORECASE)
 ASK_RE = re.compile(r"/coord[ \t]+ask[ \t]+.+", re.IGNORECASE)
 LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
@@ -127,6 +136,8 @@ COMMAND_HELP_FOOTER = """---
 **Jira · Status and triage**
 
 - /coord status — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
+- /coord plan continue — check project status and start eligible tickets from the approved plan when their agents have capacity.
+- /coord reset — clear saved Coordinator state for this control ticket so the next plan starts fresh.
 - /coord tickets — list direct Epic work tickets with a short description and acceptance criteria.
 - /coord ask <question> — ask about this Epic, its tickets, plan, blockers, or next steps.
 - /coord triage all or /coord triage RHCLOUD-123,RHCLOUD-456 — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
@@ -135,7 +146,7 @@ COMMAND_HELP_FOOTER = """---
 
 **Jira · Agent settings**
 
-- /coord steps — show or change this control ticket's Triage, Review, and Verify settings.
+- /coord steps — show this control ticket's Triage, Review, and Verify settings and the Team-specific update commands.
 - /coord agents — list the agents, their owning Teams, triggers, and repositories from the shared catalog.
 
 **GitHub · Review bot**
@@ -163,6 +174,7 @@ def checked_control(
     *,
     require_parent: bool = True,
     require_team: bool = True,
+    allow_pending_reset: bool = False,
 ) -> dict:
     if not ISSUE_KEY_RE.fullmatch(control_key):
         raise ValueError("Invalid control issue key")
@@ -179,16 +191,18 @@ def checked_control(
         raise ValueError("Control ticket project differs from the bot catalog")
     if require_parent and not parent_key(control):
         raise ValueError("Control ticket has no parent")
+    if not allow_pending_reset and pending_reset_request(comments(control)):
+        raise ValueError("Complete the pending /coord reset before processing other commands")
     return control
 
 
-def checked_child(control: dict, ticket_key: str, team_field_id: str) -> dict:
+def checked_child(control: dict, ticket_key: str, control_label: str) -> dict:
     if not ISSUE_KEY_RE.fullmatch(ticket_key):
         raise ValueError("Invalid child issue key")
     child = get_issue(ticket_key)
     if parent_key(child) != parent_key(control):
         raise ValueError("Ticket is not a direct child of the control ticket's parent")
-    if ticket_key == key_of(control):
+    if ticket_key == key_of(control) or is_control_ticket(child, control_label):
         raise ValueError("Control ticket cannot be an implementation ticket")
     return child
 
@@ -486,13 +500,15 @@ def ensure_block_link(blocked_key: str, blocker_key: str) -> bool:
     return True
 
 
-def write_definition_of_done(issue_key: str, plan_version: object, ticket: dict) -> bool:
+def write_definition_of_done(issue_key: str, plan_version: object, ticket: dict, *, plan_ref: str = "") -> bool:
     """Persist approved completion and verification criteria on the Jira ticket."""
     done = ticket.get("definition_of_done") or []
     verification = ticket.get("verification") or []
     if not done or not verification:
         raise ValueError(f"{issue_key} is missing approved Definition of Done or verification steps")
     marker = f"Coordinator plan v{plan_version}: Definition of Done"
+    if plan_ref:
+        marker += f" ({plan_ref})"
     issue = get_issue(issue_key)
     if any(marker in comment_body(comment) for comment in comments(issue)):
         return False
@@ -558,7 +574,7 @@ def is_plan_feedback(comment: dict) -> bool:
         return False
     body = comment_body(comment)
     first = coordinator_request_line(body)
-    if any(pattern.fullmatch(first) for pattern in (TRIAGE_SELECTOR_RE, LIST_RE, ASK_RE, STATUS_RE, STEPS_RE)):
+    if any(pattern.fullmatch(first) for pattern in (TRIAGE_SELECTOR_RE, LIST_RE, ASK_RE, STATUS_RE, CONTINUE_PLAN_RE, STEPS_RE)):
         return False
     return body.lstrip().casefold().startswith(COORDINATOR_ROLE_PREFIX.casefold()) or any(
         pattern.fullmatch(first) for pattern in (APPROVAL_RE, CREATE_SELECTOR_RE, COMPLETE_RE)
@@ -754,29 +770,11 @@ def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
         planner_plan = {"questions": [{"ticket_ids": review["needs_info"]}], "tickets": []}
     elif not planner_plan["current"]:
         raise ValueError("A current planner plan or repository review is required before syncing clarification labels")
-    question_targets = {
-        str(ticket_id)
-        for question in planner_plan.get("questions", [])
-        if isinstance(question, dict)
-        for ticket_id in question.get("ticket_ids", [])
-        if isinstance(ticket_id, str)
-    }
-    questioned_criteria = {
-        str(question.get("criterion_id"))
-        for question in planner_plan.get("questions", [])
-        if isinstance(question, dict) and question.get("criterion_id")
-    }
-    question_targets.update(
-        str(ticket.get("id"))
-        for ticket in planner_plan.get("tickets", [])
-        if isinstance(ticket, dict)
-        and questioned_criteria.intersection(ticket.get("criterion_ids") or [])
-    )
     # Only existing direct Epic children can carry this Jira label. P-N
     # proposals remain in the question package until clarification is resolved.
     retained = set(planner_plan.get("excluded_ticket_keys", []))
     open_children = [child for child in children if key_of(child) not in retained and not is_complete(child)]
-    needs_info = question_targets & {key_of(child) for child in open_children}
+    needs_info = plan_question_ticket_keys(planner_plan) & {key_of(child) for child in open_children}
     updated = []
     for child in open_children:
         ticket_key = key_of(child)
@@ -795,6 +793,20 @@ def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
         "tickets_needing_info": sorted(needs_info),
         "updated_tickets": updated,
     }
+
+
+def plan_question_ticket_keys(plan: dict) -> set[str]:
+    questions = [question for question in plan.get("questions", []) if isinstance(question, dict)]
+    keys = {
+        ticket_id for question in questions for ticket_id in question.get("ticket_ids", [])
+        if isinstance(ticket_id, str)
+    }
+    criteria = {question["criterion_id"] for question in questions if question.get("criterion_id")}
+    keys.update(
+        str(ticket.get("id")) for ticket in plan.get("tickets", [])
+        if isinstance(ticket, dict) and criteria.intersection(ticket.get("criterion_ids") or [])
+    )
+    return keys
 
 
 def active_implementation_keys(project, repository, handoff_labels, trigger_label, command, recent_keys):
@@ -887,7 +899,7 @@ def handoff(
         if ticket and ticket["implementation_labeled"]:
             raise ValueError(f"{ticket_key} is already released to the implementation bot")
         raise ValueError(f"{ticket_key} is not a runnable implementation ticket")
-    child = checked_child(control, ticket_key, team_field_id)
+    child = checked_child(control, ticket_key, config[0])
     planned_assignment = planner_plan["assignments"].get(ticket_key)
     if not planned_assignment:
         raise ValueError(f"{ticket_key} is missing from the current PLANNER assignment map")
@@ -976,10 +988,8 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
     control = checked_control(request["control_key"], config)
     control_label, team_field_id, implementation_label = config
     ticket_key = request.get("ticket_key")
-    child = checked_child(control, ticket_key, team_field_id)
+    child = checked_child(control, ticket_key, control_label)
     child_labels = labels(child)
-    if control_label in child_labels:
-        raise ValueError("Control ticket cannot be an implementation ticket")
     code_review = status_name(child).strip().casefold() == "code review"
     delegations = delegated_implementations()
     route = delegated_implementation(child, team_field_id, delegations)
@@ -1142,6 +1152,70 @@ def request_comment(
     return item
 
 
+def reset_control(request: dict, config: tuple[str, str, str], *, has_task: bool) -> dict:
+    """Reset this control's coordination state and acknowledge the human request."""
+    from planner_task_document_state import DOC_NAME, _memory_task
+
+    key = request["control_key"]
+    control = checked_control(key, config, require_parent=False, require_team=False, allow_pending_reset=True)
+    comment_id = str(request.get("request_comment_id") or "")
+    if not re.fullmatch(r"[1-9][0-9]*", comment_id):
+        raise ValueError("A valid reset request comment ID is required")
+    cutoff = completed_reset_id(comments(control, include_before_reset=True))
+    if int(comment_id) <= cutoff:
+        return {"status": "already_reset", "control_key": key}
+    if pending_reset_request(comments(control)) != int(comment_id):
+        raise ValueError("Reset requires the latest explicit /coord reset comment by a Jira user")
+
+    if has_task:
+        memory_call, cleanup = resolve_memory_tools()
+        try:
+            task, documents = _memory_task(memory_call, key)
+            if task.get("status") in {"paused", "archived"} or task.get("paused_reason"):
+                return {"status": "skipped", "control_key": key, "reason": "inactive_task"}
+            identity = {"external_key": key, "source_type": "jira"}
+            for document in documents:
+                if document.get("name") not in {DOC_NAME, placement.NAME}:
+                    continue
+                if not document.get("id") or type(document.get("revision")) is not int:
+                    raise RuntimeError("Bot Memory did not return a guarded document revision for reset")
+                deleted = memory_call("task_document_delete", {
+                    **identity, "name": document["name"],
+                    "expected_id": document["id"], "expected_revision": document["revision"],
+                })
+                if not isinstance(deleted, dict) or not deleted.get("deleted"):
+                    raise RuntimeError(f"Bot Memory did not confirm deletion of {document['name']}")
+
+            metadata = dict.fromkeys(task.get("metadata") or {})
+            metadata.update(
+                parent_key=parent_key(control) or None, last_step="reset", next_step="await_plan",
+                processed_comment_ids=[], prs=[], related_items=[],
+            )
+            saved = memory_call("task_update", {
+                **identity, "status": "in_progress",
+                "summary": "Coordinator reset. Waiting for /coord plan.",
+                "metadata": metadata,
+            })
+            if not isinstance(saved, dict) or saved.get("external_key") != key:
+                raise RuntimeError("Bot Memory did not confirm the Coordinator metadata reset")
+        finally:
+            cleanup()
+
+    current_labels = labels(control)
+    reset_labels = [label for label in current_labels if label not in STATES]
+    if reset_labels != current_labels:
+        set_labels(key, reset_labels)
+
+    call_write("jira_add_comment", {
+        "issue_key": key,
+        "comment": (
+            f"{RESET_HEADING}\n\nSaved Coordinator state cleared. Post /coord plan to start a fresh plan.\n\n"
+            f"{RESET_RECEIPT} {comment_id}"
+        ),
+    })
+    return {"status": "reset", "control_key": key, "request_comment_id": comment_id}
+
+
 def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
     """List or update the agents selected for this Jira control ticket."""
     control = checked_control(request["control_key"], config, require_parent=False)
@@ -1154,22 +1228,34 @@ def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
     selection = STEPS_RE.fullmatch(coordinator_request_line(comment_body(command)))[1]
     catalog = bot_registry()
     options = step_options(catalog)
+    team_ref = catalog["agents"]["rbac-project-coordinator"]["teams"][0]
+    team = table_cell(catalog["teams"][team_ref]["name"])
+    command_prefix = f"/coord steps team {team_ref}"
     changes = {}
     issue = None
     if selection:
-        try:
-            changes = parse_step_changes(selection, options)
-        except ValueError as error:
-            issue = str(error)
+        target = STEP_TEAM_RE.fullmatch(selection)
+        if target is None:
+            issue = f"Specify the Team key {team_ref} and a value for each step you want to change."
+        elif target[1].casefold() != team_ref.casefold():
+            issue = f"This control ticket stores settings for {team} ({team_ref})."
+        else:
+            try:
+                changes = parse_step_changes(target[2], options)
+            except ValueError as error:
+                issue = str(error)
     settings, _ = effective_step_settings(control, options, changes=changes, request_id=int(comment_id))
-    team = table_cell(bot_team_config("rbac-project-coordinator")["name"])
     rows = ["| Step | Team | Current setting | Available settings | Trigger |",
             "| --- | --- | --- | --- | --- |"]
     for stage, available in options.items():
         value = settings[stage]
         agents = available.get(value, ())
-        current = f"{value} ({', '.join(agents)})" if agents else "Unavailable"
+        current = value if stage == "triage-mode" else (
+            f"{value} ({', '.join(agents)})" if agents else "Unavailable"
+        )
         triggers = []
+        if stage == "triage-mode" and value != "false":
+            triggers.append("After a plan is published")
         for agent in agents:
             if stage == "verify":
                 triggers.append("/review-bot verify on the PR")
@@ -1179,22 +1265,28 @@ def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
                 triggers.extend(catalog["agents"][agent]["trigger"]["github"]["labels"])
             else:
                 triggers.append(comment_route(catalog, stage, agent)[0])
+        step_name = {"triage-mode": "Triage", "triage": "Triage agent"}.get(stage, stage.capitalize())
         rows.append(
-            f"| {stage.capitalize()} | {team} | {table_cell(current)} | "
+            f"| {step_name} | {team} | {table_cell(current)} | "
             f"{', '.join(available) or '—'} | {table_cell(', '.join(triggers)) or '—'} |"
         )
+    rows.extend(catalog_team_step_rows(catalog, team_ref))
+    triage = "fullsend" if "fullsend" in options["triage"] else "built-in"
     next_steps = [
-        "Use /coord steps to show the current settings. Combine different steps in one comment with commas.",
+        "/coord steps",
+        f"{command_prefix} triage only-unclear, triage-agent {triage}",
+        f"{command_prefix} triage false",
     ]
     if options["review"]:
         review = "fullsend" if "fullsend" in options["review"] else next(iter(options["review"]))
-        next_steps.insert(0, f"Use /coord steps review {review} to change Review.")
-        both = "both" if "both" in options["review"] else review
-        triage = "fullsend" if "fullsend" in options["triage"] else "built-in"
-        next_steps.insert(1, f"Use /coord steps triage {triage}, review {both} to set both steps together.")
+        next_steps.append(f"{command_prefix} review {review}")
     if settings["verify"]:
         next_steps.append("Post /review-bot verify on the pull request to recheck existing findings.")
-    body = "\n".join(rows)
+    body = (
+        f"Settings are saved on {key_of(control)} for {team} ({team_ref}). "
+        "The other Teams' rows show their available catalog agents and triggers.\n\n"
+        + bounded_table(rows, "step settings")
+    )
     if issue:
         body = f"{issue}\n\n{body}"
     result = comment_control({
@@ -1204,7 +1296,7 @@ def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
     return {**result, "settings": settings, "available_settings": {key: list(values) for key, values in options.items()}}
 
 
-def project_status(request: dict, config: tuple[str, str, str]) -> dict:
+def project_status(request: dict, config: tuple[str, str, str], *, continue_plan: bool = False) -> dict:
     """Post the current Jira placement, planning, and execution steps."""
     control = checked_control(request["control_key"], config)
     control_key = key_of(control)
@@ -1212,7 +1304,9 @@ def project_status(request: dict, config: tuple[str, str, str]) -> dict:
     if not re.fullmatch(r"[1-9]\d*", comment_id):
         raise ValueError("A valid request_comment_id is required")
     request_comment(
-        control, comment_id, STATUS_RE, requirement="an explicit /coord status request", single_line=True,
+        control, comment_id, CONTINUE_PLAN_RE if continue_plan else STATUS_RE,
+        requirement="an explicit /coord plan continue request" if continue_plan else "an explicit /coord status request",
+        single_line=True,
     )
     action_id = f"reply-{comment_id}"
     history = comments(control)
@@ -1247,6 +1341,39 @@ def project_status(request: dict, config: tuple[str, str, str]) -> dict:
         for item in history
     )
     plan_pending = drafting or not planned["current"] or not applied
+    progress = []
+    if continue_plan:
+        if placement_needed or plan_pending or questions or is_complete(control) or "dev-bot-coordinator:active" not in labels(control):
+            progress.append("Implementation requires an active, approved plan with confirmed placement and resolved questions.")
+        elif assessment["gaps"]:
+            progress.extend(assessment["gaps"])
+        else:
+            snapshot = ticket_plan_digest(ticket_plan_snapshot(children, config[1], config[2]))
+            started = []
+            for ticket in assessment["ready"]:
+                key = ticket["key"]
+                repository = planned["assignments"][key]["repository"]
+                try:
+                    result = handoff({
+                        "control_key": control_key,
+                        "ticket_key": key,
+                        "repos": [repository],
+                        "approved_plan_snapshot_hash": snapshot,
+                    }, config)
+                except (OSError, RuntimeError, ValueError) as error:
+                    progress.append(f"{key} · {error}")
+                else:
+                    if result["triggered"]:
+                        started.append(key)
+            if started:
+                progress.insert(0, "Sent to implementation · " + ", ".join(started))
+                _, assessment = fresh_assessment(checked_control(control_key, config), config)
+            elif not progress:
+                progress.append("No additional implementation tickets are ready to start.")
+            if assessment["waiting"]:
+                progress.append("Waiting for prerequisites · " + ", ".join(sorted(assessment["waiting"])))
+            for ticket in assessment["blocked_tickets"]:
+                progress.append(f"{ticket['key']} · " + ", ".join(ticket["reasons"]))
     release_pending = is_complete(control) or (
         not plan_pending and bool(children) and all(is_complete(child) for child in work)
     )
@@ -1263,13 +1390,18 @@ def project_status(request: dict, config: tuple[str, str, str]) -> dict:
         )
     elif release_pending and not is_complete(control):
         next_step = "Post /coord complete after verifying the Epic acceptance criteria."
+    elif continue_plan:
+        next_step = "Use /coord plan continue when a blocker clears or an implementation slot opens."
     else:
         next_step = "Use /coord status to refresh the project progress."
+    body = project_status_table(assessment, placement_needed, plan_pending, sorted(needs_info), release_pending)
+    if progress:
+        body += "\n\n**Implementation continuation**\n\n" + "\n".join(f"- {line}" for line in progress)
     return comment_control({
         "control_key": control_key,
         "action_id": action_id,
         "comment_type": "Project status",
-        "body": project_status_table(assessment, placement_needed, plan_pending, sorted(needs_info), release_pending),
+        "body": body,
         "next_steps": [next_step],
     }, config)
 
@@ -1326,30 +1458,78 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
         outside = sorted(set(selected) - by_key.keys())
         if outside:
             raise ValueError(f"Triage selection is outside the Epic's direct child tickets: {', '.join(outside)}")
-    snapshot = planner_ticket_snapshot([by_key[key] for key in selected], config[1])
-    result = {
-        "control_key": key_of(control),
-        "request_comment_id": comment_id,
-        "parent": planner_ticket_snapshot([get_issue(parent)], config[1])[parent],
-        "tickets": [
-            {"key": key, **snapshot[key], "status": status_name(by_key[key]), "labels": labels(by_key[key])}
-            for key in selected
-        ],
-    }
     catalog = bot_registry()
     options = step_options(catalog)
     settings, _ = effective_step_settings(control, options)
     (selected_agent,) = options["triage"][settings["triage"]]
     agent = (requested_agent or selected_agent).lower()
-    result["agent"] = agent
+    result = run_ticket_triage(control, config, catalog, children, selected, agent, comment_id)
+    return {**result, "request_comment_id": comment_id}
+
+
+def triage_planned(request: dict, config: tuple[str, str, str]) -> dict:
+    """Prepare or queue advisory triage once per current plan, mode, and agent."""
+    control = checked_control(request["control_key"], config)
+    control_key = key_of(control)
+    catalog = bot_registry()
+    options = step_options(catalog)
+    settings, _ = effective_step_settings(control, options)
+    mode = settings["triage-mode"]
+    if mode == "false" or is_complete(control):
+        return {"status": "skipped", "reason": "triage_disabled_or_closed"}
+    (agent,) = options["triage"][settings["triage"]]
+    children, assessment = fresh_assessment(control, config)
+    plan = assessment["planner_plan"]
+    history = comments(control)
+    latest_request = next((str(item.get("id") or "") for item in reversed(history)
+                           if planner_focus(item) is not None), None)
+    if not plan["current"] or (latest_request and not any(
+        str(item.get("id") or "") == plan["comment_id"] and planner_receipt(item) == latest_request
+        for item in history
+    )):
+        return {"status": "skipped", "reason": "no_current_plan"}
+    action_id = f"auto-triage-{plan['comment_id']}-{mode}-{agent}"
+    if any(is_own_comment(item) and f"Coordinator action: {action_id}" in comment_body(item).splitlines()
+           for item in history):
+        return {"status": "skipped", "reason": "triage_already_reported"}
+    excluded = set(plan.get("excluded_ticket_keys", []))
+    excluded.update(ticket["id"] for ticket in plan["tickets"] if ticket.get("action") == "remove_from_epic")
+    unclear = plan_question_ticket_keys(plan)
+    selected = sorted(
+        key_of(child) for child in children
+        if key_of(child) not in excluded and not is_complete(child)
+        and (mode == "always" or key_of(child) in unclear or NEEDS_INFO_LABEL in labels(child))
+    )
+    if not selected:
+        return {"status": "skipped", "reason": "no_matching_tickets"}
+    result = run_ticket_triage(control, config, catalog, children, selected, agent, action_id, plan=plan)
+    return {**result, "status": "ready", "action_id": action_id, "mode": mode}
+
+
+def run_ticket_triage(
+    control: dict, config: tuple[str, str, str], catalog: dict, children: list[dict],
+    selected: list[str], agent: str, request_id: str, *, plan: dict | None = None,
+) -> dict:
+    by_key = {key_of(child): child for child in children}
+    result = {"control_key": key_of(control), "agent": agent}
     if agent == DEFAULT_AGENTS["triage"]:
-        return result
+        parent = parent_key(control)
+        snapshot = planner_ticket_snapshot([by_key[key] for key in selected], config[1])
+        return {
+            **result,
+            "parent": planner_ticket_snapshot([get_issue(parent)], config[1])[parent],
+            "tickets": [
+                {"key": key, **snapshot[key], "status": status_name(by_key[key]), "labels": labels(by_key[key])}
+                for key in selected
+            ],
+        }
 
     comment_route(catalog, "triage", agent)
     project_repos = set(load_project_repos())
     allowed = project_repos if placement.enabled() else coordinator_repositories() & project_repos
     control_repos = set() if placement.enabled() else {label[5:] for label in labels(control) if is_plan_repo_label(label)}
-    plan = current_planner_plan(control, children, config[1], project_repos)
+    if plan is None:
+        plan = current_planner_plan(control, children, config[1], project_repos)
     assignments = plan.get("assignments", {}) if plan["current"] else {}
     queued = []
     skipped = []
@@ -1368,14 +1548,13 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
             continue
         try:
             triggered = dispatch_jira_comment(
-                key, trigger, repo_labels, triage_request=f"{key_of(control)}#{comment_id}",
+                key, trigger, repo_labels, triage_request=f"{key_of(control)}#{request_id}",
             )
         except (OSError, RuntimeError, ValueError) as error:
             skipped.append({"key": key, "reason": str(error)})
         else:
             queued.append({"key": key, "triggered": triggered})
-    return {"control_key": key_of(control), "request_comment_id": comment_id,
-            "agent": agent, "queued": queued, "skipped": skipped}
+    return {**result, "queued": queued, "skipped": skipped}
 
 
 def setup_proposal(
@@ -1527,7 +1706,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         if isinstance(planned, dict) and planned.get("id") in child_keys:
             action = planned.get("action")
             if action in COMPLETED_TICKET_EDIT_ACTIONS:
-                child = checked_child(control, planned["id"], team_field_id)
+                child = checked_child(control, planned["id"], control_label)
                 require_open_for_plan_edit(child, action)
     choices = approval_choices(control, comment_id, planner_plan["comment_id"], APPROVAL_RE, coordinator_request_line)
     if placement.enabled():
@@ -1623,9 +1802,10 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
                 source = (planner_plan.get("input_ticket_snapshot") or {}).get(proposal_id)
                 if not isinstance(source, dict):
                     raise ValueError(f"Planner refinement {proposal_id} has no original ticket snapshot")
-                checked_child(control, proposal_id, team_field_id)
+                checked_child(control, proposal_id, control_label)
                 update_planned_ticket(proposal_id, planned, source)
             elif action == "remove_from_epic" and proposal_id in child_keys:
+                checked_child(control, proposal_id, control_label)
                 remove_ticket_from_epic(proposal_id, parent)
         control = get_issue(key_of(control))
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
@@ -1728,7 +1908,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             raise ValueError("Tickets changed after the plan revision; refresh the proposal and request approval again")
     children_by_key = {key_of(item): item for item in children}
     # Re-read every ticket and validate before performing any Jira writes.
-    fresh_children = {key: checked_child(control, key, team_field_id) for key in sorted(child_keys)}
+    fresh_children = {key: checked_child(control, key, control_label) for key in sorted(child_keys)}
     if revision_proposal is not None:
         current_children, _ = fresh_assessment(control, config)
         fresh_snapshot = ticket_plan_snapshot(
@@ -1813,17 +1993,22 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     plan_ticket_to_issue = {
         label.removeprefix("plan-ticket:"): key_of(issue)
         for issue in fresh_children.values()
+        if key_of(issue) not in (planner_plan.get("input_ticket_snapshot") or {})
         for label in labels(issue)
         if label.startswith("plan-ticket:")
     }
     definitions_written: list[str] = []
+    plan_ref = (
+        f"{key_of(control)}#{planner_plan['comment_id']}"
+        if completed_reset_id(comments(control, include_before_reset=True)) else ""
+    )
     for planned_ticket in planner_plan.get("tickets", []):
         if not isinstance(planned_ticket, dict):
             continue
         plan_id = str(planned_ticket.get("id") or "")
         ticket_key = plan_ticket_to_issue.get(plan_id, plan_id)
         if ticket_key in current_keys - excluded and not is_complete(fresh_children[ticket_key]):
-            if write_definition_of_done(ticket_key, planner_plan.get("plan_version"), planned_ticket):
+            if write_definition_of_done(ticket_key, planner_plan.get("plan_version"), planned_ticket, plan_ref=plan_ref):
                 definitions_written.append(ticket_key)
     refreshed_control = get_issue(key_of(control))
     assessed_children, assessment = fresh_assessment(refreshed_control, config)
@@ -2037,7 +2222,7 @@ def create_from_proposal(
     siblings: list[dict],
     parent_issue: dict,
 ) -> dict:
-    _, team_field_id, implementation_label = config
+    control_label, team_field_id, implementation_label = config
     proposal_id = str(proposal["id"])
     summary = str(proposal["summary"])
     description = str(proposal["description"])
@@ -2078,7 +2263,7 @@ def create_from_proposal(
     )
     existing = [issue for issue in siblings if marker in str(value(issue, "description") or "")]
     if existing:
-        issue = checked_child(control, key_of(existing[0]), team_field_id)
+        issue = checked_child(control, key_of(existing[0]), control_label)
         if any(label not in labels(issue) for label in issue_labels):
             raise ValueError(f"Previously created {proposal_id} is missing its plan labels")
         return {"proposal_id": proposal_id, "ticket_key": key_of(issue), "created": False}
@@ -2101,7 +2286,7 @@ def create_from_proposal(
     ticket_key = result.get("key") or key_of(result.get("issue"))
     if not ticket_key:
         raise RuntimeError("Jira create returned no issue key; inspect parent before retry")
-    child = checked_child(control, ticket_key, team_field_id)
+    child = checked_child(control, ticket_key, control_label)
     if implementation_label in labels(child):
         raise RuntimeError("Created ticket unexpectedly has the implementation bot label")
     if any(label not in labels(child) for label in issue_labels):
@@ -2207,6 +2392,8 @@ def comment_control(
     body_lines = body.splitlines()
     if any(line.strip().startswith(STEP_SETTINGS_MARKER) for line in body_lines):
         raise ValueError("Use /coord steps to change step settings")
+    if any(line.strip().startswith(RESET_RECEIPT) for line in body_lines):
+        raise ValueError("Use /coord reset to reset Coordinator state")
     while body_lines:
         heading = body_lines[0].strip().lstrip("#").strip().casefold()
         if heading.startswith("coordinator:"):
@@ -2322,11 +2509,13 @@ def dispatch(request: dict) -> dict:
     if not isinstance(control_key, str) or not ISSUE_KEY_RE.fullmatch(control_key):
         raise ValueError("Invalid control issue key")
     try:
-        require_active_task(control_key)
+        task = require_active_task(control_key)
     except InactiveCoordinatorTask:
         return {"status": "skipped", "control_key": control_key, "reason": "inactive_task"}
     config = require_config()
     action = request.get("action")
+    if action == "reset":
+        return reset_control(request, config, has_task=task is not None)
     if action == "placement":
         return placement.run(sys.modules[__name__], request, config)
     if action == "set-state":
@@ -2341,10 +2530,14 @@ def dispatch(request: dict) -> dict:
         return step_settings(request, config)
     if action == "status":
         return project_status(request, config)
+    if action == "continue-plan":
+        return project_status(request, config, continue_plan=True)
     if action == "list":
         return list_control(request, config)
     if action == "triage-tickets":
         return triage_tickets(request, config)
+    if action == "triage-planned":
+        return triage_planned(request, config)
     if action == "sync-needs-info":
         return sync_needs_info(request, config)
     if action == "create-ticket":

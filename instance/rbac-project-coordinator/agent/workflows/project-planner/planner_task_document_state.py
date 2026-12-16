@@ -123,7 +123,7 @@ def validate_state(
             raise TaskDocumentError("Planner plan Epic does not match the task document parent")
         review_record = value["repository_review"]
         if review_record is None:
-            if manifest["implementation_tickets"]:
+            if manifest["implementation_tickets"] and not manifest.get("placement_required"):
                 raise TaskDocumentError("Planner plans with existing tickets require a repository review")
         else:
             review = _validate_repository_review(review_record, published=True)
@@ -299,6 +299,13 @@ def store_state(control_key: str, state: object, *, restart_from: dict | None = 
                 raise TaskDocumentError("Planner task document plan_version cannot move backwards")
             if value["plan_version"] > previous["plan_version"] + 1:
                 raise TaskDocumentError("Planner task document plan_version cannot skip a request")
+            placed_draft = (
+                restart_from is not None
+                and value["status"] == "prepared"
+                and value["validation_manifest"].get("placement_required")
+                and value["repository_review"] is None
+                and value["parent_key"] == previous["parent_key"]
+            )
             if value["plan_version"] == previous["plan_version"] and value != previous:
                 allowed_publish = (
                     previous["status"] == "prepared"
@@ -359,7 +366,17 @@ def store_state(control_key: str, state: object, *, restart_from: dict | None = 
                             == {key: item for key, item in value.items() if key != "pending_repository_review"})
                     )
                 )
-                if not (allowed_publish or pending_added or pending_receipt or initial_mapping_complete or restarted):
+                placed_refresh = (
+                    placed_draft
+                    and value["previous_repository_review"] == previous["previous_repository_review"]
+                    and (
+                        previous["status"] == "mapping"
+                        or (previous["status"] == "prepared"
+                            and previous.get("publication_input") is not None
+                            and previous["publication_input"] != value.get("publication_input"))
+                    )
+                )
+                if not (allowed_publish or pending_added or pending_receipt or initial_mapping_complete or restarted or placed_refresh):
                     raise TaskDocumentError("Planner state cannot change within an existing plan version")
             elif value["plan_version"] == previous["plan_version"] + 1:
                 pending = previous.get("pending_repository_review")
@@ -374,7 +391,12 @@ def store_state(control_key: str, state: object, *, restart_from: dict | None = 
                     and value["request_comment_id"] == pending["request_comment_id"]
                     and value["plan_version"] == pending["plan_version"]
                 )
-                if not allowed_new_plan:
+                placed_next = (
+                    placed_draft and previous["status"] == "published"
+                    and value["request_comment_id"] != previous["request_comment_id"]
+                    and value["previous_repository_review"] == previous["repository_review"]
+                )
+                if not (allowed_new_plan or placed_next):
                     raise TaskDocumentError("A new planner version must consume its published repository review")
             if previous == value:
                 return {"stored": True, "id": current.get("id"), "revision": current.get("revision"), "unchanged": True}

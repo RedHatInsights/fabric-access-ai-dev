@@ -5,6 +5,7 @@ import re
 import textwrap
 from collections import defaultdict
 
+from coordinator_agent_routes import DEFAULT_AGENTS
 from coordinator_helpers import REVIEW_STATUSES, acceptance_criteria_fields, comment_body, is_complete, key_of, value
 
 MARKDOWN_HEADING = re.compile(r"^(?:#{1,6}[ \t]+|h[1-6]\.[ \t]+)", re.IGNORECASE)
@@ -195,6 +196,35 @@ def render_agent_catalog(catalog: dict) -> str:
         trigger = trigger_cell(agent.get("trigger"))
         rows.append(f"| {table_cell(name)} | {', '.join(team_names) or '—'} | {role} | {trigger} | {bullets or '—'} |")
     return bounded_table(rows, "agents")
+
+
+def catalog_team_step_rows(catalog: dict, control_team: str) -> list[str]:
+    """Show the other Teams' available routes without a control-ticket setting."""
+    rows = []
+    for team_ref, team in sorted(catalog["teams"].items(), key=lambda item: item[1]["name"]):
+        if team_ref == control_team:
+            continue
+        providers = {"Triage agent": ("triage", "jira"), "Review": ("reviewer", "github")}
+        step_choices = {"Triage agent": ["built-in"], "Review": [], "Verify": []}
+        step_triggers = {"Triage agent": ["/coord triage"], "Review": [], "Verify": []}
+        for name, agent in sorted(catalog["agents"].items()):
+            if team_ref not in agent["teams"]:
+                continue
+            for step, (role, provider) in providers.items():
+                trigger = agent.get("trigger", {}).get(provider, {})
+                if agent["role"] != role or not (trigger.get("labels") or trigger.get("comment")):
+                    continue
+                step_choices[step].append(table_cell(name))
+                step_triggers[step].append(trigger_cell({provider: trigger}))
+                if step == "Review" and name == DEFAULT_AGENTS["review"] and trigger.get("labels"):
+                    step_choices["Verify"].append("review-bot")
+                    step_triggers["Verify"].append("/review-bot verify on the PR")
+        for step, choices in step_choices.items():
+            rows.append(
+                f"| {step} | {table_cell(team['name'])} | — | "
+                f"{', '.join(choices) or '—'} | {CELL_LINE_BREAK.join(step_triggers[step]) or '—'} |"
+            )
+    return rows
 
 
 def bounded_table(rows: list[str], item_name: str) -> str:

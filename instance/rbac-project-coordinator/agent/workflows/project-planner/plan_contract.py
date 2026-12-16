@@ -687,7 +687,10 @@ def render_approval_sections(plan: dict, manifest: dict | None = None) -> str:
     if phases:
         lines += ["", "## Implementation phases", "", "| Phase | Repository | Tickets |", "| --- | --- | --- |"]
         lines.extend(f"| {phase} | {repo} | {', '.join(keys)} |" for (phase, repo), keys in sorted(phases.items()))
-    lines += ["", f"Project goal: {plan.get('project_goal')}", "", "Technical design:", str(plan.get('technical_design') or ""), "", "Assumptions:"]
+    design = str(plan.get("technical_design") or "").strip()
+    if design and not design.startswith("- "):
+        design = f"- {design}"
+    lines += ["", f"Project goal: {plan.get('project_goal')}", "", "**Technical design**", "", design, "", "Assumptions:"]
     assumptions = plan.get("assumptions") or []
     lines.extend(f"- {item}" for item in assumptions) if assumptions else lines.append("- None")
     return "\n".join(lines)

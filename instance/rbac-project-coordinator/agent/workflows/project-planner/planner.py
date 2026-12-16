@@ -39,8 +39,10 @@ from coordinator_helpers import (  # noqa: E402
     planner_focus,
     planner_question_answers,
     planner_receipt,
+    pending_reset_request,
     planner_receipt_input,
     implementation_children,
+    is_control_ticket,
     linked_issues,
     planner_ticket_snapshot,
     search_all,
@@ -292,6 +294,8 @@ def current_request(
     ):
         raise RuntimeError(f"{control_key}: the control label or parent changed after preflight")
     items = comments(control)
+    if pending_reset_request(items):
+        raise RuntimeError(f"{control_key}: wait for the Coordinator to complete the reset")
     matched = [item for item in items if str(item.get("id") or "") == comment_id]
     focus = planner_focus(matched[0]) if len(matched) == 1 else None
     if focus is None:
@@ -433,6 +437,20 @@ def current_request(
     if re.fullmatch(r"customfield_\d+", team_field_id):
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
         children = implementation_children(siblings, control, team_field_id, control_label)
+        control_keys = {key_of(control)} | {
+            key_of(item) for item in siblings
+            if parent_key(item) == parent and is_control_ticket(item, control_label)
+        }
+        obsolete_questions = {
+            item["id"] for item in prior_questions
+            if item.get("ticket_ids") and control_keys.issuperset(item["ticket_ids"])
+        }
+        prior_questions = [item for item in prior_questions if item["id"] not in obsolete_questions]
+        answers = {key: answer for key, answer in answers.items() if key not in obsolete_questions}
+        carried_resolutions = [
+            record for record in carried_resolutions
+            if record["resolution"]["question_id"] not in obsolete_questions
+        ]
         if placement.enabled():
             try:
                 placement.require_accepted(
@@ -681,11 +699,13 @@ def stage_repository_review(manifest: dict, record: dict) -> dict:
 
 def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    request = current_manifest_request(manifest)
+    if request.get("placement_required"):
+        return {"status": "skipped", "reason": "placement_confirmed"}
     review = load_plan(review_path.read_text(encoding="utf-8"))
     errors = validate_review(review, manifest)
     if errors:
         raise ValueError("Repository review invalid: " + "; ".join(errors))
-    request = current_manifest_request(manifest)
     selected = repository_label_hints(manifest)
     missing_labels = sorted({
         f"repo:{item['repository']}" for item in review["tickets"]
@@ -848,15 +868,29 @@ def publish(manifest_path: Path) -> dict:
         return {**request, "warnings": manifest["warnings"]}
     if manifest["request_id"] != request["request_id"]:
         raise RuntimeError(f"{control_key}: the planner inputs changed after the plan was drafted")
-    repository_review = require_repository_review(manifest, plan_data)
     parent_key_value = request["parent"]["key"]
     saved = read_state(control_key, parent_key_value)
+    current = saved["data"] if saved else None
+    placed = request.get("placement_required", False)
+    same_request = current is not None and current["request_comment_id"] == str(comment_id)
+    same_prepared_input = (
+        same_request and current["status"] == "prepared"
+        and current.get("publication_input", manifest["request_id"]) == manifest["request_id"]
+    )
+    if not placed:
+        repository_review = require_repository_review(manifest, plan_data)
+    elif same_prepared_input:
+        # Preserve a draft prepared before repository review became optional for placed tickets.
+        repository_review = current["repository_review"]
+    else:
+        repository_review = None
     if saved is None:
         previous_repository_review = None
-    elif saved["data"]["request_comment_id"] == str(comment_id):
-        previous_repository_review = saved["data"].get("previous_repository_review")
+    elif current["status"] != "published":
+        previous_repository_review = current.get("previous_repository_review")
     else:
-        previous_repository_review = saved["data"].get("repository_review")
+        previous_repository_review = current.get("repository_review")
+    validation_manifest = planner_validation_manifest({**manifest, **request} if placed else manifest)
     document = {
         "schema_version": 1,
         "task_key": control_key,
@@ -870,27 +904,26 @@ def publish(manifest_path: Path) -> dict:
         "input_snapshot_hash": manifest["ticket_snapshot_hash"],
         "ticket_snapshot": manifest.get("ticket_snapshot", {}),
         "validation_manifest": (
-            repository_review["validation_manifest"] if repository_review else planner_validation_manifest(manifest)
+            repository_review["validation_manifest"] if repository_review else validation_manifest
         ),
         "repository_review": repository_review,
         "previous_repository_review": previous_repository_review,
         "pending_repository_review": None,
         "plan": plan_data,
     }
-    if saved and saved["data"]["request_comment_id"] == comment_id:
-        current = saved["data"]
+    if same_request:
         if current["status"] == "published":
             raise RuntimeError(f"{control_key}: that planner command already has a published plan")
         live_comments = comments(get_issue(control_key, comments=True))
         recovered = recover_prepared_publication(control_key, current, live_comments, comment_id)
         if recovered is not None:
             return {**recovered, "warnings": manifest["warnings"]}
-        if current["status"] == "prepared":
+        if current["status"] == "prepared" and (not placed or same_prepared_input):
             if "publication_input" not in current:
                 document.pop("publication_input")
             if current != document:
                 raise RuntimeError("Saved prepared planner document differs from the validated draft")
-        if current["status"] == "mapping" and current.get("pending_repository_review") != repository_review:
+        if not placed and current["status"] == "mapping" and current.get("pending_repository_review") != repository_review:
             raise RuntimeError("Saved repository review differs from the validated draft")
         if any(receipt_matches_draft(item, comment_id, current) for item in live_comments):
             raise RuntimeError("A Jira publication receipt exists without a matching prepared plan")
@@ -953,7 +986,7 @@ def publish(manifest_path: Path) -> dict:
     body += f"{PLANNER_RECEIPT} {comment_id}"
     # Store the validated plan before publishing its readable Jira summary.
     # The task document is the durable source; Jira carries the request receipt.
-    store_state(control_key, document)
+    store_state(control_key, document, restart_from=saved if placed and current != document else None)
     comment = call("jira_add_comment", {"issue_key": control_key, "comment": body})
     published = dict(document)
     published["status"] = "published"

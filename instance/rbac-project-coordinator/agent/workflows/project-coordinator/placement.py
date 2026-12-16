@@ -461,7 +461,7 @@ def run(actions, request, config):
     if verb == "approve":
         for key, row in sorted(rows.items()):
             try:
-                child = actions.checked_child(control, key, team_field)
+                child = actions.checked_child(control, key, control_label)
             except Exception:
                 return failed(f"The Coordinator could not verify {key} in Jira before applying placement.")
             if control_label in labels(child) or not requires_placement(child):

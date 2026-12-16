@@ -20,6 +20,9 @@ ROUTE_MARKER = "Coordinator agent selection:"
 APPLYING_HEADING = "COORDINATOR: Coordinator update - Applying approved plan"
 
 STEP_SETTINGS_MARKER = "Coordinator step settings:"
+TRIAGE_MODES = ("false", "only-unclear", "always")
+TRIAGE_MODE_ALIASES = {"unclear": "only-unclear", "only unclear": "only-unclear",
+                       "only for unclear tickets": "only-unclear"}
 STEP_AGENTS = {
     "triage": {
         "built-in": (DEFAULT_AGENTS["triage"],),
@@ -206,22 +209,33 @@ def step_options(catalog: dict) -> dict[str, dict[str, tuple[str, ...]]]:
                 continue
             active.add(name)
             break
-    return {
+    options = {
         step: {option: selected for option, selected in choices.items() if active.issuperset(selected)}
         for step, choices in STEP_AGENTS.items()
     }
+    return {"triage-mode": dict.fromkeys(TRIAGE_MODES, ()), **options}
 
 
 def parse_step_changes(text: str, options: dict) -> dict[str, str]:
     changes = {}
     for part in text.split(","):
         fields = part.strip().lower().split(maxsplit=1)
-        if len(fields) != 2 or fields[0] not in options:
-            raise ValueError("Use /coord steps <step> <setting> and separate multiple settings with commas")
+        if not fields or (fields[0] not in options and fields[0] != "triage-agent"):
+            raise ValueError("Use a step and its setting for each change. Separate changes with commas.")
+        if len(fields) == 1:
+            setting = "triage" if fields[0] == "triage-agent" else fields[0]
+            available = ", ".join(options[setting]) or "none"
+            raise ValueError(f"Choose a value for {fields[0].capitalize()}. Available settings are {available}.")
         stage, value = fields
+        if stage == "triage-agent":
+            stage = "triage"
+        elif stage in {"triage", "triage-mode"}:
+            value = TRIAGE_MODE_ALIASES.get(value, value)
+            if value in TRIAGE_MODES:
+                stage = "triage-mode"
         if stage in changes:
             raise ValueError(f"Specify {stage} once per command")
-        value = STEP_ALIASES[stage].get(value, value)
+        value = STEP_ALIASES.get(stage, {}).get(value, value)
         if value not in options[stage]:
             available = ", ".join(options[stage]) or "none"
             raise ValueError(f"{value} is unavailable for {stage}. Available settings are {available}.")
@@ -232,6 +246,7 @@ def parse_step_changes(text: str, options: dict) -> dict[str, str]:
 def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
     """Read each step's latest authenticated receipt, ordered by the Jira request ID."""
     selections: dict[str, tuple[int, str]] = {}
+    allowed_values = {**STEP_AGENTS, "triage-mode": TRIAGE_MODES}
     for item in comments(control):
         if not is_bot_authored(item):
             continue
@@ -243,7 +258,7 @@ def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
             continue
         changes = json.loads(lines[-2].removeprefix(STEP_SETTINGS_MARKER + " "))
         if not isinstance(changes, dict) or any(
-            stage not in STEP_AGENTS or not isinstance(value, str) or value not in STEP_AGENTS[stage]
+            stage not in allowed_values or not isinstance(value, str) or value not in allowed_values[stage]
             for stage, value in changes.items()
         ):
             raise ValueError("Stored Coordinator step settings are invalid")

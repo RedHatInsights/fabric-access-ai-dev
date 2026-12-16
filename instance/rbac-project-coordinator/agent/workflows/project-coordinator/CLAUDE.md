@@ -13,6 +13,8 @@ The key contract is:
 - Handle a preflight `placement` result with the validated placement action.
   Continue the original Planner request after all placements are verified.
   Request human approval when applying proposed changes to Jira placement.
+- Handle a preflight `reset` result with the validated reset action and end
+  that control's cycle so the earlier Jira snapshot stays out of Bot Memory.
 - Planner drafts and validates `plan.vN.yaml`; the human answers blocking
   questions and approves all or selected diff IDs on the control ticket.
 - Coordinator actions apply only fully approved, current plan changes. Never

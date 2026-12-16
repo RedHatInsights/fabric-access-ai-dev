@@ -10,8 +10,6 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
-import yaml
-
 MAX_CATALOG_BYTES = 1024 * 1024
 _SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 _HOST = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -62,15 +60,23 @@ def _git(directory: Path, *args: str) -> bytes:
 
 
 @lru_cache(maxsize=1)
-def _gitlab_content(value: str) -> bytes:
+def _gitlab_content(value: str, *, use_ssh: bool = False) -> bytes:
     repository, ref, filename = gitlab_location(value)
+    if use_ssh:
+        repository = "ssh://git@" + repository.removeprefix("https://")
+        transport = [
+            "-c", "protocol.ssh.allow=always",
+            "-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=8",
+        ]
+    else:
+        transport = ["-c", "protocol.https.allow=always", "-c", "protocol.http.allow=always"]
     with tempfile.TemporaryDirectory(prefix="fabric-agent-catalog-") as scratch:
         directory = Path(scratch)
         _git(directory, "init", "--bare", "--quiet")
         # Git's runtime-injected rewrite supplies credentials for the plain URL.
         # The legacy runner rewrites it to its in-cluster HTTP auth proxy.
         _git(directory, "-c", "http.followRedirects=false", "-c", "protocol.allow=never",
-             "-c", "protocol.https.allow=always", "-c", "protocol.http.allow=always",
+             *transport,
              "fetch", "--no-tags", "--depth=1", "--", repository, ref)
         entries = _git(directory, "ls-tree", "-z", "FETCH_HEAD", "--", filename).split(b"\0")
         expected = f"\t{filename}".encode()
@@ -87,8 +93,15 @@ def _gitlab_content(value: str) -> bytes:
         return _git(directory, "cat-file", "blob", obj)
 
 
+def fetch_gitlab_catalog_over_ssh(value: str) -> bytes:
+    """Fetch a catalog with the local user's GitLab SSH credentials."""
+    return _gitlab_content(value, use_ssh=True)
+
+
 def load_catalog() -> dict:
     """Read the catalog named by AGENTS_CONFIG_PATH."""
+    import yaml
+
     configured = os.environ.get("AGENTS_CONFIG_PATH", "").strip()
     if not configured:
         raise CatalogError("AGENTS_CONFIG_PATH is required")
