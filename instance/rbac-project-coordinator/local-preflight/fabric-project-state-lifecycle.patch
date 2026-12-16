@@ -2,10 +2,9 @@ diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/
 index 82b93df..6f0339d 100644
 --- a/packages/preflights/src/preflights/fabric-project-state/index.ts
 +++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
-@@ -62,6 +62,7 @@ const input = z.strictObject({
+@@ -62,5 +62,6 @@ const input = z.strictObject({
 
  const PHASE = /^phase:\d{2}$/;
- const CONTROL_TICKET_LABELS = new Set(["dev-bot-coordinator", "dev-bot-coordinator-test", ...COORD_STATES]);
 +const CLOSED_CONTROL_STATUSES = new Set(["done", "closed", "resolved"]);
  const NOT_STARTED = new Set(["new", "backlog", "refinement", "to do"]);
  const repoLabels = (items: string[]) => items.filter(isPlanRepoLabel);

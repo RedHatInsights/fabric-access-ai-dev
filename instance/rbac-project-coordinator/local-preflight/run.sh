@@ -140,7 +140,10 @@ if ! grep -Fq 'const allowedBlockers = new Set([...sourceBlockers, ...plannedDep
     "$build_dir/packages/preflights/src/preflights/fabric-project-state/planner.ts"; then
     apply_rehor_patch "$runner_dir/fabric-project-state-open-tickets.patch"
 fi
-apply_rehor_patch "$runner_dir/fabric-project-state-active-tickets.patch"
+if ! grep -Fq 'const deferredPlacement = new Set(planner_plan.deferred_placement_keys);' "$state_preflight"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-active-tickets.patch"
+    apply_rehor_patch "$runner_dir/fabric-project-state-partial-placement.patch"
+fi
 
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"

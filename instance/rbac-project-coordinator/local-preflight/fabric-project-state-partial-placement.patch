@@ -1,0 +1,311 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/packages/preflights/src/preflights/fabric-project-state/index.ts
+index 1b7b88f..1d39513 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -268,7 +268,10 @@ function cyclicDependencies(
+   return ready.length !== tickets.length;
+ }
+ 
+-function hasUnfinishedPrerequisite(ticket: Ticket, byKey: ReadonlyMap<string, Ticket>): boolean {
++function hasUnfinishedPrerequisite(
++  ticket: Ticket,
++  byKey: ReadonlyMap<string, Pick<Ticket, "status" | "blockers">>,
++): boolean {
+   const pending = [...ticket.blockers];
+   const visited = new Set<string>();
+   for (const key of pending) {
+@@ -290,6 +293,7 @@ function assess(
+   teamFieldId: string,
+   plannerPlan: PlannerPlan,
+   delegated: IssueDelegations,
++  otherTeamChildren: readonly RecordData[],
+ ) {
+   const controlLabels = labels(control);
+   const state = controlLabels.filter((label) => COORD_STATES.has(label));
+@@ -299,8 +303,9 @@ function assess(
+     gaps.push("Phase labels belong on implementation tickets, not the control ticket");
+   if (controlLabels.includes(params.implementationLabel))
+     gaps.push("Control ticket has the implementation bot label");
++  const deferred = new Set(plannerPlan.deferred_placement_keys);
+   const placementChildren = params.placement_required
+-    ? children.filter(requiresPlacement)
++    ? children.filter((issue) => !deferred.has(issueKey(issue)) && requiresPlacement(issue))
+     : children;
+   const allowed = params.placement_required
+     ? new Set(placementChildren.flatMap((issue) => [...repoNames(labels(issue))]))
+@@ -329,11 +334,18 @@ function assess(
+     ),
+   );
+   const byKey = new Map(tickets.map((ticket) => [ticket.key, ticket]));
++  const prerequisites = new Map<string, Pick<Ticket, "status" | "blockers">>(byKey);
++  for (const issue of otherTeamChildren)
++    prerequisites.set(issueKey(issue), {
++      status: statusName(issue),
++      blockers: linkedIssues(issue).blockers,
++    });
+   const phases = new Map<string, Ticket[]>();
+   const complete = (ticket: Ticket) => COMPLETE.has(ticket.status.toLowerCase());
+   const planningKeys = new Set(children.filter(isPlanningTicket).map(issueKey));
++  for (const key of deferred) planningKeys.delete(key);
+   for (const ticket of tickets) {
+-    if (complete(ticket)) continue;
++    if (deferred.has(ticket.key) || complete(ticket)) continue;
+     if (ticket.phase_labels.length === 1) {
+       const [phase] = ticket.phase_labels;
+       const phaseTickets = phases.get(phase) ?? [];
+@@ -365,12 +377,13 @@ function assess(
+     );
+     for (const ticket of tickets) {
+       if (
++        deferred.has(ticket.key) ||
+         complete(ticket) ||
+         ticket.implementation_labeled ||
+         (params.placement_required && humanOnly.has(ticket.key))
+       )
+         continue;
+-      if (hasUnfinishedPrerequisite(ticket, byKey)) {
++      if (hasUnfinishedPrerequisite(ticket, prerequisites)) {
+         waiting.push(ticket.key);
+         continue;
+       }
+@@ -680,13 +693,15 @@ export const fabricProjectState = definePreflight({
+         // or a changed Jira/GitHub snapshot alone does not start a Coordinator run.
+         if (params.placement_required && newComments.length === 0) continue;
+ 
++        const jiraTeam = teamId(control, teamFieldId);
++        const scopeTeam = params.placement_required ? jiraTeam : "";
+         const planTeam = record(
+           record(plannerDocument?.data)?.validation_manifest,
+         )?.control_team_id;
+         const team =
+           params.placement_required && typeof planTeam === "string" && planTeam.trim()
+             ? planTeam
+-            : teamId(control, teamFieldId);
++            : jiraTeam;
+         const parent = parentKey(control);
+         const metadata = record(task?.metadata);
+         if (task?.metadata != null && !metadata)
+@@ -726,7 +741,7 @@ export const fabricProjectState = definePreflight({
+           teamFieldId,
+         ]);
+         const excludedControlKeys = new Set<string>();
+-        const children = siblings.filter((issue) => {
++        const epicChildren = siblings.filter((issue) => {
+           if (keyOf(issue) === controlKey) return false;
+           const actualParent = parentKey(issue);
+           if (!actualParent)
+@@ -742,6 +757,12 @@ export const fabricProjectState = definePreflight({
+           }
+           return true;
+         });
++        const children = scopeTeam
++          ? epicChildren.filter((issue) => teamId(issue, teamFieldId) === scopeTeam)
++          : epicChildren;
++        const otherTeamChildren = scopeTeam
++          ? epicChildren.filter((issue) => teamId(issue, teamFieldId) !== scopeTeam)
++          : [];
+         for (const child of children) {
+           requireFields(child, [
+             "summary",
+@@ -769,6 +790,7 @@ export const fabricProjectState = definePreflight({
+           ctx.repos,
+           team,
+           params.placement_required,
++          comments,
+         );
+         const delegated = new Map(
+           children.map((issue) => [
+@@ -791,6 +813,7 @@ export const fabricProjectState = definePreflight({
+           teamFieldId,
+           planner_plan,
+           delegated,
++          otherTeamChildren,
+         );
+         if (
+           siblings.some(
+@@ -798,7 +821,11 @@ export const fabricProjectState = definePreflight({
+               issueKey(issue) !== controlKey &&
+               parentKey(issue) === parent &&
+               labels(issue).includes(controlLabel) &&
+-              (params.placement_required || teamId(issue, teamFieldId) === team) &&
++              (params.placement_required
++                ? !scopeTeam ||
++                  !teamId(issue, teamFieldId) ||
++                  teamId(issue, teamFieldId) === scopeTeam
++                : teamId(issue, teamFieldId) === team) &&
+               !COMPLETE.has(statusName(issue).toLowerCase()),
+           )
+         ) {
+@@ -821,7 +848,14 @@ export const fabricProjectState = definePreflight({
+           comments,
+           pullRequests,
+         );
+-        const plan_snapshot = planSnapshot(children, teamFieldId, implementationLabel, delegated);
++        const deferredPlacement = new Set(planner_plan.deferred_placement_keys);
++        const plannedChildren = children.filter((issue) => !deferredPlacement.has(issueKey(issue)));
++        const plan_snapshot = planSnapshot(
++          plannedChildren,
++          teamFieldId,
++          implementationLabel,
++          delegated,
++        );
+         const plan_snapshot_hash = planDigest(plan_snapshot);
+         const previousPlanSnapshot = record(metadata?.plan_snapshot);
+         const planner_state_missing = plannerDocument === undefined;
+diff --git a/packages/preflights/src/preflights/fabric-project-state/planner.ts b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+index 31dea24..7c90451 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/planner.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+@@ -9,6 +9,7 @@ import { mcpDescription } from "./mcp.js";
+ import { descriptionText, planDigest, plannerTicketSnapshot } from "./plan.js";
+ import { issueKey } from "./reads.js";
+ import {
++  COMPLETE,
+   type CommentRecord,
+   field,
+   HUMAN_ONLY,
+@@ -22,6 +23,8 @@ import {
+   type RecordData,
+   record,
+   requiresPlacement,
++  statusName,
++  teamId,
+ } from "./snapshot.js";
+ 
+ const PHASE = /^phase:\d{2}$/;
+@@ -65,6 +68,7 @@ export type PlannerPlan = {
+   assumptions?: unknown[];
+   tickets?: RecordData[];
+   excluded_ticket_keys?: string[];
++  deferred_placement_keys?: string[];
+   state_missing?: boolean;
+   reinitialization_required?: boolean;
+   reinitialization_action_id?: string;
+@@ -82,6 +86,7 @@ export function currentPlannerPlan(
+   repos: ProjectReposMap,
+   controlTeamId = "",
+   placementEnabled = false,
++  comments: readonly CommentRecord[] = [],
+ ): PlannerPlan {
+   const expected = new Set(children.map((issue) => issueKey(issue)));
+   let currentHash = planDigest(plannerTicketSnapshot(children, teamFieldId));
+@@ -172,7 +177,7 @@ export function currentPlannerPlan(
+     }
+     assignments[id] = {
+       phase: `phase:${String(phaseOf(id)).padStart(2, "0")}`,
+-      repository: placementRequired ? (routing.repository ?? "") : routing.repository,
++      repository: routing.repository ?? "",
+       lane: routing.lane,
+       ...(routing.lane === "agent" && routing.agent ? { agent: routing.agent } : {}),
+       dependencies: Array.isArray(ticket.dependencies) ? ticket.dependencies.map(String) : [],
+@@ -181,6 +186,26 @@ export function currentPlannerPlan(
+       touched_modules: Array.isArray(ticket.touched_modules) ? ticket.touched_modules : [],
+     };
+   }
++  const appliedPlanDigest = planDigest({
++    input_snapshot_hash: state.input_snapshot_hash,
++    input_ticket_snapshot: sourceSnapshot,
++    ticket_assignments: assignments,
++    plan_version: state.plan_version,
++    diff: plan.diff ?? [],
++    questions: plan.questions ?? [],
++    question_resolutions: plan.question_resolutions ?? [],
++    assumptions: plan.assumptions ?? [],
++    tickets: planTickets,
++  });
++  const applicationMarker = `Coordinator plan application: ${state.published_comment_id} ${appliedPlanDigest}`;
++  const appliedMarker = new RegExp(`^Coordinator plan applied: ${appliedPlanDigest} [0-9a-f]{64}$`);
++  const botLines = new Set(
++    comments
++      .filter((comment) => comment.botAuthor === true)
++      .flatMap((comment) => comment.body.split(/\r?\n/)),
++  );
++  const applied =
++    botLines.has(applicationMarker) && [...botLines].some((line) => appliedMarker.test(line));
+   const proposals = new Set(
+     planTickets.map((ticket) => String(ticket.id ?? "")).filter((id) => PROPOSAL_ID.test(id)),
+   );
+@@ -191,10 +216,38 @@ export function currentPlannerPlan(
+       .filter((id) => REMOVED_ID.test(id)),
+   );
+   const planningKeys = new Set(children.filter(isPlanningTicket).map(issueKey));
++  const placementTeams = record(validationManifest?.placement_teams);
++  const deferredAtDraft = new Set(
++    Array.isArray(validationManifest?.deferred_placement_keys)
++      ? validationManifest.deferred_placement_keys
++      : [],
++  );
++  const deferred = new Set<string>();
++  if (placementRequired) {
++    for (const child of children) {
++      const key = issueKey(child);
++      if (Object.hasOwn(sourceSnapshot, key)) continue;
++      if (deferredAtDraft.has(key)) {
++        deferred.add(key);
++        continue;
++      }
++      if (!planningKeys.has(key) || !requiresPlacement(child)) continue;
++      const repositories = labels(child).filter(isPlanRepoLabel);
++      const team = teamId(child, teamFieldId);
++      const repository = repositories[0]?.slice(5) ?? "";
++      if (
++        !team ||
++        repositories.length !== 1 ||
++        !Object.hasOwn(repos, repository) ||
++        (placementTeams && !Object.hasOwn(record(placementTeams[repository]) ?? {}, team))
++      )
++        deferred.add(key);
++    }
++  }
+   const generated = new Map<string, string>();
+   for (const child of children) {
+     const key = issueKey(child);
+-    if (Object.hasOwn(sourceSnapshot, key)) continue;
++    if (Object.hasOwn(sourceSnapshot, key) || deferred.has(key)) continue;
+     for (const label of labels(child)) {
+       if (!label.startsWith(PLAN_TICKET_LABEL)) continue;
+       const proposalId = label.slice(PLAN_TICKET_LABEL.length);
+@@ -212,7 +265,11 @@ export function currentPlannerPlan(
+   const generatedKeys = new Set(generated.values());
+   const originalChildren = children.filter((child) => {
+     const key = issueKey(child);
+-    return !generatedKeys.has(key) && (Object.hasOwn(sourceSnapshot, key) || planningKeys.has(key));
++    return (
++      !generatedKeys.has(key) &&
++      !deferred.has(key) &&
++      (Object.hasOwn(sourceSnapshot, key) || planningKeys.has(key))
++    );
+   });
+   const originalByKey = new Map(originalChildren.map((issue) => [issueKey(issue), issue]));
+   const originalKeys = new Set(originalByKey.keys());
+@@ -240,7 +297,11 @@ export function currentPlannerPlan(
+         .filter((dependency) => expected.has(dependency)),
+     );
+   };
++  const finishedKeys = new Set(
++    children.filter((issue) => COMPLETE.has(statusName(issue).toLowerCase())).map(issueKey),
++  );
+   for (const key of originalKeys) {
++    if (applied && finishedKeys.has(key)) continue;
+     const source = record(sourceSnapshot[key]);
+     const live = record(liveSnapshot[key]);
+     const planned = byId.get(key);
+@@ -289,6 +350,10 @@ export function currentPlannerPlan(
+     const liveBlockers = new Set(Array.isArray(live.blockers) ? live.blockers.map(String) : []);
+     const allowedBlockers = new Set([...sourceBlockers, ...plannedDependencies(key)]);
+     if (
++      (applied &&
++        [...plannedDependencies(key)].some(
++          (blocker) => !finishedKeys.has(blocker) && !liveBlockers.has(blocker),
++        )) ||
+       [...sourceBlockers].some((blocker) => !liveBlockers.has(blocker)) ||
+       [...liveBlockers].some((blocker) => !allowedBlockers.has(blocker))
+     )
+@@ -376,6 +441,7 @@ export function currentPlannerPlan(
+     assumptions: Array.isArray(plan.assumptions) ? plan.assumptions : [],
+     tickets: planTickets,
+     ...(excluded.size ? { excluded_ticket_keys: [...excluded].sort() } : {}),
++    ...(deferred.size ? { deferred_placement_keys: [...deferred].sort() } : {}),
+   };
+ }
+ 
