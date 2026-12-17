@@ -99,6 +99,7 @@ from coordinator_tables import (  # noqa: E402
 import placement  # noqa: E402
 from planner_memory_tools import (  # noqa: E402
     InactiveCoordinatorTask,
+    persist_approved_snapshot,
     read_coordinator_task,
     require_active_task,
     resolve_memory_tools,
@@ -805,7 +806,8 @@ def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
         state = stored["data"]
         candidate = state.get("pending_repository_review")
         if isinstance(candidate, dict):
-            current_hash = ticket_plan_digest(planner_ticket_snapshot(children, config[1]))
+            review_children = [child for child in children if is_planning_ticket(child)]
+            current_hash = ticket_plan_digest(planner_ticket_snapshot(review_children, config[1]))
             marker = f"Repository review request: {candidate['request_comment_id']}"
             receipts = [
                 item for item in comments(control)
@@ -821,6 +823,7 @@ def sync_needs_info(request: dict, config: tuple[str, str, str]) -> dict:
                 review = candidate
     if review is not None:
         planner_plan = {"questions": [{"ticket_ids": review["needs_info"]}], "tickets": []}
+        children = review_children
     elif not planner_plan["current"]:
         raise ValueError("A current planner plan or repository review is required before syncing clarification labels")
     # Only existing direct Epic children can carry this Jira label. P-N
@@ -890,6 +893,32 @@ def active_implementation_keys(project, repository, handoff_labels, trigger_labe
     return active
 
 
+def continuation_matches_approval(control_key: str, children: list[dict], live_snapshot: dict, receipts: set[str]) -> bool:
+    """Check unfinished work against an approved snapshot and allow completed-ticket progress."""
+    completed = {key_of(child) for child in children if is_complete(child)}
+    if not receipts or not completed:
+        return False
+    task = require_active_task(control_key)
+    metadata = (task or {}).get("metadata") or {}
+    # Older workflows saved the latest snapshot under plan_snapshot. It may
+    # serve as the approved baseline only when a Jira receipt authenticates it.
+    for baseline in (metadata.get("approved_plan_snapshot"), metadata.get("plan_snapshot")):
+        if not isinstance(baseline, dict) or ticket_plan_digest(baseline) not in receipts:
+            continue
+        if baseline.keys() != live_snapshot.keys():
+            continue
+        comparable = dict(live_snapshot)
+        for key in completed & comparable.keys():
+            comparable[key] = {
+                **comparable[key],
+                "summary": baseline[key]["summary"],
+                "assignee": baseline[key]["assignee"],
+            }
+        if comparable == baseline:
+            return True
+    return False
+
+
 def handoff(
     request: dict,
     config: tuple[str, str, str],
@@ -926,16 +955,15 @@ def handoff(
         if "dev-bot-coordinator:active" not in control_states or not planner_plan.get("application_started"):
             raise ValueError("Handoff requires an active project with an approved planner package")
         expected_snapshot_hash = request.get("approved_plan_snapshot_hash")
-        actual_snapshot_hash = ticket_plan_digest(
-            ticket_plan_snapshot(children, team_field_id, implementation_label, planner_plan=planner_plan)
-        )
+        live_snapshot = ticket_plan_snapshot(children, team_field_id, implementation_label, planner_plan=planner_plan)
+        actual_snapshot_hash = ticket_plan_digest(live_snapshot)
         if expected_snapshot_hash != actual_snapshot_hash:
             raise ValueError("Plan inputs changed after approval; refresh the PLANNER plan and request approval")
         applied_hashes = applied_plan_hashes(control_comments, planner_plan["plan_digest"])
         if actual_snapshot_hash not in applied_hashes and not (
-            continuing_plan and applied_hashes and any(is_complete(child) for child in children)
+            continuing_plan and continuation_matches_approval(key_of(control), children, live_snapshot, applied_hashes)
         ):
-            raise ValueError("The current ticket snapshot has no verified coordinator approval")
+            raise ValueError("The current ticket snapshot has no verified coordinator approval. Run /coord plan and approve the refreshed plan.")
     ticket_key = request["ticket_key"]
     ready = {item["key"]: item for item in assessment["ready"]}
     if ticket_key not in ready:
@@ -979,14 +1007,20 @@ def handoff(
         raise ValueError("Existing ticket repo labels differ from selected repos")
     if not approved_plan and expected_snapshot_hash is not None:
         current_children, current_assessment = fresh_assessment(control, config)
+        current_plan = current_assessment["planner_plan"]
         current_snapshot_hash = ticket_plan_digest(
             ticket_plan_snapshot(
                 current_children, team_field_id, implementation_label,
-                planner_plan=current_assessment["planner_plan"],
+                planner_plan=current_plan,
             )
         )
         if current_snapshot_hash != expected_snapshot_hash:
             raise ValueError("Plan inputs changed during handoff validation; refresh the PLANNER plan and request approval")
+        if (
+            not current_plan["current"] or current_plan["plan_digest"] != planner_plan["plan_digest"]
+            or ticket_key not in {item["key"] for item in current_assessment["ready"]}
+        ):
+            raise ValueError(f"{ticket_key} is no longer ready under the approved plan")
         child = next(item for item in current_children if key_of(item) == ticket_key)
     choices = stored_agent_choices(control, planner_plan["plan_digest"]) or {}
     repository = planned_assignment["repository"]
@@ -2128,6 +2162,10 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     handed_off: list[str] = []
     handoff_failures: list[dict[str, str]] = []
     if not assessment["gaps"]:
+        approved_snapshot = ticket_plan_snapshot(
+            assessed_children, team_field_id, implementation_label, planner_plan=assessment["planner_plan"],
+        )
+        persist_approved_snapshot(key_of(control), approved_snapshot)
         for ready_ticket in assessment["ready"]:
             ticket_key = ready_ticket["key"]
             child_repos = {
@@ -2153,9 +2191,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         and ticket["status"].strip().casefold() not in REVIEW_STATUSES
     ]
     if not assessment["gaps"]:
-        snapshot_hash = ticket_plan_digest(ticket_plan_snapshot(
-            assessed_children, team_field_id, implementation_label, planner_plan=assessment["planner_plan"],
-        ))
+        snapshot_hash = ticket_plan_digest(approved_snapshot)
         applied_marker = f"Coordinator plan applied: {planner_plan['plan_digest']} {snapshot_hash}"
         if not any(
             is_bot_authored(item) and applied_marker in comment_body(item).splitlines()

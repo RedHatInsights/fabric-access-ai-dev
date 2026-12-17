@@ -235,6 +235,7 @@ def test_search_walks_cloud_cursor_and_server_offset(monkeypatch):
 def jira_store(monkeypatch, tmp_path):
     monkeypatch.setattr(actions, "IMPLEMENTATION_HANDOFF_STATE", tmp_path / "handoffs")
     monkeypatch.setattr(actions, "require_active_task", lambda _key: None)
+    monkeypatch.setattr(actions, "persist_approved_snapshot", lambda *_args: None)
     PLANNER_STATES.clear()
     planner_dir = Path(__file__).resolve().parents[1].parent / "project-planner"
     if str(planner_dir) not in sys.path:
@@ -332,7 +333,7 @@ def test_dispatch_skips_inactive_control_before_jira_access(jira_store, monkeypa
     assert jira_store[1] == []
 
 
-def test_archive_closed_control_retries_after_staging_outcome(jira_store, monkeypatch):
+def test_archive_closed_control_retries_after_staging_outcome(jira_store, monkeypatch, tmp_path, capsys):
     store, writes = jira_store
     key = "RHCLOUD-101"
     control = store[key]
@@ -372,9 +373,14 @@ def test_archive_closed_control_retries_after_staging_outcome(jira_store, monkey
     assert calls == []
 
     control["fields"]["status"]["name"] = "Closed"
+    payload = {"archive_closed": {"control_key": key}}
+    request_file = tmp_path / "archive-closed.json"
+    request_file.write_text(json.dumps({"action": "archive-closed", **payload["archive_closed"]}))
+    monkeypatch.setattr(sys, "argv", ["actions.py", "--request-file", str(request_file)])
     with pytest.raises(RuntimeError, match="did not confirm the closed control's archive"):
-        actions.dispatch(request)
-    assert actions.dispatch(request) == {"control_key": key, "status": "archived"}
+        actions.main()
+    actions.main()
+    assert json.loads(capsys.readouterr().out) == {"control_key": key, "status": "archived"}
     assert actions.dispatch(request)["reason"] == "inactive_task"
     assert calls.count("task_outcome_report") == 1
     assert calls.count("task_remove") == 2
@@ -2485,9 +2491,13 @@ def test_placement_uses_only_the_selected_control_team(jira_store, bot_memory, m
     assert [name for name, _ in writes] == ["jira_add_comment"]
 
 
-@pytest.mark.parametrize("changed_open_ticket", [False, True])
-def test_plan_continue_hands_off_after_completed_tickets_change(jira_store, monkeypatch, changed_open_ticket):
+@pytest.mark.parametrize("change", ["completed_progress", "open_title", "open_label", "completed_label", "unverified_baseline", "legacy_baseline"])
+def test_plan_continue_checks_remaining_work_against_approved_snapshot(jira_store, bot_memory, monkeypatch, change):
+    from planner_memory_tools import persist_approved_snapshot, require_active_task
+
     store, writes = jira_store
+    monkeypatch.setattr(actions, "persist_approved_snapshot", persist_approved_snapshot)
+    monkeypatch.setattr(actions, "require_active_task", require_active_task)
     monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     control, first = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"].pop(TEAM_FIELD, None)
@@ -2505,23 +2515,40 @@ def test_plan_continue_hands_off_after_completed_tickets_change(jira_store, monk
         **{item["key"]: {"phase": "phase:02", "repository": "rbac-config"} for item in later},
     })
     PLANNER_STATES[control["key"]]["validation_manifest"] = {"placement_required": True}
+    identity = {"external_key": control["key"], "source_type": "jira"}
+    task = bot_memory.memory_call("task_add", {
+        **identity, "instance_id": os.environ["BOT_INSTANCE_ID"], "status": "in_progress", "metadata": {},
+    })
     history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all"})
     applied = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
     assert applied["handed_off"] == [first["key"]]
+    approved_snapshot = task["metadata"]["approved_plan_snapshot"]
+    assert f" {coordinator.ticket_plan_digest(approved_snapshot)}" in history[-1]["body"]
 
     first["fields"].update(
         status={"name": "Release Pending"}, assignee={"accountId": "implementation-bot"},
         summary="Clarified title after implementation",
     )
-    if changed_open_ticket:
+    if change == "open_title":
         later[0]["fields"]["summary"] = "New scope for unfinished work"
+    if change == "open_label":
+        later[0]["fields"]["labels"].append("changed-planning-input")
+    if change == "completed_label":
+        first["fields"]["labels"].append("changed-planning-input")
+    if change == "legacy_baseline":
+        task["metadata"] = {"plan_snapshot": approved_snapshot}
+    if change == "unverified_baseline":
+        task["metadata"]["approved_plan_snapshot"][later[0]["key"]]["priority"] = "Unverified metadata"
     history.append({"id": "502", "author": {"account_id": "reviewer"}, "body": "/coord plan continue"})
     actions.project_status({"control_key": control["key"], "request_comment_id": "502"}, CONFIG, continue_plan=True)
 
+    expected_handoff = change in {"completed_progress", "legacy_baseline"}
     for item in later:
-        assert (CONFIG[2] in item["fields"]["labels"]) is not changed_open_ticket
-    if not changed_open_ticket:
+        assert (CONFIG[2] in item["fields"]["labels"]) is expected_handoff
+    if expected_handoff:
         assert "Sent to implementation · RHCLOUD-103, RHCLOUD-104" in history[-1]["body"]
+    elif change != "open_title":
+        assert "no verified coordinator approval" in history[-1]["body"]
 
 
 def test_placement_proceeds_with_verified_tickets_and_skips_assigned_work(jira_store, bot_memory, monkeypatch):
