@@ -2011,15 +2011,21 @@ def test_coordinator_uses_configured_catalog_path(monkeypatch, tmp_path):
         coordinator.bot_team_config("rbac-project-coordinator")
 
 
-def test_coordinator_routes_to_jira_implementation_with_multiple_implementation_roles():
-    registry = actions.bot_registry()["agents"]
-    assert registry["rbac-config-pr-label"]["role"] == "implementation"
-    assert actions.implementation_bot() == registry["rbac-config"]
+def test_coordinator_uses_its_default_with_multiple_jira_implementation_bots(monkeypatch):
+    registry = actions.bot_registry()
+    agents = registry["agents"]
+    default = agents["rbac-config"]
+    agents["access-management-internal-config"] = {
+        **default,
+        "repositories": [{"name": "backoffice-proxy", "jira": [{"labels": ["repo:backoffice-proxy"]}]}],
+    }
+    monkeypatch.setattr(actions, "bot_registry", lambda: registry)
+    assert actions.implementation_bot() == default
     assert actions.repository_handoff_labels(["insights-rbac"], CONFIG[2]) == [
         CONFIG[2], "repo:insights-rbac",
     ]
     with pytest.raises(ValueError, match="does not handle"):
-        actions.repository_handoff_labels(["insights-chrome"], CONFIG[2])
+        actions.repository_handoff_labels(["backoffice-proxy"], CONFIG[2])
 
 
 def test_handoff_requires_configured_trigger_and_repository_labels(monkeypatch):
