@@ -371,9 +371,12 @@ def require_accepted(control, request_id, children, field, pairs):
             item for item in items
             if str(item.get("id") or "") == request_id and planner_focus(item) is not None
         ), None)
-    if command is None or latest_result(items, request_id, command) != "ready":
+    if command is None:
         raise PlacementConfirmationPending("Wait for the Coordinator to publish the placement confirmation")
     command_id = str(command["id"])
+    automatic = auto_receipt is not None and command_id == request_id
+    if not automatic and latest_result(items, request_id, command) != "ready":
+        raise PlacementConfirmationPending("Wait for the Coordinator to publish the placement confirmation")
     try:
         stored = read(key_of(control), parent_key(control))
     except Exception as exc:
@@ -383,9 +386,18 @@ def require_accepted(control, request_id, children, field, pairs):
     verified = verified_rows(live, pairs)
     splits = (data or {}).get("split_recommendations", {})
     assigned = {key_of(issue) for issue in children if is_assigned(value(issue, "assignee"))}
+    # Older Coordinator versions could post the automatic Jira receipt after
+    # an unconfirmed Bot Memory update. Repair that draft only when the
+    # current verified Jira assignments match rows from that proposal. Work
+    # still awaiting placement stays outside the confirmed subset.
+    recoverable = automatic and data and not data["accepted"] and data["command"] is None
+    saved_rows = planning_rows((data or {}).get("rows", {}), children)
+    rows_match = (all(saved_rows.get(key) == row for key, row in verified.items())
+                  if recoverable else saved_rows == verified)
     if (
-        not data or data["request"] != request_id or data["command"] != command_id
-        or not data["accepted"] or planning_rows(data["rows"], children) != verified
+        not data or data["request"] != request_id
+        or (not recoverable and (data["command"] != command_id or not data["accepted"]))
+        or not rows_match
         or any(
             key in live and (
                 live[key] != split["assignment"] or key in assigned
@@ -401,6 +413,13 @@ def require_accepted(control, request_id, children, field, pairs):
             "Child placement is missing or changed. Check the Jira Team and repo on each child, then post /coord placement status.",
             command_id,
         )
+    if recoverable:
+        data = {**data, "command": command_id, "accepted": True, "rows": verified,
+                "before": {key: data["before"][key] for key in verified}}
+        try:
+            save(control, data, stored)
+        except Exception as exc:
+            raise PlacementConfirmationError("Bot Memory could not confirm the recovered Jira placement.", command_id) from exc
     return data
 
 

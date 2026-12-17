@@ -2801,3 +2801,42 @@ def test_placement_can_confirm_a_proposal_using_its_saved_revision(jira_store, b
     assert saved["id"] == first["id"]
     assert saved["revision"] == first["revision"] + 1
     assert saved["data"] == accepted
+
+
+@pytest.mark.parametrize("change", ["none", "unplaced_child", "different_repo"])
+def test_planner_repairs_a_premature_automatic_placement_receipt(jira_store, bot_memory, change):
+    store, writes = jira_store
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["comment"]["comments"] = [
+        {"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"},
+        {"id": "501", "author": {"account_id": "jira-bot"},
+         "body": "Coordinator action: placement-ready-500-500"},
+        {"id": "502", "author": {"account_id": "jira-bot"},
+         "body": "Coordinator action: placement-result-500-500"},
+    ]
+    child["fields"]["labels"] = ["repo:rbac-config"]
+    row = {"team": TEAM_ID, "repos": ["rbac-config"]}
+    draft = {
+        "control": control["key"], "parent": "RHCLOUD-100", "request": "500",
+        "command": None, "accepted": False, "before": {child["key"]: row}, "rows": {child["key"]: row},
+    }
+    if change == "unplaced_child":
+        unplaced = issue("RHCLOUD-103", team="", labels=[])
+        store[unplaced["key"]] = unplaced
+        draft["rows"][unplaced["key"]] = {"team": "", "repos": []}
+        draft["before"][unplaced["key"]] = {"team": "", "repos": []}
+    children = [item for item in store.values() if coordinator.parent_key(item) == "RHCLOUD-100" and item != control]
+    actions.placement.save(control, draft, None)
+    pairs = {(TEAM_ID, "rbac-config"): "Access", (TEAM_ID, "other-repo"): "Access"}
+    if change == "different_repo":
+        child["fields"]["labels"] = ["repo:other-repo"]
+        with pytest.raises(actions.placement.PlacementConfirmationError, match="missing or changed"):
+            actions.placement.require_accepted(control, "500", children, TEAM_FIELD, pairs)
+        assert actions.placement.read(control["key"], "RHCLOUD-100")["data"] == draft
+    else:
+        accepted = {**draft, "command": "500", "accepted": True,
+                    "before": {child["key"]: row}, "rows": {child["key"]: row}}
+        assert actions.placement.require_accepted(control, "500", children, TEAM_FIELD, pairs) == accepted
+        assert actions.placement.require_accepted(control, "500", children, TEAM_FIELD, pairs) == accepted
+        assert actions.placement.read(control["key"], "RHCLOUD-100")["revision"] == 2
+    assert writes == []
