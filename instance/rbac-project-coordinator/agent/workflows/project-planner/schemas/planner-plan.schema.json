@@ -91,6 +91,28 @@
         "plan_version": { "type": "integer", "minimum": 1 },
         "control_team_id": { "type": "string" },
         "placement_required": { "type": "boolean" },
+        "split_recommendations": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Z][A-Z0-9_]*-[1-9][0-9]*$" },
+          "additionalProperties": {
+            "type": "object",
+            "required": ["assignment", "repositories", "evidence"],
+            "additionalProperties": false,
+            "properties": {
+              "assignment": {
+                "type": "object",
+                "required": ["team", "repos"],
+                "additionalProperties": false,
+                "properties": {
+                  "team": { "type": "string" },
+                  "repos": { "type": "array", "items": { "type": "string" } }
+                }
+              },
+              "repositories": { "type": "array", "minItems": 2, "uniqueItems": true, "items": { "type": "string" } },
+              "evidence": { "type": "string" }
+            }
+          }
+        },
         "deferred_placement_keys": {
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*-[1-9][0-9]*$" },

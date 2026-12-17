@@ -1271,10 +1271,18 @@ def test_partial_placement_limits_planner_inventory(planner, jira, monkeypatch):
     unplaced["key"] = "RHCLOUD-103"
     unplaced["fields"]["labels"] = []
     store[unplaced["key"]] = unplaced
+    split = deepcopy(unplaced)
+    split["key"] = "RHCLOUD-104"
+    store[split["key"]] = split
+    recommendations = {split["key"]: {
+        "assignment": {"team": TEAM_ID, "repos": []},
+        "repositories": ["insights-rbac", "rbac-config"], "evidence": "Both repositories need changes.",
+    }}
     rows = {placed["key"]: {"team": TEAM_ID, "repos": ["rbac-config"]}}
     planner.placement.save(control, {
         "control": control["key"], "parent": "RHCLOUD-100", "request": "504",
         "command": "504", "accepted": True, "before": rows, "rows": rows,
+        "split_recommendations": recommendations,
     }, None)
     control["fields"]["comment"]["comments"].append({
         "id": "505", "author": {"account_id": "jira-bot"},
@@ -1283,8 +1291,9 @@ def test_partial_placement_limits_planner_inventory(planner, jira, monkeypatch):
 
     request = planner.current_request(control["key"], "504", "RHCLOUD-100")
 
-    assert list(request["ticket_snapshot"]) == [placed["key"]]
-    assert [ticket["key"] for ticket in request["implementation_tickets"]] == [placed["key"]]
+    assert list(request["ticket_snapshot"]) == [placed["key"], split["key"]]
+    assert [ticket["key"] for ticket in request["implementation_tickets"]] == [placed["key"], split["key"]]
+    assert request["split_recommendations"] == recommendations
     assert request["deferred_placement_keys"] == [unplaced["key"]]
 
 

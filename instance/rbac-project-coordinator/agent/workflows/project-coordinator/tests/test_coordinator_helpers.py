@@ -720,6 +720,42 @@ def test_approved_setup_labels_and_starts_implementation_without_issue_links(jir
     assert not any(name == "jira_create_issue_link" for name, _ in writes)
 
 
+def test_approved_repository_split_hands_off_children_and_keeps_parent_human_owned(jira_store, monkeypatch):
+    store, _ = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, parent = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["labels"] = [CONFIG[0], "dev-bot-coordinator:needs-plan"]
+    parent["fields"]["labels"] = []
+    work = [
+        issue("RHCLOUD-103", labels=["repo:insights-rbac"]),
+        issue("RHCLOUD-104", labels=["repo:rbac-config"]),
+    ]
+    store.update({item["key"]: item for item in work})
+    history = control["fields"]["comment"]["comments"]
+    history[:] = []
+    add_planner_comment(control, [parent, *work], {
+        parent["key"]: {"phase": "phase:02", "lane": "human", "repository": None},
+        work[0]["key"]: {"phase": "phase:01", "repository": "insights-rbac"},
+        work[1]["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+    }, tickets=[{
+        "id": parent["key"], "action": "split", "summary": "Retain cross-repository work",
+        "description": "Track the individual repository changes.", "dependencies": [item["key"] for item in work],
+    }, *[{"id": item["key"], "parent_id": parent["key"]} for item in work]])
+    PLANNER_STATES[control["key"]]["validation_manifest"] = {
+        "placement_required": True, "split_recommendations": {
+            parent["key"]: {"assignment": {"team": TEAM_ID, "repos": []},
+                            "repositories": ["insights-rbac", "rbac-config"], "evidence": "Separate code paths."},
+        },
+    }
+    history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all"})
+
+    result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+
+    assert result["handed_off"] == [item["key"] for item in work]
+    assert set(parent["fields"]["labels"]) == {"phase:02", coordinator.HUMAN_READY_LABEL, coordinator.HUMAN_ONLY_LABEL}
+
+
 def test_approved_plan_retains_administrative_ticket_outside_execution(jira_store, monkeypatch):
     store, writes = jira_store
     control, work = store["RHCLOUD-101"], store["RHCLOUD-102"]
@@ -2082,7 +2118,21 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     items[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
     assert actions.placement.read(control["key"], "RHCLOUD-100") is None
     request = {"control_key": control["key"], "plan_comment_id": "500"}
+    monkeypatch.setattr(actions.placement, "review_context", lambda *_args: "/tmp/placement-review.json")
+    review = actions.placement.run(actions, request, CONFIG)
+    assert review["status"] == "placement_review_required"
+    request.update(repository_review_id=review["repository_review_id"], repository_review={
+        access["key"]: {
+            "repositories": ["rbac-config"], "basis": "ticket",
+            "evidence": "The title asks for the diagram in rbac-config. The other repositories are pipeline context.",
+        },
+        framework["key"]: {
+            "repositories": ["insights-chrome"], "basis": "repository",
+            "evidence": "README.md describes how Insights Chrome renders the console menu.",
+        },
+    })
     assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
+    assert "Repository review · README.md describes" in items[-1]["body"]
     assert "Current Jira Team | Current repository | Proposed Jira Team" in items[-1]["body"]
     assert (
         "| 1 | RHCLOUD-102 | — | — | Console - Access | rbac-config | Proposed change |"
@@ -2295,8 +2345,9 @@ def test_placement_uses_child_repository_evidence(summary, description, labels, 
     pairs = {(TEAM_ID, repo): "Console - Access" for repo in ("rbac-config", "insights-rbac")}
     pairs[("framework-team", "insights-chrome")] = "Console - Framework"
     before = actions.placement.assignments([child], TEAM_FIELD)
-    rows = actions.placement.proposals([child], before, hints, pairs)
+    rows, evidence, _, _ = actions.placement.proposals([child], before, hints, pairs)
     assert rows == {child["key"]: {"team": TEAM_ID, "repos": [expected]}}
+    assert f"repo:{expected}" in evidence[child["key"]]
 
 
 @pytest.mark.parametrize(("team", "labels"), [
@@ -2311,17 +2362,16 @@ def test_placement_preserves_existing_labels(team, labels):
     before = actions.placement.assignments([child], TEAM_FIELD)
     approved = {"team": TEAM_ID, "repos": ["rbac-config"]}
 
-    assert actions.placement.proposals([child], before, {"rbac-config"}, pairs) == before
+    assert actions.placement.proposals([child], before, {"rbac-config"}, pairs)[0] == before
     assert not actions.placement.matches_placement_approval(
         child, before[child["key"]], before[child["key"]], approved,
     )
 
 
 @pytest.mark.parametrize(("summary", "description", "hints", "expected"), [
-    ("Document chrome-service-backend", "Read insights-chrome", set(), "chrome-service-backend"),
+    ("Document chrome-service-backend", "Explain its API", set(), "chrome-service-backend"),
     ("Report an insights-rbac problem", "Request served by chrome-service-backend", set(), "chrome-service-backend"),
     ("Document the menu", "", {"chrome-service-backend"}, "chrome-service-backend"),
-    ("Document the menu", "", {"insights-rbac"}, "insights-chrome"),
 ])
 def test_placement_selects_a_missing_repo_within_the_assigned_team(summary, description, hints, expected):
     child = issue("RHCLOUD-102", team="framework-team", summary=summary, description=description, labels=[])
@@ -2331,7 +2381,7 @@ def test_placement_selects_a_missing_repo_within_the_assigned_team(summary, desc
         ("framework-team", "chrome-service-backend"): "Console - Framework",
     }
     before = actions.placement.assignments([child], TEAM_FIELD)
-    proposed = actions.placement.proposals([child], before, hints, pairs)[child["key"]]
+    proposed = actions.placement.proposals([child], before, hints, pairs)[0][child["key"]]
 
     assert proposed == {"team": "framework-team", "repos": [expected]}
     assert actions.placement.matches_placement_approval(child, before[child["key"]], before[child["key"]], proposed)
@@ -2340,12 +2390,51 @@ def test_placement_selects_a_missing_repo_within_the_assigned_team(summary, desc
     )
 
 
+def test_repository_review_passes_a_split_to_planning_and_keeps_unknown_work_unplaced(jira_store, monkeypatch):
+    store, writes = jira_store
+    placement = actions.placement
+    monkeypatch.setattr(placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, parent = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["labels"] = [CONFIG[0]]
+    store["RHCLOUD-100"]["fields"]["labels"] = []
+    parent["fields"].update(summary="Document event flow", description="Document policy and configuration", labels=[])
+    unknown = issue("RHCLOUD-103", labels=[], summary="Investigate the gap", description="")
+    store[unknown["key"]] = unknown
+    history = control["fields"]["comment"]["comments"]
+    history[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    saved = {}
+    monkeypatch.setattr(placement, "read", lambda *_args: saved or None)
+    monkeypatch.setattr(placement, "save", lambda _control, data, _previous: saved.update(data=data))
+    monkeypatch.setattr(placement, "review_context", lambda *_args: "/tmp/placement-review.json")
+
+    request = {"control_key": control["key"], "plan_comment_id": "500"}
+    pending = placement.run(actions, request, CONFIG)
+    assert pending["status"] == "placement_review_required"
+    result = placement.run(actions, {
+        **request, "repository_review_id": pending["repository_review_id"], "repository_review": {
+            parent["key"]: {"repositories": ["insights-rbac", "rbac-config"], "basis": "repository",
+                            "evidence": "Both README.md files identify separate changes."},
+            unknown["key"]: {"repositories": [], "basis": "unknown",
+                             "evidence": "The ticket does not identify a component or behavior."},
+        },
+    }, CONFIG)
+
+    assert result["status"] == "placement_accepted"
+    assert parent["fields"]["labels"] == unknown["fields"]["labels"] == []
+    assert [name for name, _ in writes] == ["jira_add_comment"]
+    assert "Recommend split in Planner | Repository review · Both README.md" in history[-1]["body"]
+    assert "Don't know · The ticket does not identify" in history[-1]["body"]
+    assert saved["data"]["rows"] == {}
+    assert saved["data"]["split_recommendations"][parent["key"]]["repositories"] == ["insights-rbac", "rbac-config"]
+
+
 def test_placement_leaves_the_repo_unset_for_a_team_without_configured_repos():
     child = issue("RHCLOUD-102", team="framework-team", summary="Document insights-rbac", labels=[])
     pairs = {(TEAM_ID, "insights-rbac"): "Console - Access"}
     before = actions.placement.assignments([child], TEAM_FIELD)
 
-    assert actions.placement.proposals([child], before, set(), pairs) == before
+    assert actions.placement.proposals([child], before, set(), pairs)[0] == before
 
 
 def test_placement_approval_applies_only_untouched_proposals_after_manual_placement(jira_store, monkeypatch):
@@ -2511,7 +2600,7 @@ def test_placement_tables_show_existing_repository_labels_as_assigned():
         assert "ai-web-clients | Repository assigned · Repository is outside the configured catalog |" in table
         assert "RedHatInsights/insights-chrome | Repository assigned · Add one configured short" in table
     unassigned = next(line for line in proposal.splitlines() if "| RHCLOUD-104 |" in line)
-    assert unassigned.endswith("| Needs input |")
+    assert unassigned.endswith("| Needs input | — |")
 
 
 def test_information_tables_handle_empty_lists_and_media_only_descriptions():

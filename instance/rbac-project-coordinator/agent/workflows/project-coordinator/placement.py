@@ -3,13 +3,14 @@
 import json
 import re
 import sys
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
 from coordinator_helpers import (
     comment_body, comments, coordinator_request_line, is_assigned, is_bot_authored, is_complete, is_planning_ticket,
     is_coordination_feedback, is_plan_repo_label, key_of, labels, parent_key, planner_focus,
-    requires_placement, team_id, value,
+    requires_placement, team_id, ticket_plan_digest, value,
 )
 from coordinator_tables import bounded_table, jira_field_text, table_cell
 
@@ -30,6 +31,16 @@ ASSIGNMENT = {
         "repos": {"type": "array", "uniqueItems": True, "items": {"type": "string"}},
     },
 }
+REVIEW = {
+    "type": "object",
+    "required": ["repositories", "basis", "evidence"],
+    "additionalProperties": False,
+    "properties": {
+        "repositories": {"type": "array", "uniqueItems": True, "items": {"type": "string"}},
+        "basis": {"enum": ["repository", "ticket", "unknown"]},
+        "evidence": {"type": "string", "minLength": 1, "maxLength": 500},
+    },
+}
 SCHEMA = {
     "type": "object",
     "required": ["control", "parent", "request", "command", "accepted", "before", "rows"],
@@ -42,6 +53,19 @@ SCHEMA = {
         "accepted": {"type": "boolean"},
         "before": {"type": "object", "propertyNames": {"pattern": ISSUE}, "additionalProperties": ASSIGNMENT},
         "rows": {"type": "object", "propertyNames": {"pattern": ISSUE}, "additionalProperties": ASSIGNMENT},
+        "evidence": {"type": "object", "propertyNames": {"pattern": ISSUE}, "additionalProperties": {"type": "string"}},
+        "split_recommendations": {
+            "type": "object", "propertyNames": {"pattern": ISSUE},
+            "additionalProperties": {
+                "type": "object", "required": ["assignment", "repositories", "evidence"],
+                "additionalProperties": False,
+                "properties": {
+                    "assignment": ASSIGNMENT,
+                    "repositories": {"type": "array", "minItems": 2, "uniqueItems": True, "items": {"type": "string"}},
+                    "evidence": {"type": "string"},
+                },
+            },
+        },
     },
 }
 
@@ -146,7 +170,7 @@ def matches_placement_approval(issue, current, original, approved):
     )
 
 
-def proposals(children, before, hints, pairs):
+def proposals(children, before, hints, pairs, reviews=None):
     def mentioned_repositories(issue, field, repositories):
         text = jira_field_text(value(issue, field), include_link_targets=True)
         return {
@@ -154,34 +178,96 @@ def proposals(children, before, hints, pairs):
             if re.search(rf"(?<![\w-]){re.escape(repo)}(?![\w-])", text, re.IGNORECASE)
         }
 
-    rows = {}
+    rows, evidence, review_tickets, splits = {}, {}, {}, {}
     for child in children:
         key = key_of(child)
         current = before[key]
         team = current["team"]
         rows[key] = current
-        if not can_propose_placement(child, current):
-            continue
         candidates = [pair for pair in pairs if not team or pair[0] == team]
-        if not candidates:
-            continue
         repositories = {repo for _, repo in candidates}
+        if is_assigned(value(child, "assignee")):
+            continue
+        if set(current["repos"]) <= repositories and len(current["repos"]) > 1:
+            evidence[key] = "Existing Jira repository labels identify multiple repositories."
+            splits[key] = {"assignment": current, "repositories": current["repos"], "evidence": evidence[key]}
+            continue
+        if not can_propose_placement(child, current):
+            evidence[key] = "Existing Jira labels preserved."
+            continue
+        if not repositories:
+            evidence[key] = "Don't know · No configured repositories for the selected Jira Team."
+            continue
         title_repos = mentioned_repositories(child, "summary", repositories)
         description_repos = mentioned_repositories(child, "description", repositories)
-        if team:
-            _, repository = min(candidates, key=lambda pair: (
-                pair[1] not in title_repos,
-                pair[1] not in description_repos,
-                pair[1] not in hints,
-            ))
-            rows[key] = {"team": team, "repos": [repository]}
+        mentioned = title_repos | description_repos
+        if review := (reviews or {}).get(key):
+            selected = review["repositories"]
+            basis = {"repository": "Repository review", "ticket": "Suggestion from Jira", "unknown": "Don't know"}
+            source = basis[review["basis"]]
+            if review["basis"] == "ticket":
+                source += " (" + ", ".join(f"repo:{repo}" for repo in selected) + ")"
+            evidence[key] = f"{source} · {review['evidence']}"
+        elif len(mentioned) == 1:
+            repository, = mentioned
+            selected = [repository]
+            fields = [field for field, repos in (("title", title_repos), ("description", description_repos)) if repos]
+            evidence[key] = f"Jira {' and '.join(fields)} names repo:{repository}."
+        elif not mentioned and len(hints & repositories) == 1:
+            repository, = hints & repositories
+            selected = [repository]
+            evidence[key] = f"Epic or control ticket has the repo:{repository} label."
         else:
-            preferred = title_repos or description_repos or hints
-            matches = [pair for pair in candidates if not preferred or pair[1] in preferred]
-            if len(matches) == 1:
-                proposed_team, repository = matches[0]
-                rows[key] = {"team": proposed_team, "repos": [repository]}
-    return rows
+            review_tickets[key] = {
+                "title": jira_field_text(value(child, "summary")),
+                "description": jira_field_text(value(child, "description"), include_link_targets=True),
+                "candidate_repositories": sorted(repositories),
+                "jira_team": team,
+            }
+            continue
+        if len(selected) > 1:
+            splits[key] = {"assignment": current, "repositories": selected, "evidence": evidence[key]}
+        elif selected:
+            repository, = selected
+            owners = {owner for owner, repo in candidates if repo == repository}
+            if len(owners) != 1:
+                evidence[key] += " Multiple Jira Teams own this repository."
+            rows[key] = {"team": next(iter(owners)) if len(owners) == 1 else team, "repos": selected}
+    return rows, evidence, review_tickets, splits
+
+
+def validate_reviews(reviews, tickets):
+    from jsonschema import Draft202012Validator
+
+    if not isinstance(reviews, dict) or reviews.keys() != tickets.keys():
+        raise ValueError("Repository review must cover exactly the requested tickets")
+    validator = Draft202012Validator(REVIEW)
+    for key, review in reviews.items():
+        if not validator.is_valid(review) or not review["evidence"].strip():
+            raise ValueError(f"{key} needs a repository review with evidence")
+        selected = set(review["repositories"])
+        if selected - set(tickets[key]["candidate_repositories"]) or bool(selected) == (review["basis"] == "unknown"):
+            raise ValueError(f"{key} has an invalid repository review result")
+    return reviews
+
+
+def review_context(control_key, tickets, repositories, project):
+    from build_planner_context import review_sources
+
+    root = Path("data/planner-context")
+    root.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=f"{control_key}-placement-", dir=root)).resolve()
+    candidates = sorted({repo for item in tickets.values() for repo in item["candidate_repositories"]})
+    allowlist = {repo: {"upstream": repositories[repo].get("upstream")} for repo in candidates}
+    checkouts, documents, warnings = review_sources(
+        [f"repo:{repo}" for repo in candidates], directory, project_repos=allowlist,
+    )
+    path = directory / "placement-review.json"
+    path.write_text(json.dumps({
+        "project": project, "tickets": tickets, "repositories": allowlist,
+        "repo_checkouts": checkouts, "review_documents": documents, "warnings": warnings,
+    }, indent=2), encoding="utf-8")
+    return str(path)
 
 
 def gaps(rows, pairs):
@@ -211,8 +297,8 @@ def verified_rows(rows, pairs):
     return {key: row for key, row in rows.items() if key not in missing}
 
 
-def can_continue(children, rows, verified):
-    return not rows or bool(verified) or any(
+def can_continue(children, rows, verified, splits=()):
+    return not rows or bool(verified or splits) or any(
         is_planning_ticket(child) and not requires_placement(child) for child in children
     )
 
@@ -282,10 +368,21 @@ def require_accepted(control, request_id, children, field, pairs):
     data = stored["data"] if stored else None
     live = assignments(children, field)
     verified = verified_rows(live, pairs)
+    splits = (data or {}).get("split_recommendations", {})
+    assigned = {key_of(issue) for issue in children if is_assigned(value(issue, "assignee"))}
     if (
         not data or data["request"] != request_id or data["command"] != command_id
         or not data["accepted"] or planning_rows(data["rows"], children) != verified
-        or not can_continue(children, live, verified)
+        or any(
+            key in live and (
+                live[key] != split["assignment"] or key in assigned
+                or set(split["repositories"]) - {
+                    repo for team, repo in pairs if not live[key]["team"] or team == live[key]["team"]
+                }
+            )
+            for key, split in splits.items()
+        )
+        or not can_continue(children, live, verified, splits.keys() & live.keys())
     ):
         raise PlacementConfirmationError(
             "Child placement is missing or changed. Check the Jira Team and repo on each child, then post /coord placement status.",
@@ -294,15 +391,17 @@ def require_accepted(control, request_id, children, field, pairs):
     return data
 
 
-def proposal_table(before, rows, pairs, repo_labels=None):
+def proposal_table(before, rows, pairs, repo_labels=None, *, evidence=None, splits=None):
     if not rows:
         return "The Epic has no existing work tickets to place."
     team_names = {team: name for (team, _), name in pairs.items()}
     missing = gaps(rows, pairs)
     repo_labels = repo_labels or {}
+    evidence = evidence or {}
+    splits = splits or {}
     lines = [
-        "| # | Ticket | Current Jira Team | Current repository | Proposed Jira Team | Proposed repository | Status |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| # | Ticket | Current Jira Team | Current repository | Proposed Jira Team | Proposed repository | Status | Evidence |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 
     def columns(row, recorded):
@@ -312,26 +411,34 @@ def proposal_table(before, rows, pairs, repo_labels=None):
 
     for index, (key, row) in enumerate(sorted(rows.items()), 1):
         recorded = before[key]["repos"] or repo_labels.get(key, [])
-        if recorded:
+        if key in splits:
+            row = {**row, "repos": splits[key]["repositories"]}
+            status = "Recommend split in Planner"
+        elif recorded:
             status = "Repository assigned"
             if key in missing:
                 status += f" · {missing[key]}"
         else:
             status = "Needs input" if key in missing else "Proposed change"
-        cells = [str(index), key, *columns(before[key], recorded), *columns(row, recorded), table_cell(status)]
+        cells = [
+            str(index), key, *columns(before[key], recorded), *columns(row, recorded), table_cell(status),
+            table_cell(evidence.get(key, "—")),
+        ]
         lines.append("| " + " | ".join(cells) + " |")
     return bounded_table(lines, "tickets")
 
 
-def assignment_table(rows, pairs, problems=None, *, repo_labels=None):
+def assignment_table(rows, pairs, problems=None, *, repo_labels=None, evidence=None, splits=None):
     if not rows:
         return "The Epic has no open child tickets that require placement."
     problems = problems or {}
     repo_labels = repo_labels or {}
+    evidence = evidence or {}
+    splits = splits or {}
     team_names = {team: name for (team, _), name in pairs.items()}
     lines = [
-        "| Ticket | Jira Team | Repository | Placement status |",
-        "| --- | --- | --- | --- |",
+        "| Ticket | Jira Team | Repository | Placement status | Evidence |",
+        "| --- | --- | --- | --- | --- |",
     ]
     for key in sorted(rows, key=lambda key: (key not in problems, key)):
         row = rows[key]
@@ -339,9 +446,13 @@ def assignment_table(rows, pairs, problems=None, *, repo_labels=None):
         recorded = row["repos"] or repo_labels.get(key, [])
         repository = ", ".join(recorded) or "—"
         status = problems.get(key, "Verified")
-        if recorded and key in problems:
+        if key in splits:
+            repository = ", ".join(splits[key]["repositories"])
+            status = "Recommend split in Planner"
+        elif recorded and key in problems:
             status = f"Repository assigned · {status}"
-        lines.append(f"| {key} | {table_cell(team)} | {table_cell(repository)} | {table_cell(status)} |")
+        reason = evidence.get(key) or ("Existing Jira repository label." if recorded else "—")
+        lines.append(f"| {key} | {table_cell(team)} | {table_cell(repository)} | {table_cell(status)} | {table_cell(reason)} |")
     return bounded_table(lines, "tickets")
 
 
@@ -436,6 +547,9 @@ def run(actions, request, config):
     except Exception:
         return failed("Bot Memory could not read the saved placement. The Planner is waiting for a successful check.")
     previous = stored["data"] if stored else None
+    same_request = previous if previous and previous["request"] == request_id else {}
+    evidence = same_request.get("evidence", {})
+    splits = same_request.get("split_recommendations", {})
     if not command_id and gaps(live, pairs):
         if not previous or previous["request"] != request_id or previous["before"] != live or any(
             previous["rows"].get(key) != current and not can_propose_placement(children_by_key[key], current)
@@ -447,10 +561,26 @@ def run(actions, request, config):
                 return failed("The Coordinator could not read the Epic from Jira.")
             hints = {label[5:] for issue in (epic, control) for label in labels(issue) if is_plan_repo_label(label)}
             scoped_pairs = {pair: name for pair, name in pairs.items() if not scope_team or pair[0] == scope_team}
-            rows = proposals([children_by_key[key] for key in live], live, hints, scoped_pairs)
+            work = [children_by_key[key] for key in live]
+            rows, evidence, review_tickets, splits = proposals(work, live, hints, scoped_pairs)
+            if review_tickets:
+                project = {
+                    "title": jira_field_text(value(epic, "summary")),
+                    "description": jira_field_text(value(epic, "description"), include_link_targets=True),
+                }
+                review_id = ticket_plan_digest({"request": request_id, "project": project, "tickets": review_tickets})
+                if request.get("repository_review_id") != review_id:
+                    return {
+                        "status": "placement_review_required",
+                        "repository_review_id": review_id,
+                        "context": review_context(control_key, review_tickets, repositories, project),
+                    }
+                reviews = validate_reviews(request.get("repository_review"), review_tickets)
+                rows, evidence, _, splits = proposals(work, live, hints, scoped_pairs, reviews)
             previous = {
                 "control": control_key, "parent": epic_key, "request": request_id,
                 "command": None, "accepted": False, "before": live, "rows": rows,
+                "evidence": evidence, "split_recommendations": splits,
             }
             try:
                 save(control, previous, stored)
@@ -458,7 +588,7 @@ def run(actions, request, config):
                 return failed("Bot Memory could not save the proposed placement.")
         rows = previous["rows"]
         proposed_changes = any(row != live[key] for key, row in verified_rows(rows, pairs).items())
-        if proposed_changes or not can_continue(children, live, verified_rows(live, pairs)):
+        if proposed_changes or not can_continue(children, live, verified_rows(live, pairs), splits):
             steps = manual_steps
             if proposed_changes:
                 steps = [
@@ -466,7 +596,8 @@ def run(actions, request, config):
                     *manual_steps,
                 ]
             post(proposal_id, "Review placement for the Epic's child tickets.\n\n"
-                 + proposal_table(visible(previous["before"]), visible(rows), pairs, repo_labels), steps)
+                 + proposal_table(visible(previous["before"]), visible(rows), pairs, repo_labels,
+                                  evidence=evidence, splits=splits), steps)
             return {"status": "waiting_for_placement"}
 
     before = live
@@ -498,9 +629,14 @@ def run(actions, request, config):
             post(reject, assignment_table(visible(affected), pairs, problems, repo_labels=repo_labels), manual_steps)
             return {"status": "placement_incomplete", "tickets": sorted(problems)}
     verified = verified_rows(rows, pairs)
-    if not can_continue(children, rows, verified):
+    splits = {
+        key: split for key, split in splits.items()
+        if key in live and key not in assigned_keys and live[key] == split["assignment"]
+    }
+    if not can_continue(children, rows, verified, splits):
         missing = gaps(live, pairs)
-        post(reject, assignment_table(visible(live), pairs, missing, repo_labels=repo_labels), manual_steps)
+        post(reject, assignment_table(visible(live), pairs, missing, repo_labels=repo_labels,
+                                      evidence=evidence, splits=splits), manual_steps)
         return {"status": "placement_incomplete", "tickets": sorted(missing)}
     if verb == "approve":
         for key, row in sorted(verified.items()):
@@ -540,24 +676,37 @@ def run(actions, request, config):
         return failed("The Coordinator could not verify the final placement in Jira.")
     live = assignments(fresh, team_field)
     confirmed = verified_rows(live, pairs)
-    if confirmed != planning_rows(verified, fresh) or not can_continue(fresh, live, confirmed):
+    evidence = {
+        key: ("Existing Jira repository label." if key in confirmed and same_request.get("rows", {}).get(key) != confirmed[key] else reason)
+        for key, reason in evidence.items()
+    }
+    if (
+        confirmed != planning_rows(verified, fresh)
+        or any(key in live and live[key] != split["assignment"] for key, split in splits.items())
+        or not can_continue(fresh, live, confirmed, splits.keys() & live.keys())
+    ):
         post(reject, "Jira assignments changed or could not be verified.", manual_steps)
         return {"status": "placement_incomplete"}
     data = {
         "control": control_key, "parent": epic_key, "request": request_id,
         "command": command_id or request_id, "accepted": True,
         "before": {key: before[key] for key in confirmed}, "rows": confirmed,
+        "evidence": {key: evidence[key] for key in evidence.keys() & live.keys()},
+        "split_recommendations": {key: splits[key] for key in splits.keys() & live.keys()},
     }
     if previous != data:
         try:
             save(control, data, stored)
         except Exception:
             return failed("Bot Memory could not save the verified placement. The Planner is waiting for a successful check.")
-    missing = gaps(live, pairs)
+    missing = {key: reason for key, reason in gaps(live, pairs).items() if key not in splits}
     summary = f"Verified placement for {len(confirmed)} child ticket(s). Planning will continue from your original request."
     steps = ["Wait for the Planner to publish the technical plan."]
+    if splits:
+        summary += f" The Planner will evaluate {len(splits)} split recommendation(s)."
     if missing:
         summary += f" {len(missing)} ticket(s) will wait for placement."
         steps.append("Assign the remaining tickets in Jira, then use /coord plan to include them.")
-    post(ready, summary + "\n\n" + assignment_table(visible(live), pairs, missing, repo_labels=repo_labels), steps)
+    post(ready, summary + "\n\n" + assignment_table(visible(live), pairs, missing, repo_labels=repo_labels,
+                                                  evidence=evidence, splits=splits), steps)
     return {"status": "placement_accepted", "plan_comment_id": request_id}

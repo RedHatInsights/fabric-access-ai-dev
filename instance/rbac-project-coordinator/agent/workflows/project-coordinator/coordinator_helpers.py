@@ -1018,6 +1018,7 @@ def current_planner_plan(
         source_snapshot = proposal["input_ticket_snapshot"]
         manifest = state.get("validation_manifest", {})
         placement_teams = manifest.get("placement_teams")
+        split_recommendations = manifest.get("split_recommendations", {})
         deferred_at_draft = set(manifest.get("deferred_placement_keys", []))
         deferred = {
             key_of(child) for child in children
@@ -1095,7 +1096,11 @@ def current_planner_plan(
                 if key not in excluded and placement_required:
                     if HUMAN_ONLY_LABEL in labels(issue) and (assignment or {}).get("lane") != "human":
                         valid = False
-                    if requires_placement(issue):
+                    if key in split_recommendations:
+                        expected = split_recommendations[key]["assignment"]["repos"]
+                        if {label[5:] for label in labels(issue) if is_plan_repo_label(label)} != set(expected):
+                            valid = False
+                    elif requires_placement(issue):
                         expected_repo = (assignment or {}).get("repository")
                         if {label[5:] for label in labels(issue) if is_plan_repo_label(label)} != {expected_repo}:
                             valid = False
@@ -1121,7 +1126,7 @@ def current_planner_plan(
                         or (assignment.get("repository") not in repository_names and not (
                             placement_required and assignment.get("lane") == "human"
                             and assignment.get("repository") == "" and plan_id in original_by_key
-                            and not requires_placement(original_by_key[plan_id])
+                            and (plan_id in split_recommendations or not requires_placement(original_by_key[plan_id]))
                         ))
                         or assignment.get("lane", "agent") not in {"agent", "human"}):
                     valid = False
@@ -1146,6 +1151,7 @@ def current_planner_plan(
             "proposal_assignments": {key: assignments[key] for key in proposals if key in assignments},
             "excluded_ticket_keys": sorted(excluded),
             "deferred_placement_keys": sorted(deferred),
+            "split_recommendations": split_recommendations,
             "current": bool(valid),
             "input_snapshot_hash": proposal.get("input_snapshot_hash"),
             "current_snapshot_hash": proposal.get("input_snapshot_hash") if isinstance(source_snapshot, dict) else current_hash,

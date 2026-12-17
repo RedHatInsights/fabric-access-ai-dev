@@ -1406,7 +1406,8 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
     if placement_enabled:
         pairs = placement.catalog_pairs(bot_registry(), load_project_repos(), config[1], control_key.split("-", 1)[0])
         live_placement = placement.assignments(work, config[1])
-        placement_needed = sorted(placement.gaps(live_placement, pairs))
+        split_keys = planned.get("split_recommendations", {}) if planned["current"] else {}
+        placement_needed = sorted(placement.gaps(live_placement, pairs).keys() - split_keys.keys())
 
     deferred = set(planned.get("deferred_placement_keys", []))
     newly_placed = (deferred & live_placement.keys()) - set(placement_needed)
@@ -2054,7 +2055,8 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         )
         if placement.enabled() and not requires_placement(child) and lane != "human":
             raise ValueError(f"{ticket_key} is marked human-only. Run /coord plan again.")
-        if placement.enabled() and requires_placement(child) and existing_repositories != {selected_repository}:
+        split_parent = ticket_key in planner_plan.get("split_recommendations", {})
+        if placement.enabled() and requires_placement(child) and not split_parent and existing_repositories != {selected_repository}:
             raise ValueError(f"{ticket_key} repository differs from confirmed placement. Run /coord plan again.")
         route = approved_delegation(child, planner_plan["assignments"][ticket_key], team_field_id, delegations)
         if lane == "agent" and child_team_id != control_team_id and not route:
@@ -2075,6 +2077,8 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             and (placement.enabled() or not is_plan_repo_label(label))
         ]
         updated.extend([phase, AGENT_READY_LABEL if lane == "agent" else HUMAN_READY_LABEL])
+        if split_parent and HUMAN_ONLY_LABEL not in updated:
+            updated.append(HUMAN_ONLY_LABEL)
         if not placement.enabled():
             updated.append(f"repo:{selected_repository}")
         phase_updates[ticket_key] = updated

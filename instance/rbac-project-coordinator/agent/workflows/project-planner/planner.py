@@ -441,6 +441,7 @@ def current_request(
     control_context = issue_context(control, team_field_id)
     implementation_tickets = []
     deferred_placement_keys = []
+    split_recommendations = {}
     ticket_snapshot_hash = ""
     ticket_snapshot = {}
     if re.fullmatch(r"customfield_\d+", team_field_id):
@@ -471,10 +472,14 @@ def current_request(
                 raise
             verified = confirmation["rows"]
             live = placement.assignments(children, team_field_id)
-            deferred_placement_keys = sorted(live.keys() - verified.keys())
+            split_recommendations = {
+                key: split for key, split in confirmation.get("split_recommendations", {}).items()
+                if key in live
+            }
+            deferred_placement_keys = sorted(live.keys() - verified.keys() - split_recommendations.keys())
             planning_children = [
                 item for item in planning_children
-                if not requires_placement(item) or key_of(item) in verified
+                if not requires_placement(item) or key_of(item) in verified or key_of(item) in split_recommendations
             ]
         planning_keys = {key_of(item) for item in planning_children}
         epic_children = implementation_children(siblings, control, team_field_id, control_label, team_scoped=False)
@@ -571,6 +576,7 @@ def current_request(
         **({"placement_required": True, "placement_teams": placement_teams} if placement.enabled() else {}),
         "plan_version": plan_version,
         **({"deferred_placement_keys": deferred_placement_keys} if deferred_placement_keys else {}),
+        **({"split_recommendations": split_recommendations} if split_recommendations else {}),
         "control": control_context,
         "parent": parent_context,
         "implementation_tickets": implementation_tickets,
@@ -644,6 +650,7 @@ def planner_validation_manifest(manifest: dict) -> dict:
         **({"placement_required": True} if manifest.get("placement_required") else {}),
         **({"placement_teams": manifest["placement_teams"]} if "placement_teams" in manifest else {}),
         **({"deferred_placement_keys": manifest["deferred_placement_keys"]} if "deferred_placement_keys" in manifest else {}),
+        **({"split_recommendations": manifest["split_recommendations"]} if "split_recommendations" in manifest else {}),
         "parent": {"key": manifest.get("parent_key") or parent.get("key")},
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),
