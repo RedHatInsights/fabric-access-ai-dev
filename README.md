@@ -183,8 +183,7 @@ uses `BOT_JIRA_PROJECT` / `FABRIC_JIRA_PROJECT`.
 
 Post these commands on the control ticket.
 
-- `/coord status` requests a fresh project status.
-- `/coord tickets` lists direct Epic work tickets with a short description and acceptance criteria. Large tables show how many rows were omitted.
+- `/coord status` shows workflow progress, direct Epic work tickets with Jira status, short descriptions and acceptance criteria, and their Jira dependencies as nested bullets grouped by phase. Large reports say when Jira's comment limit requires omissions.
 - `/coord agents` lists every agent in the active shared catalog with its Team, role, trigger, and one bullet per repository in the Repositories cell.
 - `/coord ask <question>` asks a project question, for example `/coord ask What’s blocking phase 01?`. The Coordinator uses the current project context to answer. Plain-language questions also work.
 

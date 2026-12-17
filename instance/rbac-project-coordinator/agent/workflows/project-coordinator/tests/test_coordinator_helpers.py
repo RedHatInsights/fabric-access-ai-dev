@@ -1247,9 +1247,10 @@ def test_triage_selects_all_or_named_direct_work_tickets(jira_store):
     assert writes == []
 
 
-def test_list_tickets_posts_the_live_epic_table_once(jira_store, monkeypatch):
+def test_status_posts_the_live_epic_table_once(jira_store, monkeypatch):
     store, writes = jira_store
     monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     control = store["RHCLOUD-101"]
     first = store["RHCLOUD-102"]
     first["fields"]["description"] = (
@@ -1271,9 +1272,9 @@ def test_list_tickets_posts_the_live_epic_table_once(jira_store, monkeypatch):
     store["RHCLOUD-104"] = issue("RHCLOUD-104", labels=[CONFIG[0]])
     store["RHCLOUD-105"] = issue("RHCLOUD-105", parent="RHCLOUD-103")
     control["fields"]["comment"]["comments"].append({
-        "id": "600", "author": {"account_id": "reviewer"}, "body": "COORDINATOR: /coord tickets",
+        "id": "600", "author": {"account_id": "reviewer"}, "body": "COORDINATOR: /coord status",
     })
-    request = {"action": "list", "control_key": control["key"], "request_comment_id": "600"}
+    request = {"action": "status", "control_key": control["key"], "request_comment_id": "600"}
 
     assert not actions.is_plan_feedback(control["fields"]["comment"]["comments"][-1])
     assert actions.dispatch(request)["commented"] is True
@@ -1282,15 +1283,43 @@ def test_list_tickets_posts_the_live_epic_table_once(jira_store, monkeypatch):
     assert tool == "jira_add_comment"
     assert payload["issue_key"] == control["key"]
     body = payload["comment"]
-    assert "| Ticket | Short description | Acceptance criteria |" in body
+    assert "| Ticket | Jira status | Short description | Acceptance criteria |" in body
     assert (
-        "| RHCLOUD-102 | Document the v2 contract for role/(definitions｜permissions). | "
+        "| RHCLOUD-102 | New | Document the v2 contract for role/(definitions｜permissions). | "
         "Cover authorization. • Specify read｜write errors. • Include one example. |" in body
     )
-    assert all(len(row.strip("|").split("|")) == 3 for row in body.split("\n") if row.startswith("|"))
-    assert "| RHCLOUD-103 | Framework docs | Not specified |" in body
+    assert "| RHCLOUD-103 | Closed | Framework docs | Not specified |" in body
     assert "Check the draft locally." not in body
     assert "RHCLOUD-104" not in body and "RHCLOUD-105" not in body
+    assert not actions.is_plan_feedback({"author": {"account_id": "reviewer"}, "body": "COORDINATOR: /coord tickets"})
+
+
+def test_status_graph_groups_jira_dependencies_by_phase(jira_store):
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"]["comments"].append({
+        "id": "600", "author": {"account_id": "reviewer"}, "body": "/coord status",
+    })
+    store["RHCLOUD-102"] = issue("RHCLOUD-102", labels=["phase:02"], links=[blocked_by("RHCLOUD-103")])
+    store["RHCLOUD-103"] = issue("RHCLOUD-103", labels=["phase:02"], links=[blocked_by("RHCLOUD-104")])
+    store["RHCLOUD-104"] = issue("RHCLOUD-104", labels=["phase:01"])
+    store["RHCLOUD-105"] = issue("RHCLOUD-105", links=[blocked_by("RHCLOUD-998")])
+    actions.project_status({"control_key": control["key"], "request_comment_id": "600"}, CONFIG)
+    body = writes[0][1]["comment"]
+    assert "**Phase 1**\n\n- RHCLOUD-104" in body
+    assert (
+        "**Phase 2**\n\n- RHCLOUD-102\n"
+        "\u2003\u2003• RHCLOUD-103\n\u2003\u2003\u2003\u2003• RHCLOUD-104 (Phase 1)"
+    ) in body
+    assert "**Unphased**\n\n- RHCLOUD-105\n\u2003\u2003• RHCLOUD-998 (outside this Epic's work tickets)" in body
+
+
+def test_status_graph_terminates_on_circular_jira_links():
+    tickets = [
+        issue("RHCLOUD-102", links=[blocked_by("RHCLOUD-103")]),
+        issue("RHCLOUD-103", links=[blocked_by("RHCLOUD-102")]),
+    ]
+    assert "\u2003\u2003\u2003\u2003• RHCLOUD-102 (circular dependency)" in actions.dependency_graph(tickets, limit=9_000)
 
 
 def test_list_agents_shows_cross_team_catalog_and_repository_bullets(jira_store, monkeypatch):
@@ -1363,7 +1392,7 @@ def test_freeform_coord_question_remains_coordinator_feedback(jira_store):
     assert coordinator.is_coordination_feedback(comment)
     assert coordinator.planner_focus(comment) is None
     assert not actions.is_plan_feedback(comment)
-    with pytest.raises(ValueError, match="explicit /coord tickets or /coord agents"):
+    with pytest.raises(ValueError, match="explicit /coord agents"):
         actions.list_control({"control_key": control["key"], "request_comment_id": "600"}, CONFIG)
     assert writes == []
 
@@ -2639,8 +2668,8 @@ def test_information_tables_handle_empty_lists_and_media_only_descriptions():
         issue("RHCLOUD-10", summary="Use the screenshot", description=media),
         issue("RHCLOUD-2", description="Fix the default"),
     ]).splitlines()
-    assert rows[2].startswith("| RHCLOUD-2 |")
-    assert rows[3] == "| RHCLOUD-10 | Use the screenshot | Not specified |"
+    assert rows[2].startswith("| RHCLOUD-2 | New |")
+    assert rows[3] == "| RHCLOUD-10 | New | Use the screenshot | Not specified |"
 
 
 def test_large_ticket_table_preserves_rows_and_fits_jira_footer(jira_store, monkeypatch):
@@ -2648,18 +2677,19 @@ def test_large_ticket_table_preserves_rows_and_fits_jira_footer(jira_store, monk
     monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
     control = store["RHCLOUD-101"]
     control["fields"]["comment"]["comments"].append({
-        "id": "600", "author": {"account_id": "reviewer"}, "body": "/coord tickets",
+        "id": "600", "author": {"account_id": "reviewer"}, "body": "/coord status",
     })
     for number in range(200, 240):
         store[f"RHCLOUD-{number}"] = issue(
             f"RHCLOUD-{number}", description="Implement the change.\nAcceptance criteria:\n" + "Pipe | 📋 " * 500,
         )
-    actions.dispatch({"action": "list", "control_key": control["key"], "request_comment_id": "600"})
+    actions.dispatch({"action": "status", "control_key": control["key"], "request_comment_id": "600"})
     body = writes[0][1]["comment"]
     assert len(body.encode("utf-16-le")) // 2 <= 32_767
     assert "more tickets omitted" in body
     assert "… |" in body
-    assert "Coordinator action: list-tickets-600" in body
+    assert "**Ticket dependencies**" in body
+    assert "Coordinator action: reply-600" in body
 
 
 @pytest.mark.parametrize(
@@ -2697,7 +2727,8 @@ def test_placement_failures_have_one_jira_receipt(jira_store, bot_memory, monkey
 
     def memory_tool(tool, args):
         if tool == failed_tool:
-            raise RuntimeError("MCP write failed")
+            # The real Python MCP client returns None for tool errors.
+            return None
         return memory_call(tool, args)
 
     monkeypatch.setattr(bot_memory, "memory_call", memory_tool)
@@ -2718,3 +2749,27 @@ def test_placement_failures_have_one_jira_receipt(jira_store, bot_memory, monkey
     count = len(writes)
     actions.placement.run(actions, request, CONFIG)
     assert len(writes) == count
+
+
+def test_placement_can_confirm_a_proposal_using_its_saved_revision(jira_store, bot_memory, monkeypatch):
+    store, _ = jira_store
+    control = store["RHCLOUD-101"]
+    row = {"team": TEAM_ID, "repos": ["rbac-config"]}
+    proposal = {
+        "control": control["key"], "parent": "RHCLOUD-100", "request": "500",
+        "command": None, "accepted": False, "before": {"RHCLOUD-102": row}, "rows": {"RHCLOUD-102": row},
+    }
+    first = actions.placement.save(control, proposal, None)
+    accepted = {**proposal, "command": "500", "accepted": True}
+    memory_call = bot_memory.memory_call
+
+    def memory_tool(tool, args):
+        response = memory_call(tool, args)
+        # Lose the acknowledgement after Memory commits the update.
+        return None if tool == "task_document_update" else response
+
+    monkeypatch.setattr(bot_memory, "memory_call", memory_tool)
+    saved = actions.placement.save(control, accepted, first)
+    assert saved["id"] == first["id"]
+    assert saved["revision"] == first["revision"] + 1
+    assert saved["data"] == accepted
