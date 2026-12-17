@@ -177,12 +177,21 @@ PYTHONPATH="$catalog_loader" python3 -B - "$AGENTS_CONFIG_PATH" "$REHOR_LOCAL_CA
 import sys
 from pathlib import Path
 
-from fabric_agent_catalog import CatalogError, fetch_gitlab_catalog_over_ssh
+from fabric_agent_catalog import CatalogError, MAX_CATALOG_BYTES, fetch_gitlab_catalog_over_ssh
 
+source = sys.argv[1]
 try:
-    content = fetch_gitlab_catalog_over_ssh(sys.argv[1])
+    if "://" in source:
+        content = fetch_gitlab_catalog_over_ssh(source)
+    else:
+        with Path(source).open("rb") as stream:
+            content = stream.read(MAX_CATALOG_BYTES + 1)
+        if len(content) > MAX_CATALOG_BYTES:
+            raise CatalogError("Local catalog exceeds the size limit")
+except OSError:
+    raise SystemExit("Cannot read the configured local shared agent catalog") from None
 except CatalogError as error:
-    raise SystemExit(f"Cannot load the shared agent catalog over host SSH: {error}") from None
+    raise SystemExit(f"Cannot load the configured shared agent catalog: {error}") from None
 
 path = Path(sys.argv[2])
 path.write_bytes(content)
