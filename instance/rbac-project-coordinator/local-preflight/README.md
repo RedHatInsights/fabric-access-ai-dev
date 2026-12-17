@@ -21,7 +21,7 @@ The runner builds the Rehor dispatcher, coordinator, runtime proxy, and Bot Memo
 
 Add `dev-bot-coordinator-test` to your test control ticket. Both local modes select that label by default. Set `LOCAL_COORDINATOR_LABEL` to use another test label. The coordinator applies the same label to its workspace copy of the shared catalog. For planner tests, use the normal state labels on the control ticket, such as `dev-bot-coordinator:needs-plan`.
 
-Local preflight skips paused and archived Jira tasks, including their outstanding plan or placement requests. With placement enabled, it also skips an unchanged control ticket once its snapshot is saved, even if the ticket has no state label. Skipped scans still run on the 30-second schedule.
+Local preflight skips paused and archived Jira tasks, including their outstanding plan or placement requests. Closing a tracked Jira control ticket routes an archive action to the bundled Coordinator, including for a paused task. With placement enabled, preflight also skips an unchanged control ticket once its snapshot is saved, even if the ticket has no state label. Skipped scans still run on the 30-second schedule.
 
 While a control waits for placement or its first plan, preflight launches the coordinator only for unanswered human feedback or a pending planning or placement request. A launched request with no result is retried after the profile's `blocked_retry_minutes` interval, which defaults to 120 minutes for this profile. New human input can wake a pending plan sooner. The 30-second poll logs `decision: skip` during idle cycles and makes no model call.
 
