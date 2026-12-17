@@ -1033,7 +1033,7 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
     priority = f" · {severity}" if severity else ""
     summary = (
         f"<code>{html_escape(ident, quote=False)}</code> · {STATUS_ICONS[status]}{priority} · "
-        f"<strong>{html_escape(claim, quote=False)}</strong> · {source_html}"
+        f"{source_html} · <strong>{html_escape(claim, quote=False)}</strong>"
     )
     location = _location_link(item, manifest)
     metadata = " · ".join(part for part in (location, f"💬 {_comment_link(item, manifest)}") if part)
@@ -1171,7 +1171,6 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
     )
     total = len(statuses)
     addressed = sum(status == "Addressed" for _, status in statuses)
-    unaddressed = total - addressed
     if total:
         percent = (addressed * 100 + total // 2) // total
         filled = (addressed * 10 + total // 2) // total
@@ -1180,7 +1179,6 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
         filled = 0
         percentage = "**—**"
     progress = "🟩" * filled + "⬜" * (10 - filled)
-    progress_counts = f"✅ **{addressed}**　·　⬜ **{unaddressed}**"
     lines = [
         f"## Review {review_number}",
         "",
@@ -1190,8 +1188,7 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
         "",
         counts,
         "",
-        f"{progress} {percentage}<br>",
-        progress_counts,
+        f"{progress} {percentage}",
         "",
         *review_comments(findings, manifest),
         "",

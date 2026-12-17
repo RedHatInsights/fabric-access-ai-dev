@@ -107,9 +107,10 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
     body = evidence.render_status_review(manifest, [first, comment, accepted, addressed, rejected], 2)
 
     assert "⏳ **2**　·　👍 **1**　·　✅ **1**　·　✕ **1**" in body
-    assert "🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ **20%**<br>\n✅ **1**　·　⬜ **4**" in body
-    assert "<summary><code>F1</code> · ⏳ · 🔶 ·" in body
-    assert "<summary><code>C1</code> · ⏳ · <strong>" in body
+    assert "🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ **20%**" in body
+    assert "✅ **1**　·　⬜ **4**" not in body
+    assert '<summary><code>F1</code> · ⏳ · 🔶 · <a href="https://github.com/review-bot"><img ' in body
+    assert '<summary><code>C1</code> · ⏳ · <a href="https://github.com/alice"><img ' in body
     assert '<a href="https://github.com/alice"><img ' in body
     assert 'alt="Human (@alice)"' in body
     assert body.count('<table>\n<tbody><tr><td width="720">') == 5
@@ -130,9 +131,9 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
 
 
 @pytest.mark.parametrize(("statuses", "progress"), [
-    ([], "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **—**<br>\n✅ **0**　·　⬜ **0**"),
-    (["addressed"], "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 **100%**<br>\n✅ **1**　·　⬜ **0**"),
-    (["addressed", "open", "open"], "🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ **33%**<br>\n✅ **1**　·　⬜ **2**"),
+    ([], "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **—**"),
+    (["addressed"], "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 **100%**"),
+    (["addressed", "open", "open"], "🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ **33%**"),
 ])
 def test_progress_handles_empty_complete_and_fractional_reviews(tmp_path, statuses, progress):
     manifest = snapshot(tmp_path)

@@ -600,11 +600,10 @@ This PR aligns the documented role response with the fields returned by the hand
 
 ⏳ **1**　·　👍 **0**　·　✅ **0**　·　✕ **0**
 
-⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **0%**<br>
-✅ **0**　·　⬜ **1**
+⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **0%**
 
 <details>
-<summary><code>F1</code> · ⏳ · 🔶 · <strong>Replacement operation is missing from the response</strong> · 🤖</summary>
+<summary><code>F1</code> · ⏳ · 🔶 · 🤖 · <strong>Replacement operation is missing from the response</strong></summary>
 
 <br>
 
