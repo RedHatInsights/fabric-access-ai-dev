@@ -239,6 +239,9 @@ settled from the available evidence. Keep each question to one decision. In
 plain language, state what is unclear, the evidence already found, why the
 answer matters, and a recommended option. Offer concrete choices where useful;
 do not make the human design the implementation.
+Set `ticket_ids` to the affected plan tickets. The published question links to
+the associated Jira tickets or to the Epic when the question applies to the
+whole project.
 
 For example: "The parent is labeled `repo:A`, while this child is labeled
 `repo:B`; the ticket description and source code fit B. I recommend keeping
