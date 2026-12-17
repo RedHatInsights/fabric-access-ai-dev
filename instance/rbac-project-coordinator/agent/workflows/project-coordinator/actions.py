@@ -290,8 +290,8 @@ def implementation_bot() -> dict:
     team_refs = coordinator.get("teams") if isinstance(coordinator, dict) else None
     if not isinstance(team_refs, list) or len(team_refs) != 1:
         raise ValueError("Coordinator must reference exactly one team")
-    matches = [
-        bot for bot in agents.values()
+    matches = {
+        name: bot for name, bot in agents.items()
         if isinstance(bot, dict)
         and bot.get("role") == "implementation"
         and isinstance(bot.get("teams"), list)
@@ -299,10 +299,13 @@ def implementation_bot() -> dict:
         and isinstance(bot.get("trigger"), dict)
         and isinstance(bot["trigger"].get("jira"), dict)
         and "comment" not in bot["trigger"]["jira"]
-    ]
+    }
+    default = matches.get(DEFAULT_AGENTS["implementation"])
+    if default is not None:
+        return validate_label_implementation(default)
     if len(matches) != 1:
-        raise ValueError("Bot catalog must define exactly one label-triggered Jira implementation bot")
-    return validate_label_implementation(matches[0])
+        raise ValueError("Bot catalog has no unambiguous default label-triggered Jira implementation bot")
+    return validate_label_implementation(next(iter(matches.values())))
 
 
 def validate_label_implementation(bot: dict) -> dict:
