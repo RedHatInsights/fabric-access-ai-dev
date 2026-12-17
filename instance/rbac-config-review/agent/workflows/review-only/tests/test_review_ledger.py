@@ -72,9 +72,9 @@ def accept_one(manifest, report, ident="F1"):
 
 def assert_comment_card(body, ident="F1", status="Pending", dimension=None):
     assert f"<summary>{evidence.STATUS_ICONS[status]} · <code>{ident}</code> ·" in body
-    assert '<table>\n<tbody>\n<tr><td width="720">' in body
+    assert '<table>\n<tbody><tr><td width="720">' in body
     if dimension is not None:
-        assert f"<strong>Review dimension</strong><br>{dimension}</td></tr>" in body
+        assert f"<strong>Review dimension</strong><br>{dimension}</p>" in body
 
 
 def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
@@ -107,11 +107,14 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
     body = evidence.render_status_review(manifest, [first, comment, accepted, addressed, rejected], 2)
 
     assert "⏳ **2**　·　👍 **1**　·　✅ **1**　·　✕ **1**" in body
+    assert "🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜" in body
+    assert "✅ **1 · 20%**　·　⬜ **4 · 80%**" in body
     assert "<summary>⏳ · <code>F1</code> · 🔶 ·" in body
     assert "<summary>⏳ · <code>C1</code> · <strong>" in body
     assert '<a href="https://github.com/alice"><img ' in body
     assert 'alt="Human (@alice)"' in body
-    assert body.count('<table>\n<tbody>') == 5
+    assert body.count('<table>\n<tbody><tr><td width="720">') == 5
+    assert body.count("<tr>") == 5
     assert "<blockquote>" not in body
     assert '<a href="review-comment:F1">Thread</a>' in body
     assert f'/blob/{"b" * 40}/api/permissions.py#L1' in body
@@ -122,6 +125,18 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
     assert "Human @bob explicitly rejected" in body
     assert "Fixed" in body
     assert "<code>/review-bot verify</code>" in body
+
+
+@pytest.mark.parametrize(("statuses", "progress"), [
+    ([], "✅ **0 · —**　·　⬜ **0 · —**"),
+    (["addressed"], "✅ **1 · 100%**　·　⬜ **0 · 0%**"),
+    (["addressed", "open", "open"], "✅ **1 · 33%**　·　⬜ **2 · 67%**"),
+])
+def test_progress_handles_empty_complete_and_fractional_reviews(tmp_path, statuses, progress):
+    manifest = snapshot(tmp_path)
+    findings = [{"id": f"F{i}", "status": status} for i, status in enumerate(statuses, 1)]
+    body = evidence.render_status_review(manifest, findings, 1)
+    assert progress in body
 
 
 @pytest.mark.parametrize(("body", "icon"), [

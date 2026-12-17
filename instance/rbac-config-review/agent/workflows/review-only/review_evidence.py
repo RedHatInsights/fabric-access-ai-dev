@@ -1098,7 +1098,7 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
         parts.append(f"<p><strong>Evidence</strong> · {evidence_links}</p>")
     parts.extend(_decision_details(item, manifest))
     parts.append(f"<p><strong>Close when</strong> · {_inline_text(_close_when(item, status))}</p>")
-    rows = []
+    paragraphs = []
     section_icons = {
         "Review bot assessment": "🔎", "Suggested fix": "🛠️", "Close when": "🛠️",
         "Evidence": "🔗", "Verified code": "🔗", "Fix verification": "🔎", "Human decision": "💬",
@@ -1110,9 +1110,10 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
                 content = f"{icon} {content}"
                 break
         content = content.replace("</strong> · ", "</strong><br>", 1)
-        rows.append(f'<tr><td width="720">{content}</td></tr>')
-    return ["<details>", f"<summary>{summary}</summary>", "", "<table>", "<tbody>",
-            *rows, "</tbody></table>", "", "</details>"]
+        paragraphs.append(f"<p>{content}</p>")
+    return ["<details>", f"<summary>{summary}</summary>", "", "<table>",
+            '<tbody><tr><td width="720">', *paragraphs,
+            "</td></tr></tbody></table>", "", "</details>"]
 
 
 def review_comment_statuses(findings: list[dict]) -> list[tuple[dict, str]]:
@@ -1163,6 +1164,17 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
         f"{icon} **{sum(status == name for _, status in statuses)}**"
         for name, icon in STATUS_ICONS.items()
     )
+    total = len(statuses)
+    addressed = sum(status == "Addressed" for _, status in statuses)
+    unaddressed = total - addressed
+    if total:
+        percent = (addressed * 100 + total // 2) // total
+        filled = (addressed * 10 + total // 2) // total
+        progress_counts = f"✅ **{addressed} · {percent}%**　·　⬜ **{unaddressed} · {100 - percent}%**"
+    else:
+        filled = 0
+        progress_counts = "✅ **0 · —**　·　⬜ **0 · —**"
+    progress = "🟩" * filled + "⬜" * (10 - filled)
     lines = [
         f"## Review {review_number}",
         "",
@@ -1171,6 +1183,9 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
         "### Review comments",
         "",
         counts,
+        "",
+        f"{progress}<br>",
+        progress_counts,
         "",
         *review_comments(findings, manifest),
         "",
@@ -1183,6 +1198,7 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
         "| 👍 | A human agreed; the fix still needs verification. |",
         "| ✅ | The bot verified the fix. |",
         "| ✕ | A human declined the change. |",
+        "| ⬜ | No verified fix, including declined findings. |",
         "| 🟥 | Critical priority. |",
         "| 🔶 | High priority or blocking finding. |",
         "| 🔹 | Normal priority or suggestion. |",

@@ -600,17 +600,20 @@ This PR aligns the documented role response with the fields returned by the hand
 
 ⏳ **1**　·　👍 **0**　·　✅ **0**　·　✕ **0**
 
+⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br>
+✅ **0 · 0%**　·　⬜ **1 · 100%**
+
 <details>
 <summary>⏳ · <code>F1</code> · 🔶 · <strong>Replacement operation is missing from the response</strong> · 🤖</summary>
 
 <table>
-<tbody>
-<tr><td width="720">📍 <a href="https://github.com/owner/repo/blob/abc123/api.py#L42"><code>api.py:42</code></a> · 💬 <a href="https://github.com/owner/repo/pull/42#discussion_r123">Thread</a></td></tr>
-<tr><td width="720"><strong>When it happens</strong><br>A client handles a denied request using the response fields.</td></tr>
-<tr><td width="720"><strong>Why it matters</strong><br>The client cannot identify the supported operation.</td></tr>
-<tr><td width="720"><strong>Suggested fix</strong><br>Return the replacement operation in the documented field.</td></tr>
-<tr><td width="720"><strong>Close when</strong><br>Implement the change and run <code>/review-bot verify</code>.</td></tr>
-</tbody></table>
+<tbody><tr><td width="720">
+<p>📍 <a href="https://github.com/owner/repo/blob/abc123/api.py#L42"><code>api.py:42</code></a> · 💬 <a href="https://github.com/owner/repo/pull/42#discussion_r123">Thread</a></p>
+<p><strong>When it happens</strong><br>A client handles a denied request using the response fields.</p>
+<p><strong>Why it matters</strong><br>The client cannot identify the supported operation.</p>
+<p>🛠️ <strong>Suggested fix</strong><br>Return the replacement operation in the documented field.</p>
+<p>🛠️ <strong>Close when</strong><br>Implement the change and run <code>/review-bot verify</code>.</p>
+</td></tr></tbody></table>
 
 </details>
 
@@ -623,6 +626,7 @@ This PR aligns the documented role response with the fields returned by the hand
 | 👍 | A human agreed; the fix still needs verification. |
 | ✅ | The bot verified the fix. |
 | ✕ | A human declined the change. |
+| ⬜ | No verified fix, including declined findings. |
 | 🟥 | Critical priority. |
 | 🔶 | High priority or blocking finding. |
 | 🔹 | Normal priority or suggestion. |
