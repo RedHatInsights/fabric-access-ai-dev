@@ -253,6 +253,7 @@ def test_planner_rejects_control_team_different_from_catalog(planner, jira, monk
 @pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted", "human-only", "closed", "placed"])
 def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tmp_path, repository_form):
     store, _ = jira
+    store["RHCLOUD-102"]["fields"]["description"] += "\nContact planner-owner@support.example.com."
     repository = "insights-rbac" if repository_form == "fullsend" else "rbac-config"
     store["RHCLOUD-100"]["fields"]["labels"] = [f"repo:{repository}"]
     exempt = repository_form in {"human-only", "closed"}

@@ -332,6 +332,55 @@ def test_dispatch_skips_inactive_control_before_jira_access(jira_store, monkeypa
     assert jira_store[1] == []
 
 
+def test_archive_closed_control_retries_after_staging_outcome(jira_store, monkeypatch):
+    store, writes = jira_store
+    key = "RHCLOUD-101"
+    control = store[key]
+    task = {"external_key": key, "source_type": "jira", "instance_id": "test", "status": "paused", "metadata": {}}
+    calls = []
+
+    def jira_call(tool, args):
+        assert tool == "jira_get_issue"
+        assert args == {"issue_key": key, "fields": "status,labels,resolutiondate", "comment_limit": 0}
+        return control
+
+    def memory(tool, args):
+        calls.append(tool)
+        assert args["external_key"] == key
+        assert args["source_type"] == "jira"
+        if tool == "task_get":
+            return task
+        if tool == "task_update":
+            task["metadata"].update(args["metadata"])
+            return task
+        if tool == "task_outcome_report":
+            assert args["evidence"][0]["disposition"] == "Closed"
+            return {**task, "outcome": {"decision": "inconclusive"}}
+        if tool == "task_remove":
+            if calls.count("task_remove") == 1:
+                return None
+            task["status"] = "archived"
+            return task
+        pytest.fail(f"Unexpected Memory tool {tool}")
+
+    monkeypatch.setenv("BOT_INSTANCE_ID", "test")
+    monkeypatch.setattr(actions, "jira_call", jira_call)
+    monkeypatch.setattr(actions, "resolve_memory_tools", lambda: (memory, lambda: None))
+    request = {"action": "archive-closed", "control_key": key}
+    control["fields"]["status"]["name"] = "Release Pending"
+    assert actions.dispatch(request)["reason"] == "control_not_closed"
+    assert calls == []
+
+    control["fields"]["status"]["name"] = "Closed"
+    with pytest.raises(RuntimeError, match="did not confirm the closed control's archive"):
+        actions.dispatch(request)
+    assert actions.dispatch(request) == {"control_key": key, "status": "archived"}
+    assert actions.dispatch(request)["reason"] == "inactive_task"
+    assert calls.count("task_outcome_report") == 1
+    assert calls.count("task_remove") == 2
+    assert writes == []
+
+
 def approved_handoff(store):
     control, ticket = store["RHCLOUD-101"], store["RHCLOUD-102"]
     plan = coordinator.current_planner_plan(control, [ticket], TEAM_FIELD, {"rbac-config"})

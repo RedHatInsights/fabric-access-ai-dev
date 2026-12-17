@@ -175,7 +175,9 @@ def validate_state(
     # The schema checks the publication fingerprint as a SHA-256 digest.
     # Scan the remaining content for recognizable credentials and personal data.
     scannable = {key: item for key, item in value.items() if key != "publication_input"}
-    ensure_public_content(json.dumps(scannable, ensure_ascii=False), "Stored planner state")
+    ensure_public_content(
+        json.dumps(scannable, ensure_ascii=False), "Stored planner state", allow_email_addresses=True,
+    )
     return value
 
 
