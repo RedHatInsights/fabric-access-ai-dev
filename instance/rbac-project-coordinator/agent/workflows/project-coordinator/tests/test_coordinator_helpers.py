@@ -1989,7 +1989,7 @@ def test_bot_team_settings_come_from_catalog(monkeypatch):
 
 def test_shared_catalog_resolves_repository_upstreams_and_jira_routes():
     repositories = coordinator.load_project_repos()
-    assert repositories["app-interface"]["upstream"] == "https://gitlab.cee.redhat.com/service/app-interface.git"
+    assert repositories["app-interface"]["upstream"] == "https://gitlab.com/example/app-interface.git"
     assert "delegated_implementation" not in repositories["insights-chrome"]
     assert coordinator.delegated_implementations()["insights-chrome"] == {
         "agent": "framework-config",

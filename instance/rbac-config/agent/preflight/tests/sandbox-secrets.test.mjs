@@ -24,7 +24,6 @@ const EXPECTED_SANDBOX = {
     FABRIC_JIRA_COMPONENT_ID_INSIGHTS_CHROME: reference("bot-jira-component-id-insights-chrome"),
   },
   "rbac-project-coordinator": {
-    AGENTS_CONFIG_PATH: "https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml",
     FABRIC_PLANNER_DOCS_BASE_URL: reference("BOT_PLANNER_DOCS_BASE_URL"),
   },
 };
@@ -42,8 +41,14 @@ test("every profile declares its exact sandbox.env map over the remaining keys",
   const byName = new Map(profiles.map((profile) => [profile.name, profile]));
   assert.deepEqual([...byName.keys()].sort(), Object.keys(EXPECTED_SANDBOX).sort());
   const referenced = new Set();
-  for (const [name, expected] of Object.entries(EXPECTED_SANDBOX)) {
+  for (const [name, environment] of Object.entries(EXPECTED_SANDBOX)) {
     const profile = byName.get(name);
+    const expected = { ...environment };
+    if (name === "rbac-project-coordinator") {
+      const entry = profile.preflights.find(({ id }) => id === "fabric-project-state");
+      assert.match(entry.with.repository_catalog, /^https:\/\//);
+      expected.AGENTS_CONFIG_PATH = entry.with.repository_catalog;
+    }
     assert.deepEqual(profile.sandboxEnv, expected, `sandbox.env map mismatch for ${name}`);
     for (const references of Object.values(profile.sandboxEnv).map((template) => scanSecretReferences(template))) {
       for (const item of references) {

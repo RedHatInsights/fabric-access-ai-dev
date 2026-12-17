@@ -24,7 +24,7 @@ def planner(monkeypatch):
 def test_planner_reads_team_from_configured_catalog(planner, monkeypatch, tmp_path):
     catalog = tmp_path / "agents.yaml"
     catalog.write_text(json.dumps({
-        "repositories": {"insights-rbac": {"upstream": "https://github.com/project-kessel/insights-rbac.git"}},
+        "repositories": {"insights-rbac": {"upstream": "https://github.com/example/insights-rbac.git"}},
         "teams": {"other": {"name": "Other", "jira_team_id": "123", "jira_team_field_id": "customfield_9",
                             "jira-project": "SYNTH", "jira_labels": ["team-label"],
                             "repositories": [{"name": "insights-rbac"}]}},
