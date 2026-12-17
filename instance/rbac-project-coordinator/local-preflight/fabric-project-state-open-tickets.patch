@@ -1,0 +1,107 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/packages/preflights/src/preflights/fabric-project-state/index.ts
+index dd9545a..86da4d5 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -331,7 +331,7 @@ function assess(
+   const phases = new Map<string, Ticket[]>();
+   const complete = (ticket: Ticket) => COMPLETE.has(ticket.status.toLowerCase());
+   for (const ticket of tickets) {
+-    if (params.placement_required && complete(ticket)) continue;
++    if (complete(ticket)) continue;
+     const phase = ticket.phase_labels[0];
+     if (ticket.phase_labels.length === 0) gaps.push(`${ticket.key} has no phase label`);
+     else if (ticket.phase_labels.length > 1) gaps.push(`${ticket.key} has multiple phase labels`);
+@@ -344,7 +344,7 @@ function assess(
+   if (
+     (tickets.length || !plannerPlan.current || !plannerPlan.excluded_ticket_keys?.length) &&
+     !phases.has("phase:01") &&
+-    (!params.placement_required || !tickets.some(complete))
++    !tickets.some(complete)
+   )
+     gaps.push("No direct Epic child has phase:01");
+   if (cyclicDependencies(tickets, byKey))
+diff --git a/packages/preflights/src/preflights/fabric-project-state/planner.ts b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+index b1d773c..26547b8 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/planner.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/planner.ts
+@@ -5,10 +5,13 @@
+ 
+ import type { ProjectReposMap } from "../../shared/repos.js";
+ import { delegatedImplementation } from "./delegated-implementation.js";
+-import { planDigest, plannerTicketSnapshot } from "./plan.js";
++import { mcpDescription } from "./mcp.js";
++import { descriptionText, planDigest, plannerTicketSnapshot } from "./plan.js";
+ import { issueKey } from "./reads.js";
+ import {
++  COMPLETE,
+   type CommentRecord,
++  field,
+   HUMAN_ONLY,
+   isPlanRepoLabel,
+   keyOf,
+@@ -19,6 +22,7 @@ import {
+   type RecordData,
+   record,
+   requiresPlacement,
++  statusName,
+ } from "./snapshot.js";
+ 
+ const PHASE = /^phase:\d{2}$/;
+@@ -187,18 +191,34 @@ export function currentPlannerPlan(
+       .map((ticket) => String(ticket.id ?? ""))
+       .filter((id) => REMOVED_ID.test(id)),
+   );
++  const completedKeys = new Set(
++    children.filter((child) => COMPLETE.has(statusName(child).toLowerCase())).map(issueKey),
++  );
+   const generated = new Map<string, string>();
+   for (const child of children) {
++    const key = issueKey(child);
++    if (Object.hasOwn(sourceSnapshot, key)) continue;
+     for (const label of labels(child)) {
++      if (!label.startsWith(PLAN_TICKET_LABEL)) continue;
++      const proposalId = label.slice(PLAN_TICKET_LABEL.length);
++      if (!proposals.has(proposalId)) continue;
++      const marker = `Coordinator proposal: ${controlKey}#${state.published_comment_id} ${proposalId}`;
+       if (
+-        label.startsWith(PLAN_TICKET_LABEL) &&
+-        (!placementRequired || !Object.hasOwn(sourceSnapshot, issueKey(child)))
++        !completedKeys.has(key) ||
++        descriptionText(mcpDescription(field(child, "description")))
++          .split(/\r?\n/)
++          .includes(marker)
+       )
+-        generated.set(label.slice(PLAN_TICKET_LABEL.length), issueKey(child));
++        generated.set(proposalId, key);
+     }
+   }
+   const generatedKeys = new Set(generated.values());
+-  const originalChildren = children.filter((child) => !generatedKeys.has(issueKey(child)));
++  const originalChildren = children.filter((child) => {
++    const key = issueKey(child);
++    return (
++      !generatedKeys.has(key) && (Object.hasOwn(sourceSnapshot, key) || !completedKeys.has(key))
++    );
++  });
+   const originalByKey = new Map(originalChildren.map((issue) => [issueKey(issue), issue]));
+   const originalKeys = new Set(originalByKey.keys());
+   const liveSnapshot = plannerTicketSnapshot(originalChildren, teamFieldId);
+@@ -268,15 +288,14 @@ export function currentPlannerPlan(
+         valid = false;
+       }
+     }
+-    const setEqual = (a: Set<string>, b: Set<string>) =>
+-      a.size === b.size && [...a].every((item) => b.has(item));
+     const sourceBlockers = new Set(
+       Array.isArray(source.blockers) ? source.blockers.map(String) : [],
+     );
+     const liveBlockers = new Set(Array.isArray(live.blockers) ? live.blockers.map(String) : []);
++    const allowedBlockers = new Set([...sourceBlockers, ...plannedDependencies(key)]);
+     if (
+-      !setEqual(liveBlockers, sourceBlockers) &&
+-      !setEqual(liveBlockers, plannedDependencies(key))
++      [...sourceBlockers].some((blocker) => !liveBlockers.has(blocker)) ||
++      [...liveBlockers].some((blocker) => !allowedBlockers.has(blocker))
+     )
+       valid = false;
+   }

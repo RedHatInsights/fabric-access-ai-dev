@@ -109,6 +109,122 @@ def test_first_cycle_ledger_has_no_carried_entries(tmp_path):
     assert "fabric-access-review:" + "a" * 40 + ":" + "b" * 40 in body
 
 
+def test_suppressed_bot_comment_must_remain_open_in_published_review(tmp_path, monkeypatch, capsys):
+    manifest = snapshot(tmp_path)
+    manifest["impact_path"] = str(tmp_path / "impact.json")
+    Path(manifest["impact_path"]).write_text(json.dumps(impact.make_impact_report(manifest, PATCH)))
+    manifest["review_plan"] = {
+        "passes": [{"name": "documentation"}],
+        "merge": {"dedup_jaccard": 0.4, "dedup_line_range": 5, "consensus_threshold": 3},
+    }
+    comment_key = "review-comment:123"
+    manifest["participant_comments"] = [{
+        "comment_key": comment_key, "source": "CodeRabbit", "author": "coderabbitai[bot]",
+        "author_type": "Bot", "url": "https://github.com/org/rbac/pull/7#discussion_r123",
+        "body": "The configuration flag is actually configurable.",
+        "created_at": "2026-12-16T12:28:31Z", "updated_at": "2026-12-16T12:28:31Z",
+    }]
+
+    def write(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value))
+        return str(path)
+
+    manifest_file = write("manifest.json", manifest)
+    dimensions = write("dimensions.json", {"documentation": {
+        "dimension": "documentation", "verdict": "pass", "severity": "info",
+        "summary": "Existing comment covers the flag error.", "findings": [],
+        "duplicate_comment_keys": [comment_key],
+    }})
+    findings_data = {"pr_summary": "This PR documents configuration.", "findings": [],
+                     "participant_feedback": [{"comment_key": comment_key, "disposition": "informational",
+                                               "summary": "The flag is configurable.",
+                                               "reason": "A bot wrote this after the watermark.", "refs": []}]}
+    findings_file = write("findings.json", findings_data)
+    verdicts = write("verdicts.json", {"verdicts": [], "feedback_verdicts": [{
+        "comment_key": comment_key, "status": "confirmed", "refutation_check": "Checked the template.",
+        "reason": "The concern is supported, but the comment was written after the watermark.",
+    }]})
+    publication, ledger, inline = (tmp_path / name for name in ("publication.json", "ledger.json", "inline.json"))
+    args = ["review_evidence.py", "--manifest", manifest_file, "--findings", findings_file,
+            "--verdicts", verdicts, "--dimension-results", dimensions, "--publication-output", str(publication),
+            "--ledger-output", str(ledger), "--inline-comments-output", str(inline)]
+    monkeypatch.setattr(sys, "argv", [arg for arg in args if arg not in ("--dimension-results", dimensions)])
+    with pytest.raises(SystemExit):
+        evidence.main()
+    assert "require --dimension-results" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit):
+        evidence.main()
+    assert "must be tracked as an open comment" in capsys.readouterr().err
+    assert not publication.exists()
+
+    findings_data["participant_feedback"][0].update({"disposition": "accepted", "reason": "The concern is valid."})
+    write("findings.json", findings_data)
+    evidence.main()
+    capsys.readouterr()
+    entries = json.loads(ledger.read_text())
+    assert len(entries) == 1 and entries[0]["status"] == "open"
+    assert entries[0]["source_comment_key"] == comment_key
+    assert_comment_card(json.loads(publication.read_text())["body"], ident="C1")
+    assert json.loads(inline.read_text()) == []
+
+    # A previous review may already have recorded the same comment as
+    # informational. Re-review must reconsider it even without an edit.
+    prior = [{**entries[0], "status": "informational", "disposition": "informational"}]
+    old_ledger = write("old-ledger.json", prior)
+    verifications = write("verifications.json", {"verifications": []})
+    recheck = write("recheck.json", {"verdicts": []})
+    monkeypatch.setattr(sys, "argv", args + ["--ledger", old_ledger, "--verifications", verifications,
+                                             "--verification-verdicts", recheck, "--update-count", "0"])
+    evidence.main()
+    capsys.readouterr()
+    rerun = json.loads(ledger.read_text())
+    assert len(rerun) == 1 and rerun[0]["id"] == "C1" and rerun[0]["status"] == "open"
+    assert_comment_card(json.loads(publication.read_text())["body"], ident="C1")
+
+
+def test_previously_informational_duplicate_is_reassessed_and_cannot_be_clean(tmp_path):
+    manifest = snapshot(tmp_path)
+    manifest["review_plan"] = {"passes": [{"name": "documentation"}],
+                               "merge": {"dedup_jaccard": 0.4, "dedup_line_range": 5,
+                                         "consensus_threshold": 3}}
+    comment = {"comment_key": "review-comment:123", "source": "CodeRabbit", "author": "coderabbitai[bot]",
+               "author_type": "Bot", "url": "https://github.com/org/rbac/pull/7#discussion_r123",
+               "updated_at": "2026-12-16T12:28:31Z"}
+    manifest["participant_comments"] = [comment]
+    ledger = [{"id": "C1", "status": "informational", "category": "participant_feedback",
+               "source_comment_key": comment["comment_key"], "source_comment_updated_at": comment["updated_at"]}]
+    keys = {comment["comment_key"]}
+    assert evidence.expected_feedback_comments(manifest, ledger) == {}
+    assert set(evidence.expected_feedback_comments(manifest, ledger, keys)) == keys
+    results = {"documentation": {"dimension": "documentation", "verdict": "pass", "severity": "info",
+                                 "summary": "Covered by the existing thread.", "findings": [],
+                                 "duplicate_comment_keys": list(keys)}}
+    with pytest.raises(evidence.EvidenceError, match="must be tracked as an open comment"):
+        evidence.validate_review_coverage(manifest, results, ledger)
+    ledger[0]["status"] = "open"
+    evidence.validate_review_coverage(manifest, results, ledger)
+    ledger[0]["source_comment_updated_at"] = "2026-12-15T12:28:31Z"
+    with pytest.raises(evidence.EvidenceError, match="must be tracked as an open comment"):
+        evidence.validate_review_coverage(manifest, results, ledger)
+
+
+def test_missing_duplicate_metadata_cannot_produce_clean_review(tmp_path):
+    manifest = snapshot(tmp_path)
+    manifest["review_plan"] = {"passes": [{"name": "documentation"}, {"name": "architecture"}],
+                               "merge": {"dedup_jaccard": 0.4, "dedup_line_range": 5,
+                                         "consensus_threshold": 3}}
+    results = {"documentation": {"dimension": "documentation", "verdict": "pass", "severity": "info",
+                                 "summary": "Completed.", "findings": []},
+               "architecture": {"dimension": "architecture", "verdict": "pass", "severity": "info",
+                                "summary": "Completed.", "findings": [], "duplicate_comment_keys": []}}
+    with pytest.raises(evidence.EvidenceError, match="review with failed dimensions: documentation"):
+        evidence.validate_review_coverage(manifest, results, [])
+    with pytest.raises(evidence.EvidenceError, match="review with failed dimensions: documentation"):
+        evidence.validate_review_coverage(manifest, results, [{"status": "open"}])
+
+
 def test_status_review_omits_verification_messages(tmp_path):
     manifest = snapshot(tmp_path)
     verified_at = datetime(2026, 11, 12, 13, 3, 55, tzinfo=timezone.utc)
@@ -185,7 +301,9 @@ def test_custom_format_uses_confirmed_findings_and_preserves_skill_layout(tmp_pa
     guide.write_text("Use the KISS Review heading and identify simplifications.")
     manifest.update({"impact_path": str(impact_path), "format": "custom", "format_skills": ["goose-kiss-review"],
                      "review_plan": {"passes": [{"name": "goose-kiss-review", "guide_path": str(guide)},
-                                                  {"name": "correctness", "guide_path": str(guide)}]}})
+                                                  {"name": "correctness", "guide_path": str(guide)}],
+                                     "merge": {"dedup_jaccard": 0.4, "dedup_line_range": 5,
+                                               "consensus_threshold": 3}}})
     report = impact.make_impact_report(manifest, PATCH)
     with pytest.raises(evidence.EvidenceError, match="source_dimensions"):
         evidence.validate_findings({"findings": [finding()]}, manifest, report)
@@ -209,9 +327,12 @@ def test_custom_format_uses_confirmed_findings_and_preserves_skill_layout(tmp_pa
                                                                     "inline.json", "prepared.json"))
     results = write("skill-results.json", {"results": [{"dimension": "goose-kiss-review", "verdict": "pass",
                       "severity": "info", "findings": [], "summary": "No simplifications found."}]})
+    dimensions = write("dimensions.json", {name: {"dimension": name, "verdict": "pass", "severity": "info",
+                        "findings": [], "duplicate_comment_keys": [], "summary": "Completed"}
+                       for name in ("goose-kiss-review", "correctness")})
     common = ["review_evidence.py", "--manifest", manifest_file, "--findings", findings_file,
               "--verdicts", verdicts_file, "--publication-output", str(body), "--ledger-output", str(ledger),
-              "--inline-comments-output", str(inline), "--skill-results", results]
+              "--inline-comments-output", str(inline), "--dimension-results", dimensions, "--skill-results", results]
     monkeypatch.setattr(sys, "argv", common[:-2] + ["--prepare-custom", str(prepared)])
     with pytest.raises(SystemExit):
         evidence.main()

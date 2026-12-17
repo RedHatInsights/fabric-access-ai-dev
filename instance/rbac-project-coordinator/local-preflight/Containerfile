@@ -1,0 +1,53 @@
+FROM docker.io/library/node:26-bookworm-slim AS base
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+
+FROM base AS preflight
+
+COPY packages/agent-dispatcher/package.json packages/agent-dispatcher/
+COPY packages/openshell-sdk/package.json packages/openshell-sdk/
+COPY packages/preflights/package.json packages/preflights/
+RUN npm ci --workspace=@rehor/agent-dispatcher --workspace=@rehor/preflights --include=dev --ignore-scripts --no-audit --no-fund
+
+COPY packages/agent-dispatcher/ packages/agent-dispatcher/
+COPY packages/openshell-sdk/ packages/openshell-sdk/
+COPY packages/preflights/ packages/preflights/
+RUN npm run build --workspace=@rehor/preflights \
+    && ./node_modules/.bin/tsc -p packages/agent-dispatcher/tsconfig.json \
+    && mkdir -p /config/dev-bot /config/instance/rbac-project-coordinator/agent
+
+COPY preflight.mjs gateway.mjs dispatcher.mjs local-profile.mjs ./
+USER node
+CMD ["node", "preflight.mjs"]
+
+FROM base AS memory
+
+COPY packages/memory-server/package.json packages/memory-server/
+RUN npm ci --workspace=@rehor/memory-server --include=dev --ignore-scripts --no-audit --no-fund
+
+COPY packages/memory-server/ packages/memory-server/
+COPY memory-server/bot_memory_server/schema.sql memory-server/bot_memory_server/
+RUN ./node_modules/.bin/tsc -p packages/memory-server/tsconfig.json \
+    && node packages/memory-server/scripts/fetch-model.mjs \
+    && mkdir -p /app/static/assets
+ENV STATIC_DIR=/app/static
+
+USER node
+CMD ["node", "packages/memory-server/dist/main.js"]
+
+FROM docker.io/library/node:26-bookworm-slim AS dashboard
+
+WORKDIR /app/dashboard
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY dashboard/index.html dashboard/tsconfig.json dashboard/vite.config.ts ./
+COPY dashboard/src/ ./src/
+COPY dashboard/e2e/ ./e2e/
+COPY dashboard/public/ ./public/
+COPY shared/ /app/shared/
+RUN npm run build -- --outDir /app/static
+
+FROM memory AS memory-dashboard
+
+COPY --from=dashboard /app/static/ /app/static/
