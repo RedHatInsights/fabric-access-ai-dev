@@ -21,6 +21,9 @@ sys.path.insert(0, str(Path.cwd() / ".claude" / "skills"))
 sys.path.insert(0, str(Path.cwd() / "presets" / "shared" / "preflight"))
 
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
+from coordinator_updates import (  # noqa: E402
+    Update, append_updates, plan_updates, read_history, split_updates, strip_coordinator_updates,
+)
 from coordinator_helpers import (  # noqa: E402
     AGENT_READY_LABEL,
     applied_plan_hashes,
@@ -554,11 +557,12 @@ def refinement_search_description(issue: dict) -> str:
     if (not updated or value(projected, "updated") != updated
             or value(projected, "summary") != value(issue, "summary")):
         raise RuntimeError(f"Jira search and issue details disagree for {key}; retry the approved refinement")
-    return str(value(projected, "description") or "").strip()
+    return strip_coordinator_updates(str(value(projected, "description") or "")).strip()
 
 
 def matches_planned_description(issue: dict, planned: str) -> bool:
-    actual = str(value(issue, "description") or "").strip()
+    actual = strip_coordinator_updates(str(value(issue, "description") or "")).strip()
+    planned = strip_coordinator_updates(planned).strip()
     if actual == planned:
         return True
     # Jira can turn a bare issue key in approved text into a Markdown link
@@ -571,7 +575,32 @@ def matches_planned_description(issue: dict, planned: str) -> bool:
     return actual == planned
 
 
-def update_planned_ticket(control: dict, ticket_key: str, ticket: dict, source: dict, control_label: str) -> bool:
+def managed_description(issue: dict) -> str:
+    return comment_body({"body": value(issue, "description")}, preserve_hard_breaks=True)
+
+
+def verify_managed_updates(issue: dict, refs: set[str]) -> None:
+    if refs and not refs <= read_history(split_updates(managed_description(issue))[1]).refs:
+        raise RuntimeError(f"Coordinator updates were not verified for {key_of(issue)}")
+
+
+def append_ticket_updates(control: dict, issue: dict, entries: list[Update], notes: list[str]) -> None:
+    description = managed_description(issue)
+    updated, refs, note = append_updates(description, description, entries, str(control.get("browse_url") or ""))
+    if note:
+        notes.append(f"{key_of(issue)} · {note}")
+    if updated == description:
+        return
+    call_write("jira_update_issue", {
+        "issue_key": key_of(issue), "fields": json.dumps({"description": updated}),
+    })
+    verify_managed_updates(get_issue(key_of(issue)), refs)
+
+
+def update_planned_ticket(
+    control: dict, ticket_key: str, ticket: dict, source: dict, control_label: str,
+    *, entries: list[Update] | None = None, notes: list[str] | None = None,
+) -> bool:
     """Apply an approved refinement to an existing ticket's title and scope."""
     issue = checked_child(control, ticket_key, control_label)
     require_open_for_plan_edit(issue, ticket["action"])
@@ -580,18 +609,27 @@ def update_planned_ticket(control: dict, ticket_key: str, ticket: dict, source: 
     if not summary or not description:
         raise ValueError(f"{ticket_key} refinement needs a summary and description")
     current_summary = str(value(issue, "summary") or "").strip()
-    current_description = str(value(issue, "description") or "").strip()
-    if current_summary == summary and matches_planned_description(issue, description):
+    existing_description = managed_description(issue)
+    current_description = strip_coordinator_updates(existing_description).strip()
+    already_refined = current_summary == summary and matches_planned_description(issue, description)
+    updated, refs, note = append_updates(
+        current_description if already_refined else description,
+        existing_description, entries or [], str(control.get("browse_url") or ""),
+    )
+    if note and notes is not None:
+        notes.append(f"{ticket_key} · {note}")
+    if already_refined and updated.strip() == existing_description.strip():
         return False
     original_summary = str(source.get("summary") or "").strip()
-    original_description = str(source.get("description") or "").strip()
-    if current_summary != original_summary:
+    original_description = strip_coordinator_updates(str(source.get("description") or "")).strip()
+    if not already_refined and current_summary != original_summary:
         raise ValueError(f"{ticket_key} changed while applying the approved refinement")
-    if current_description != original_description and refinement_search_description(issue) != original_description:
+    if (not already_refined and current_description != original_description
+            and refinement_search_description(issue) != original_description):
         raise ValueError(f"{ticket_key} changed while applying the approved refinement")
     call_write("jira_update_issue", {
         "issue_key": ticket_key,
-        "fields": json.dumps({"summary": summary, "description": description}),
+        "fields": json.dumps({"summary": summary, "description": updated}),
     })
     refreshed = get_issue(ticket_key)
     if str(value(refreshed, "summary") or "").strip() != summary:
@@ -599,6 +637,7 @@ def update_planned_ticket(control: dict, ticket_key: str, ticket: dict, source: 
     if (not matches_planned_description(refreshed, description)
             and refinement_search_description(refreshed) != refinement_search_text(description)):
         raise RuntimeError(f"Updated description was not verified for {ticket_key}")
+    verify_managed_updates(refreshed, refs)
     return True
 
 
@@ -1903,6 +1942,19 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             + agent_selection_marker(planner_plan["plan_digest"], choices) + "\n" + marker,
         })
     created_tickets = []
+    previous_dod = {}
+    for child in children:
+        for item in reversed(comments(child)):
+            body = comment_body(item)
+            if body.startswith("Coordinator plan v") and ": Definition of Done" in body.split("\n", 1)[0]:
+                previous_dod[key_of(child)] = body.partition("\n\n")[2].partition("\n\nVerification\n")[0].strip()
+                break
+    updates = plan_updates(
+        planner_plan, comments(control), comment_id,
+        completed={key_of(child) for child in children if is_complete(child)}, previous_dod=previous_dod,
+    )
+    updates_processed = set()
+    update_notes: list[str] = []
     if direct_plan_approval:
         parent_issue = get_issue(parent)
         for planned in planner_plan.get("tickets", []):
@@ -1917,7 +1969,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
                 assignment = planner_plan["proposal_assignments"].get(proposal_id)
                 if not isinstance(assignment, dict) or not isinstance(routing, dict):
                     raise ValueError(f"Planner proposal {proposal_id} is missing routing data")
-                created_tickets.append(create_from_proposal(
+                created = create_from_proposal(
                     control,
                     {
                         "id": proposal_id,
@@ -1937,14 +1989,25 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
                     config,
                     siblings=siblings,
                     parent_issue=parent_issue,
-                ))
+                    entries=updates[proposal_id],
+                    notes=update_notes,
+                )
+                created_tickets.append(created)
+                if created["created"]:
+                    updates_processed.add(created["ticket_key"])
             elif action in {"refine", "split"}:
                 source = (planner_plan.get("input_ticket_snapshot") or {}).get(proposal_id)
                 if not isinstance(source, dict):
                     raise ValueError(f"Planner refinement {proposal_id} has no original ticket snapshot")
-                update_planned_ticket(control, proposal_id, planned, source, control_label)
+                update_planned_ticket(
+                    control, proposal_id, planned, source, control_label,
+                    entries=updates[proposal_id], notes=update_notes,
+                )
+                updates_processed.add(proposal_id)
             elif action == "remove_from_epic" and proposal_id in child_keys:
-                checked_child(control, proposal_id, control_label)
+                child = checked_child(control, proposal_id, control_label)
+                if updates[proposal_id]:
+                    append_ticket_updates(control, child, updates[proposal_id], update_notes)
                 remove_ticket_from_epic(proposal_id, parent)
         control = get_issue(key_of(control))
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
@@ -2162,6 +2225,10 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         if ticket_key in current_keys - excluded and is_planning_ticket(fresh_children[ticket_key]):
             if write_definition_of_done(ticket_key, planner_plan.get("plan_version"), planned_ticket, plan_ref=plan_ref):
                 definitions_written.append(ticket_key)
+    for plan_id, entries in updates.items():
+        ticket_key = plan_ticket_to_issue.get(plan_id, plan_id)
+        if entries and ticket_key in current_keys and ticket_key not in updates_processed:
+            append_ticket_updates(control, get_issue(ticket_key), entries, update_notes)
     refreshed_control = get_issue(key_of(control))
     assessed_children, assessment = fresh_assessment(refreshed_control, config)
     children_by_key = {key_of(child): child for child in assessed_children}
@@ -2223,6 +2290,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         "control_repo_labels_added": control_repo_labels_added,
         "phase_labels_updated": updated_phases,
         "dependency_links_created": dependency_links_created,
+        "coordinator_update_notes": update_notes,
         "definitions_of_done_written": definitions_written,
         "approval_comment_id": comment_id,
         "tickets": created_tickets,
@@ -2393,6 +2461,8 @@ def create_from_proposal(
     *,
     siblings: list[dict],
     parent_issue: dict,
+    entries: list[Update] | None = None,
+    notes: list[str] | None = None,
 ) -> dict:
     control_label, team_field_id, implementation_label = config
     proposal_id = str(proposal["id"])
@@ -2467,13 +2537,18 @@ def create_from_proposal(
     if implementation_label in additional["labels"]:
         raise ValueError("Proposed ticket cannot have the implementation bot label")
     project_key = bot_team_config("rbac-project-coordinator")["jira-project"]
+    description, refs, note = append_updates(
+        f"{description}\n\n{marker}", "", entries or [], str(control.get("browse_url") or ""),
+    )
+    if note and notes is not None:
+        notes.append(f"{proposal_id} · {note}")
     result = call_write(
         "jira_create_issue",
         {
             "project_key": project_key,
             "summary": summary,
             "issue_type": child_type,
-            "description": f"{description}\n\n{marker}",
+            "description": description,
             "additional_fields": json.dumps(additional),
         },
     )
@@ -2487,6 +2562,7 @@ def create_from_proposal(
         raise RuntimeError("Created ticket is missing its phase or repository label")
     if planned_team and team_id(child, team_field_id) != planned_team:
         raise RuntimeError(f"Could not verify the approved Jira Team for {proposal_id}")
+    verify_managed_updates(child, refs)
     return {"proposal_id": proposal_id, "ticket_key": ticket_key, "created": True}
 
 

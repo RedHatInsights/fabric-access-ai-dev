@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from jira_mcp import jira_call
+from coordinator_updates import strip_coordinator_updates
 from fabric_agent_catalog import CatalogError, load_catalog
 
 
@@ -782,7 +783,7 @@ def ticket_plan_snapshot(
         issue_type = value(issue, "issuetype") or value(issue, "issue_type") or {}
         ticket = {
             "summary": str(value(issue, "summary") or "").strip(),
-            "description": str(value(issue, "description") or ""),
+            "description": strip_coordinator_updates(str(value(issue, "description") or "")),
             "priority": str(priority.get("name") or priority.get("id") or "")
             if isinstance(priority, dict) else str(priority),
             "issue_type": str(issue_type.get("name") or "")
@@ -883,6 +884,7 @@ def ticket_plan_digest(snapshot: dict[str, dict]) -> str:
 
 def refinement_search_text(description: str) -> str:
     """Match the Jira search projection of automatic issue links in plain text."""
+    description = strip_coordinator_updates(description)
     if any(mark in description for mark in ("\n", "`", "[", "*", "_", "<")):
         return description
     return "\n".join(filter(None, JIRA_REFERENCE_RE.split(description))).strip()
@@ -897,7 +899,7 @@ def planner_ticket_snapshot(children: list[dict], team_field_id: str) -> dict[st
         issue_type = value(issue, "issuetype") or value(issue, "issue_type") or {}
         ticket = {
             "summary": str(value(issue, "summary") or "").strip(),
-            "description": str(value(issue, "description") or ""),
+            "description": strip_coordinator_updates(str(value(issue, "description") or "")),
             "priority": str(priority.get("name") or priority.get("id") or "") if isinstance(priority, dict) else str(priority),
             "issue_type": str(issue_type.get("name") or "") if isinstance(issue_type, dict) else str(issue_type),
             "team_id": team_id(issue, team_field_id),
@@ -1146,6 +1148,7 @@ def current_planner_plan(
             "application_started": applying,
             "placement_required": placement_required,
             "input_ticket_snapshot": source_snapshot,
+            "prior_questions": manifest.get("prior_questions", []),
             "assignments": mapped_assignments,
             "generated_tickets": generated,
             "proposal_assignments": {key: assignments[key] for key in proposals if key in assignments},
