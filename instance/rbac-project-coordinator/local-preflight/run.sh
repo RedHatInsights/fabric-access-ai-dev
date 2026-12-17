@@ -150,6 +150,9 @@ fi
 if grep -Fq 'await ctx.memory.archiveClosedJiraTask(' "$state_preflight"; then
     apply_rehor_patch "$runner_dir/fabric-project-state-archive-routing.patch"
 fi
+if ! grep -Fq 'const splitRecommendations =' "$build_dir/packages/preflights/src/preflights/fabric-project-state/planner.ts"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-placement-evidence.patch"
+fi
 
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"
