@@ -15,7 +15,7 @@ env:
 # Jira Team, project, labels, and agent routing come from the shared catalog.
 sandbox:
   env:
-    AGENTS_CONFIG_PATH: "${{ secret('fabric-access-rehor', 'AGENTS_CONFIG_PATH') }}"
+    AGENTS_CONFIG_PATH: &shared_agent_catalog https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml
     FABRIC_PLANNER_DOCS_BASE_URL: "${{ secret('fabric-access-rehor', 'BOT_PLANNER_DOCS_BASE_URL') }}"
 preflights:
   - id: fabric-project-state
@@ -29,6 +29,7 @@ preflights:
       project: RHCLOUD
       includeBacklog: true
       placement_required: true
+      repository_catalog: *shared_agent_catalog
       # Pace reoffers of an unanswered planner request whose build failed with
       # recorded blockers (same convention as jira-sprint/gh-pr-status).
       blocked_retry_minutes: 120

@@ -12,8 +12,11 @@ from coordinator_helpers import (
     is_bot_authored,
     is_coordination_feedback,
 )
+from fabric_agent_catalog import DEFAULT_IMPLEMENTATION_AGENT
 
-DEFAULT_AGENTS = {"triage": "coordinator", "implementation": "rbac-config", "review": "rbac-config-review"}
+DEFAULT_AGENTS = {
+    "triage": "coordinator", "implementation": DEFAULT_IMPLEMENTATION_AGENT, "review": "rbac-config-review",
+}
 ROUTE_ROLES = {"triage": "triage", "implementation": "implementation", "review": "reviewer"}
 AGENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 ROUTE_MARKER = "Coordinator agent selection:"

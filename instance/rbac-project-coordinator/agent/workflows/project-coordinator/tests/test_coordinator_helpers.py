@@ -2009,6 +2009,17 @@ def test_bot_team_settings_come_from_catalog(monkeypatch):
     }
 
 
+def test_shared_catalog_resolves_repository_upstreams_and_jira_routes():
+    repositories = coordinator.load_project_repos()
+    assert repositories["app-interface"]["upstream"] == "https://gitlab.com/example/app-interface.git"
+    assert "delegated_implementation" not in repositories["insights-chrome"]
+    assert coordinator.delegated_implementations()["insights-chrome"] == {
+        "agent": "framework-config",
+        "team_id": "ae9633ff-0523-49b5-b99b-16342fc5a327",
+        "label": "hcc-ai-bot",
+    }
+
+
 @pytest.mark.parametrize("refs", [[], ["missing"], ["first", "second"]])
 def test_coordinator_rejects_missing_or_ambiguous_team_references(monkeypatch, tmp_path, refs):
     catalog = tmp_path / "catalog.yaml"

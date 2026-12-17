@@ -215,7 +215,9 @@ recursively into one-PR tickets.
 6. Route a ticket to a human when it already has a person assigned, needs a
    design decision, or requires access the agent lacks. Route other ready work
    to an agent from the manifest's `agent_routes`. Use its configured repository,
-   team and trigger. Human-owned
+   team and trigger. When a repository also appears in `delegated_implementations`,
+   use the delegated agent for tickets assigned to that Jira Team.
+   Human-owned
    work needs a routing reason; an unknown repository may stay unset only when
    a linked blocking question explains the gap.
    For each proposed new ticket, set `routing.repository` and `routing.team_id`

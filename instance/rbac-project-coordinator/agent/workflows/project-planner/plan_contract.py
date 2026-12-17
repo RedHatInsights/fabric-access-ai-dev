@@ -289,9 +289,11 @@ def validate_plan(
             manifest.get("delegated_implementations", {}).get(repository)
             if isinstance(repository, str) else None
         )
+        if delegation and ticket_team_id != delegation["team_id"]:
+            delegation = None
         if routing.get("lane") == "agent" and (delegation or routing.get("agent")):
             if (
-                not delegation or not (existing_ticket or placed_proposal) or ticket_team_id != delegation["team_id"]
+                not delegation or not (existing_ticket or placed_proposal)
                 or routing.get("agent") != delegation["agent"]
             ):
                 errors.append(f"{ticket_id} requires its Jira Team's configured delegation for {repository}")

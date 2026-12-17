@@ -24,7 +24,6 @@ const EXPECTED_SANDBOX = {
     FABRIC_JIRA_COMPONENT_ID_INSIGHTS_CHROME: reference("bot-jira-component-id-insights-chrome"),
   },
   "rbac-project-coordinator": {
-    AGENTS_CONFIG_PATH: reference("AGENTS_CONFIG_PATH"),
     FABRIC_PLANNER_DOCS_BASE_URL: reference("BOT_PLANNER_DOCS_BASE_URL"),
   },
 };
@@ -42,8 +41,14 @@ test("every profile declares its exact sandbox.env map over the remaining keys",
   const byName = new Map(profiles.map((profile) => [profile.name, profile]));
   assert.deepEqual([...byName.keys()].sort(), Object.keys(EXPECTED_SANDBOX).sort());
   const referenced = new Set();
-  for (const [name, expected] of Object.entries(EXPECTED_SANDBOX)) {
+  for (const [name, environment] of Object.entries(EXPECTED_SANDBOX)) {
     const profile = byName.get(name);
+    const expected = { ...environment };
+    if (name === "rbac-project-coordinator") {
+      const entry = profile.preflights.find(({ id }) => id === "fabric-project-state");
+      assert.match(entry.with.repository_catalog, /^https:\/\//);
+      expected.AGENTS_CONFIG_PATH = entry.with.repository_catalog;
+    }
     assert.deepEqual(profile.sandboxEnv, expected, `sandbox.env map mismatch for ${name}`);
     for (const references of Object.values(profile.sandboxEnv).map((template) => scanSecretReferences(template))) {
       for (const item of references) {
@@ -86,13 +91,10 @@ test("every reference renders from synthetic data and a missing component key fa
   );
   const withoutCatalog = new Map(synthetic);
   withoutCatalog.delete("AGENTS_CONFIG_PATH");
-  for (const name of ["rbac-config-review", "rbac-project-coordinator"]) {
-    const profile = profiles.find((item) => item.name === name);
-    await assert.rejects(
-      renderSandboxEnvironment(profile.sandboxEnv, async () => withoutCatalog),
-      (error) => error.failure === "missing-key" && error.category === "configuration",
-    );
-  }
+  await assert.rejects(
+    renderSandboxEnvironment(review.sandboxEnv, async () => withoutCatalog),
+    (error) => error.failure === "missing-key" && error.category === "configuration",
+  );
   const withoutPlannerDocs = new Map(synthetic);
   withoutPlannerDocs.delete("BOT_PLANNER_DOCS_BASE_URL");
   const coordinator = profiles.find((item) => item.name === "rbac-project-coordinator");

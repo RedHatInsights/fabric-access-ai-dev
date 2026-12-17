@@ -383,5 +383,46 @@
         }
       }
     }
+  },
+  "repositories": {
+    "app-interface": {
+      "url": "https://gitlab.com/example/app-interface.git",
+      "upstream": "https://gitlab.com/example/app-interface.git",
+      "host": "gitlab"
+    },
+    "cloudwatch-aggregator": {
+      "url": "https://github.com/example/cloudwatch-aggregator.git",
+      "upstream": "https://github.com/example/cloudwatch-aggregator.git"
+    },
+    "entitlements-api-go": {
+      "url": "https://github.com/example/entitlements-api-go.git",
+      "upstream": "https://github.com/example/entitlements-api-go.git"
+    },
+    "insights-chrome": {
+      "url": "https://github.com/example/insights-chrome.git",
+      "upstream": "https://github.com/example/insights-chrome.git",
+      "readonly": true
+    },
+    "insights-rbac": {
+      "url": "https://github.com/example/insights-rbac.git",
+      "upstream": "https://github.com/example/insights-rbac.git"
+    },
+    "inventory-api": {
+      "url": "https://github.com/example/inventory-api.git",
+      "upstream": "https://github.com/example/inventory-api.git",
+      "readonly": true
+    },
+    "rbac-config": {
+      "url": "https://github.com/example/rbac-config.git",
+      "upstream": "https://github.com/example/rbac-config.git"
+    },
+    "turnpike": {
+      "url": "https://github.com/example/turnpike.git",
+      "upstream": "https://github.com/example/turnpike.git"
+    },
+    "uhc-auth-proxy": {
+      "url": "https://github.com/example/uhc-auth-proxy.git",
+      "upstream": "https://github.com/example/uhc-auth-proxy.git"
+    }
   }
 }
