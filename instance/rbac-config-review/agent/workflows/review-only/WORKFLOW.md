@@ -10,8 +10,8 @@ verified ledger has no open findings; it does not submit an `APPROVE` review.
 It also posts one idempotent inline thread per actionable finding, using the
 same finding ID in the status summary and inline comment. The status comment
 contains the PR purpose and expandable review-comment cards only. Each card
-shows its stable ID, colored status badge, source avatar and name, short claim,
-and source link. Expansion explains what the comment says, when it applies,
+shows its stable ID, status icon, source avatar, and short claim. The framed
+expansion links to the source and explains what the comment says, when it applies,
 why it matters, the suggested fix, any human decision or verified fix evidence,
 and what closes it. Sources include this Rehor reviewer, CodeRabbit, Fullsend,
 other GitHub bot accounts, and human commenters. The only visible statuses are
@@ -500,8 +500,8 @@ those (same adversarial check as new findings) before the ledger entry closes.
 entry is required; the merged result becomes the new `ledger.json`. The posted
 review body has a `Review N` heading, a one-sentence description of what the PR
 changes, and expandable cards for actionable review comments. Each card shows
-its source avatar/name, stable ID, one of the four allowed statuses, a short
-claim, and a link to the original discussion. Expansion explains the comment,
+its source avatar, stable ID, status icon, and a short claim. The framed expansion
+links to the original discussion and explains the comment,
 impact, suggested fix, relevant human-decision or verification evidence, and
 the condition for closing it. Review numbers omit the `#` prefix so GitHub does
 not treat them as issue links.
@@ -596,45 +596,38 @@ thread. Finding IDs use code styling to avoid wrapping.
 
 This PR aligns the documented role response with the fields returned by the handler.
 
-Expand an item to see what it means, why it matters, the suggested fix, and what closes it.
-
 ### Review comments
 
+⏳ **1**　·　👍 **0**　·　✅ **0**　·　✕ **0**
+
 <details>
-<summary><code>F1</code> · <img src="https://img.shields.io/badge/Pending-805B2A?style=for-the-badge" height="22" alt="Pending"> · 🤖 Rehor · <strong>Replacement operation is missing from the response</strong> · <a href="https://github.com/owner/repo/pull/42#discussion_r123">Link</a></summary>
-<blockquote>
-<p><strong>What the comment says</strong> · Clients cannot discover the replacement operation.</p>
-<p><strong>When it happens</strong> · A client handles a denied request using the response fields.</p>
-<p><strong>Why it matters</strong> · The client cannot guide users to the supported operation.</p>
-<p><strong>Suggested fix</strong> · Return the replacement operation in the documented field.</p>
-<p><strong>Close when</strong> · Implement the expected behavior and run <code>/review-bot verify</code>; the verifier must confirm the fix.</p>
-</blockquote>
+<summary>⏳ · <code>F1</code> · 🔶 · <strong>Replacement operation is missing from the response</strong> · 🤖</summary>
+
+<table>
+<tbody>
+<tr><td width="720">📍 <a href="https://github.com/owner/repo/blob/abc123/api.py#L42"><code>api.py:42</code></a> · 💬 <a href="https://github.com/owner/repo/pull/42#discussion_r123">Thread</a></td></tr>
+<tr><td width="720"><strong>When it happens</strong><br>A client handles a denied request using the response fields.</td></tr>
+<tr><td width="720"><strong>Why it matters</strong><br>The client cannot identify the supported operation.</td></tr>
+<tr><td width="720"><strong>Suggested fix</strong><br>Return the replacement operation in the documented field.</td></tr>
+<tr><td width="720"><strong>Close when</strong><br>Implement the change and run <code>/review-bot verify</code>.</td></tr>
+</tbody></table>
+
 </details>
 
 <details>
-<summary><code>C1</code> · <img src="https://img.shields.io/badge/Accepted-365C82?style=for-the-badge" height="22" alt="Accepted"> · 🤖 CodeRabbit · <strong>Add a regression test for the new response field</strong> · <a href="https://github.com/owner/repo/pull/42#discussion_r456">Link</a></summary>
-<blockquote>
-<p><strong>What it means</strong> · The reviewer requested coverage for the response change.</p>
-<p><strong>Human decision</strong> · A human accepted the suggestion; it remains open until the test is added and verified.</p>
-<p><strong>Close when</strong> · Add the test and run <code>/review-bot verify</code>.</p>
-</blockquote>
-</details>
+<summary>How to read the icons</summary>
 
-<details>
-<summary><code>F3</code> · <img src="https://img.shields.io/badge/Addressed-3C674E?style=for-the-badge" height="22" alt="Addressed"> · 🤖 Rehor · <strong>Clarify the response documentation</strong> · <a href="https://github.com/owner/repo/pull/42#discussion_r789">Link</a></summary>
-<blockquote>
-<p><strong>What the comment says</strong> · The documented field name did not match the response.</p>
-<p><strong>Fix verification</strong> · The verifier confirmed the updated field name in the current code.</p>
-<p><strong>Close when</strong> · The fix is verified and the inline thread is resolved.</p>
-</blockquote>
-</details>
+| Icon | Meaning |
+| --- | --- |
+| ⏳ | Awaiting a fix or a human decision. |
+| 👍 | A human agreed; the fix still needs verification. |
+| ✅ | The bot verified the fix. |
+| ✕ | A human declined the change. |
+| 🟥 | Critical priority. |
+| 🔶 | High priority or blocking finding. |
+| 🔹 | Normal priority or suggestion. |
+| ▫️ | Low priority or nit. |
 
-<details>
-<summary><code>F2</code> · <img src="https://img.shields.io/badge/Rejected-844D55?style=for-the-badge" height="22" alt="Rejected"> · 🤖 Rehor · <strong>Use a different response field</strong> · <a href="https://github.com/owner/repo/pull/42#discussion_r987">Link</a></summary>
-<blockquote>
-<p><strong>Human decision</strong> · 👤 @developer explicitly rejected this suggestion. <a href="https://github.com/owner/repo/pull/42#discussion_r988">Decision comment</a></p>
-<p><strong>Close when</strong> · The human rejection is recorded and the inline thread is resolved.</p>
-</blockquote>
 </details>
 
 <!-- dev-review-bot:fabric-access-review:<head_sha>:<base_sha> -->
@@ -748,8 +741,8 @@ bot_status_update(instance_id="fabric-access-review", state="idle",
   upserts comments by finding ID for the current head, so retries do not
   duplicate a thread. Summary headings use `Review N` (without `#N`), followed
   by a short PR-purpose sentence and expandable cards for actionable review
-  comments. Each card shows its source avatar/name, stable ID, status badge,
-  short claim, and discussion link. Expansion shows the explanation, impact,
+  comments. Each card shows its source avatar, stable ID, status icon, and short
+  claim. Its framed expansion links to the discussion and shows the explanation, impact,
   suggested fix, relevant decision or verification, and closure condition.
   Inline comments start with the same ID; custom formats preserve their selected
   skill's detailed layout. GitHub may create separate review records for inline

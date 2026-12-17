@@ -18,6 +18,14 @@ REPO, PR = "org/repo", 42
 BODY = f"## Review 1\n\n<!-- dev-review-bot:fabric-access-review:{HEAD}:{BASE} -->\n"
 
 
+@pytest.mark.parametrize("label", ["Link", "Thread"])
+def test_finding_links_resolve_for_current_and_pending_publications(label):
+    body = f'<a href="review-comment:F1">{label}</a>'
+    url = "https://github.com/org/repo/pull/42#discussion_r123"
+    assert post_review.resolve_finding_links(body, {"F1": url}) == f'<a href="{url}">{label}</a>'
+    assert post_review.resolve_finding_links(body, {}) == f"<span>{label} unavailable</span>"
+
+
 def publication(tmp_path):
     path = tmp_path / "publication.json"
     path.write_text(json.dumps({"body": BODY}))

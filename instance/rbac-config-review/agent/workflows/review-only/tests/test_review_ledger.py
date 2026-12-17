@@ -71,10 +71,85 @@ def accept_one(manifest, report, ident="F1"):
 
 
 def assert_comment_card(body, ident="F1", status="Pending", dimension=None):
-    assert f"<summary><code>{ident}</code> ·" in body
-    assert f"https://img.shields.io/badge/{status}-" in body
+    assert f"<summary>{evidence.STATUS_ICONS[status]} · <code>{ident}</code> ·" in body
+    assert '<table>\n<tbody>\n<tr><td width="720">' in body
     if dimension is not None:
-        assert f"<strong>Review dimension</strong> · {dimension}</p>" in body
+        assert f"<strong>Review dimension</strong><br>{dimension}</td></tr>" in body
+
+
+def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
+    manifest = snapshot(tmp_path)
+    manifest["review_bot"] = {
+        "login": "review-bot", "avatar_url": "https://avatars.githubusercontent.com/u/123?v=4",
+    }
+    first = {
+        **finding(), "status": "open",
+        "location": {**finding()["location"], "sha": "b" * 40, "side": "removed"},
+        "refs": [{"repo": "org/hbi", "sha": "c" * 40, "file": "client.py", "line": 1}],
+    }
+    comment = {
+        "id": "C1", "category": "participant_feedback", "status": "open", "severity": "suggestion",
+        "source": "Human (@alice)", "source_author": "alice", "source_author_type": "User",
+        "source_avatar_url": "https://avatars.githubusercontent.com/u/456?v=4",
+        "source_comment_url": "https://github.com/org/rbac/pull/7#discussion_r123",
+        "claim": "Keep old behavior",
+        "status_note": 'See [the code](https://github.com/org/rbac/blob/' + "a" * 40
+                       + '/api.py#L1) and `<unsafe>`.',
+    }
+    accepted = {**comment, "id": "C2", "human_decision": {
+        "status": "accepted", "author": "bob", "summary": "Agreed",
+    }}
+    addressed = {**comment, "id": "C3", "status": "addressed",
+                 "status_evidence": {"explanation": "Fixed", "refs": []}}
+    rejected = {**comment, "id": "C4", "human_decision": {
+        "status": "rejected", "author": "bob", "summary": "Not needed",
+    }}
+    body = evidence.render_status_review(manifest, [first, comment, accepted, addressed, rejected], 2)
+
+    assert "⏳ **2**　·　👍 **1**　·　✅ **1**　·　✕ **1**" in body
+    assert "<summary>⏳ · <code>F1</code> · 🔶 ·" in body
+    assert "<summary>⏳ · <code>C1</code> · <strong>" in body
+    assert '<a href="https://github.com/alice"><img ' in body
+    assert 'alt="Human (@alice)"' in body
+    assert body.count('<table>\n<tbody>') == 5
+    assert "<blockquote>" not in body
+    assert '<a href="review-comment:F1">Thread</a>' in body
+    assert f'/blob/{"b" * 40}/api/permissions.py#L1' in body
+    assert f'/blob/{"c" * 40}/client.py#L1' in body
+    assert f'<a href="https://github.com/org/rbac/blob/{"a" * 40}/api.py#L1">the code</a>' in body
+    assert "<code>&lt;unsafe&gt;</code>" in body
+    assert "Human @bob explicitly accepted" in body
+    assert "Human @bob explicitly rejected" in body
+    assert "Fixed" in body
+    assert "<code>/review-bot verify</code>" in body
+
+
+@pytest.mark.parametrize(("body", "icon"), [
+    ("[P0] Stop the outage.", "🟥"),
+    ("**[P1] Preserve the grant.", "🔶"),
+    ("[P2] Add a test.", "🔹"),
+    ("[P3] Improve wording.", "▫️"),
+    ("No stated priority.", ""),
+])
+def test_participant_priority_uses_only_the_matching_comment_revision(tmp_path, body, icon):
+    manifest = snapshot(tmp_path)
+    item = {"id": "C1", "category": "participant_feedback", "status": "open",
+            "source_comment_key": "review-comment:123", "source_comment_updated_at": "2026-12-11",
+            "claim": "Review feedback"}
+    manifest["participant_comments"] = [{"comment_key": "review-comment:123",
+        "updated_at": "2026-12-11", "body": body}]
+    assert evidence._severity_icon(item, manifest) == icon
+    manifest["participant_comments"][0]["updated_at"] = "2026-12-12"
+    assert evidence._severity_icon(item, manifest) == ""
+
+
+def test_restored_added_location_uses_first_revision_without_fabricating_base(tmp_path):
+    manifest = snapshot(tmp_path)
+    item = {"location": {"repo": "org/rbac", "file": "api/permissions.py", "line": 1, "side": "added"},
+            "first_flagged_sha": "c" * 40}
+    assert f'/blob/{"c" * 40}/api/permissions.py#L1' in evidence._location_link(item, manifest)
+    item["location"]["side"] = "removed"
+    assert evidence._location_link(item, manifest) == ""
 
 
 def test_standard_review_states_the_originating_dimension(tmp_path):
@@ -233,7 +308,7 @@ def test_status_review_omits_verification_messages(tmp_path):
                                   summary="This PR updates permissions.", last_verification=line)
     assert body.startswith(
         "## Review 2\n\nThis PR updates permissions.\n\n"
-        "Expand a comment for a plain-language explanation, the suggested fix, and what closes it."
+        "### Review comments"
     )
     assert "**Last verification:**" not in body
     assert f"/commit/{'a' * 40}" not in body
@@ -241,7 +316,8 @@ def test_status_review_omits_verification_messages(tmp_path):
     assert "#issuecomment-102" not in body
     assert "Affected areas" not in body
     assert "Change risk" not in body
-    assert "To close a comment" in body
+    assert "How to read the icons" in body
+    assert "`/review-bot verify`" in body
     assert "/review-bot verify" in body
     with pytest.raises(evidence.EvidenceError, match="unique positive"):
         evidence.verification_status_line(manifest, [101, 101], verified_at)

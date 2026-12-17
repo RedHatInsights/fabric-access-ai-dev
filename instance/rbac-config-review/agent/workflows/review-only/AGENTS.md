@@ -754,10 +754,10 @@ retryable.
    cycle's ledger.json (initial ledger on the first review, merged ledger on
    later reviews). The ledger form also validates re-checks. It renders the
    review body inside `publication.json` with the PR purpose and expandable
-   review-comment cards. Each card has a colored status badge, source avatar
-   and name, a short claim, and a link to its source discussion. Expansion
+   review-comment cards. Each card has a status icon, source avatar and a short
+   claim. Its framed expansion links to the source discussion and
    explains the comment, impact, suggested fix, human decision or verification
-   evidence, and closure condition. Visible statuses are only `Pending`,
+   evidence, and closure condition. Status meanings are only `Pending`,
    `Accepted`, `Addressed`, and `Rejected`; `Accepted` and `Rejected` require
    an explicit human decision, while `Addressed` requires verifier-confirmed
    code evidence. Verifier-refuted candidates remain in the output JSON and
@@ -788,10 +788,10 @@ retryable.
    For `manifest.format == "standard"`, use the generated publication JSON and
    inline comments. The status summary has a `Review N` heading (without `#N`),
    the one-sentence `pr_summary`, and expandable cards for actionable review
-   comments only. Each card shows a stable ID, colored status badge, source
-   avatar/name, short claim, and source link. Expansion explains the comment,
+   comments only. Each card shows a stable ID, status icon, source avatar, and
+   short claim. Its framed expansion links to the source and explains the comment,
    impact, suggested fix, relevant human decision or verification evidence,
-   and closure condition. User-facing statuses are only `Pending`, `Accepted`,
+   and closure condition. Status meanings are only `Pending`, `Accepted`,
    `Addressed`, and `Rejected`; human decisions alone set `Accepted` or
    `Rejected`, while `Addressed` requires verifier-confirmed pinned code
    evidence. Model classifications do not become statuses. Informational,
