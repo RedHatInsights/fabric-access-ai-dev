@@ -602,7 +602,11 @@ def current_request(
         "warnings": warnings,
     }
     request_id = planner_request_id(data, implementation["trigger"]["jira"]["labels"][0])
-    return {**data, "request_id": request_id}
+    browse_url = str(control.get("browse_url") or "")
+    browse_base, _, browse_key = browse_url.rpartition("/browse/")
+    if browse_key != control_key:
+        browse_base = str(control.get("url") or "").rpartition("/rest/api/")[0]
+    return {**data, "request_id": request_id, "jira_browse_base": browse_base}
 
 
 def validate_draft(manifest_path: Path, plan_path: Path) -> dict:
@@ -903,10 +907,6 @@ def publish(manifest_path: Path) -> dict:
     errors = validate_plan(plan_data, manifest)
     if errors:
         raise ValueError("Plan validation failed: " + "; ".join(errors))
-    plan_body = render_approval_sections(plan_data, manifest)
-    team_suggestions = render_team_suggestions(manifest)
-    if team_suggestions:
-        plan_body += "\n\n" + team_suggestions
     control_key, comment_id = manifest["control_key"], manifest["comment_id"]
     manifest_parent = manifest.get("parent")
     expected_parent = manifest.get("parent_key")
@@ -978,6 +978,12 @@ def publish(manifest_path: Path) -> dict:
             raise RuntimeError("A Jira publication receipt exists without a matching prepared plan")
     warnings = manifest["warnings"]
     parent = request["parent"]["key"]
+    plan_body = render_approval_sections(
+        plan_data, manifest, jira_browse_base=request.get("jira_browse_base", ""),
+    )
+    team_suggestions = render_team_suggestions(manifest)
+    if team_suggestions:
+        plan_body += "\n\n" + team_suggestions
     body = f"PLANNER: Planner update - Technical plan for {parent}\n\n{plan_body}\n"
     if warnings:
         body += "**Context gaps**\n\n" + "".join(f"- {warning}\n" for warning in warnings) + "\n"

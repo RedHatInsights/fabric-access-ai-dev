@@ -313,6 +313,15 @@ Jira tickets. The full structured plan is kept in Bot Memory, not copied into
 Jira comments. If a partial write fails, re-read Jira before retrying; actions
 use stable markers and verify each write.
 
+### Coordinator updates in child descriptions
+
+Approved plan application maintains the `coordinator-updates` footer on
+affected child descriptions. It cites decision summaries and source comments,
+records scope, dependency and Definition of Done changes, and compacts older
+entries while retaining their references. Keep Definition of Done and
+verification checklists in their existing Jira comments. Let the validated
+action manage the footer. Planning comparisons and approval digests exclude it.
+
 ## Definition of Ready and Definition of Done
 
 The planner checks each ticket before it can enter the executable DAG. A

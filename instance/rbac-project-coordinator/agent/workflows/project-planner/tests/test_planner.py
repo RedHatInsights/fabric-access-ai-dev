@@ -86,6 +86,7 @@ def legacy_settings():
 @pytest.fixture
 def jira(planner, coordinator, monkeypatch, tmp_path):
     control = make_issue("RHCLOUD-101", parent="RHCLOUD-100", labels=[CONTROL_LABEL])
+    control["browse_url"] = "https://jira.example/browse/RHCLOUD-101"
     control["fields"]["comment"] = {"comments": [
         {"id": "503", "body": "COORDINATOR: earlier status update"},
         {"id": "504", "author": {"account_id": "human"}, "body": "/coord plan Focus on rollout"},
@@ -556,6 +557,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         assert saved["repository_review"] is None
     if repository is None and not exempt:
         assert "Questions (blocking)" in posted[0]["comment"]
+        assert "[RHCLOUD-102](https://jira.example/browse/RHCLOUD-102)" in posted[0]["comment"]
         invalid = {**saved, "plan": {**plan, "questions": []}}
         state = importlib.import_module("planner_task_document_state")
         with pytest.raises(state.TaskDocumentError, match="routing needs a configured repository"):

@@ -666,15 +666,25 @@ def implementation_phases(plan: dict, manifest: dict | None = None) -> dict[tupl
     return dict(phases)
 
 
-def render_approval_sections(plan: dict, manifest: dict | None = None) -> str:
+def render_approval_sections(plan: dict, manifest: dict | None = None, *, jira_browse_base: str = "") -> str:
     questions = plan.get("questions") or []
     lines = ["## Questions (blocking)", ""]
-    lines.extend(
-        f"- **{item.get('id')}**"
-        + (f" · `{item.get('criterion_id')}`" if item.get("criterion_id") else "")
-        + f" · {item['question']}"
-        for item in questions
-    )
+    epic_key = plan.get("epic_key", "")
+    project = epic_key.partition("-")[0]
+    for item in questions:
+        question = item["question"]
+        criterion = f" · `{item['criterion_id']}`" if item.get("criterion_id") else ""
+        line = f"- **{item['id']}**{criterion} · {question}"
+        if jira_browse_base.startswith(("https://", "http://")):
+            tickets = [key for key in item.get("ticket_ids", []) if not PROPOSAL_ID_RE.fullmatch(key)]
+            if project:
+                tickets.extend(re.findall(rf"\b{re.escape(project)}-[1-9][0-9]*\b", question))
+            if not tickets and JIRA_ID_RE.fullmatch(epic_key):
+                tickets.append(epic_key)
+            if tickets:
+                links = ", ".join(f"[{key}]({jira_browse_base}/browse/{key})" for key in dict.fromkeys(tickets))
+                line += f" · {links}"
+        lines.append(line)
     if not questions:
         lines.append("- None")
     resolutions = plan.get("question_resolutions") or []

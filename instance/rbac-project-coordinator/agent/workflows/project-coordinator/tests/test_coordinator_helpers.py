@@ -19,6 +19,7 @@ sys.modules.setdefault("jira_mcp", jira_stub)
 
 import actions  # noqa: E402
 import coordinator_helpers as coordinator  # noqa: E402
+from coordinator_updates import Update, append_updates, strip_coordinator_updates  # noqa: E402
 from planner_memory_tools import persist_approved_snapshot, require_active_task  # noqa: E402
 
 TEAM_FIELD = "customfield_10001"
@@ -1007,7 +1008,7 @@ def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_sto
             fields = item["fields"]
             description = (
                 "## Description\n\n- Branch naming" if fields["description"] == original
-                else "Refined description. See [RHCLOUD-104](https://jira.example/browse/RHCLOUD-104)."
+                else fields["description"].replace("RHCLOUD-104", "[RHCLOUD-104](https://jira.example/browse/RHCLOUD-104)")
             )
             return {**item, "browse_url": f"https://jira.example/browse/{key}", "fields": {**fields, "description": description}}
 
@@ -1015,8 +1016,10 @@ def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_sto
             if query == f'key = "{ticket_key}"':
                 return [ticket]
             return [
-                {**item, "fields": {**item["fields"], "description": "Refined description. See \nRHCLOUD-104\n."}}
-                if item["key"] == ticket_key and item["fields"]["description"] == planned["description"] else item
+                {**item, "fields": {**item["fields"], "description": item["fields"]["description"].replace(
+                    planned["description"], "Refined description. See \nRHCLOUD-104\n.",
+                )}}
+                if item["key"] == ticket_key and strip_coordinator_updates(item["fields"]["description"]) == planned["description"] else item
                 for item in search_all(query, fields)
             ]
 
@@ -1041,14 +1044,33 @@ def test_approval_applies_refinement_from_original_snapshot_and_resumes(jira_sto
         with pytest.raises(RuntimeError, match="label update failure"):
             actions.approve_setup(request, CONFIG)
     assert actions.set_labels is set_labels
-    assert ticket["fields"]["description"] == planned["description"]
+    assert strip_coordinator_updates(ticket["fields"]["description"]) == planned["description"]
 
     result = actions.approve_setup(request, CONFIG)
     assert ticket["fields"]["summary"] == planned["summary"]
-    assert ticket["fields"]["description"] == planned["description"]
+    assert strip_coordinator_updates(ticket["fields"]["description"]) == planned["description"]
+    assert ticket["fields"]["description"].count("[ref: plan-v1/refine]") == 1
+    assert ticket["fields"]["description"].count("[ref: plan-v1/dod]") == 1
+    assert len([args for name, args in writes if name == "jira_update_issue"
+                and args["issue_key"] == ticket_key and "description" in json.loads(args["fields"])]) == 1
     assert result["handed_off"] == [ticket_key]
     assert any("Coordinator plan applied:" in comment["body"] for comment in coordinator.comments(control))
     assert sum("Coordinator plan application:" in comment["body"] for comment in coordinator.comments(control)) == 1
+
+
+def test_refinement_preserves_the_existing_coordinator_updates_block(jira_store):
+    store, _ = jira_store
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    before = child["fields"]["description"]
+    old = Update(1, "Q-2", "2026-12-17 14:50 CET", "Keep the existing route")
+    child["fields"]["description"], _, _ = append_updates(before, before, [old])
+    source = {"summary": child["fields"]["summary"], "description": before}
+    planned = {"action": "refine", "summary": "New summary", "description": "New scope"}
+    entry = Update(2, "refine", "2026-12-17 14:52 CET", "Refine the ticket scope")
+    assert actions.update_planned_ticket(control, child["key"], planned, source, CONFIG[0], entries=[entry])
+    updated = child["fields"]["description"]
+    assert strip_coordinator_updates(updated) == "New scope"
+    assert updated.index("[ref: plan-v2/refine]") < updated.index("[ref: plan-v1/Q-2]")
 
 
 @pytest.mark.parametrize("search_updated", ["2026-12-16T13:51:00Z", "2026-12-16T13:52:00Z"])
