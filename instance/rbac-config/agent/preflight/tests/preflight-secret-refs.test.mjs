@@ -23,7 +23,12 @@ test("coordinator preflight declares current catalog settings without project se
     includeBacklog: true,
     blocked_retry_minutes: 120,
     placement_required: true,
+    repository_catalog: coordinator.sandboxEnv.AGENTS_CONFIG_PATH,
   });
+  const localRepositories = JSON.parse(await readFile(
+    new URL("../../../../rbac-project-coordinator/agent/project-repos.json", import.meta.url), "utf8",
+  ));
+  assert.deepEqual(localRepositories, {});
   assert.equal(containsSecretTemplate(entry.with), false);
   assert.equal(coordinator.sandboxEnv.FABRIC_JIRA_PROJECT, undefined);
   assert.equal(entry.with.controlLabel, coordinatorAgent.trigger.jira.labels[0]);

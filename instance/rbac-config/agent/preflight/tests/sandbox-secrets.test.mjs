@@ -24,7 +24,7 @@ const EXPECTED_SANDBOX = {
     FABRIC_JIRA_COMPONENT_ID_INSIGHTS_CHROME: reference("bot-jira-component-id-insights-chrome"),
   },
   "rbac-project-coordinator": {
-    AGENTS_CONFIG_PATH: reference("AGENTS_CONFIG_PATH"),
+    AGENTS_CONFIG_PATH: "https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml",
     FABRIC_PLANNER_DOCS_BASE_URL: reference("BOT_PLANNER_DOCS_BASE_URL"),
   },
 };
@@ -86,13 +86,10 @@ test("every reference renders from synthetic data and a missing component key fa
   );
   const withoutCatalog = new Map(synthetic);
   withoutCatalog.delete("AGENTS_CONFIG_PATH");
-  for (const name of ["rbac-config-review", "rbac-project-coordinator"]) {
-    const profile = profiles.find((item) => item.name === name);
-    await assert.rejects(
-      renderSandboxEnvironment(profile.sandboxEnv, async () => withoutCatalog),
-      (error) => error.failure === "missing-key" && error.category === "configuration",
-    );
-  }
+  await assert.rejects(
+    renderSandboxEnvironment(review.sandboxEnv, async () => withoutCatalog),
+    (error) => error.failure === "missing-key" && error.category === "configuration",
+  );
   const withoutPlannerDocs = new Map(synthetic);
   withoutPlannerDocs.delete("BOT_PLANNER_DOCS_BASE_URL");
   const coordinator = profiles.find((item) => item.name === "rbac-project-coordinator");
