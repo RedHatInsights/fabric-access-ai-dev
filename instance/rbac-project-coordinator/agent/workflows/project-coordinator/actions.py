@@ -91,7 +91,8 @@ from coordinator_agent_routes import (  # noqa: E402
     stored_agent_choices,
 )
 from coordinator_tables import (  # noqa: E402
-    bounded_table, catalog_team_step_rows, project_status_table, render_agent_catalog, table_cell, ticket_table,
+    TABLE_BODY_LIMIT, bounded_table, catalog_team_step_rows, comment_units, dependency_graph,
+    project_status_table, render_agent_catalog, table_cell, ticket_table,
 )
 
 import placement  # noqa: E402
@@ -122,7 +123,7 @@ STEP_TEAM_RE = re.compile(r"team[ \t]+([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]+(.+)", 
 STATUS_RE = re.compile(r"/coord[ \t]+status", re.IGNORECASE)
 CONTINUE_PLAN_RE = re.compile(r"/coord[ \t]+plan[ \t]+continue", re.IGNORECASE)
 ASK_RE = re.compile(r"/coord[ \t]+ask[ \t]+.+", re.IGNORECASE)
-LIST_RE = re.compile(r"/coord[ \t]+(tickets|agents)", re.IGNORECASE)
+LIST_RE = re.compile(r"/coord[ \t]+agents", re.IGNORECASE)
 COMPLETE_RE = re.compile(r"/coord[ \t]+complete(?:[ \t]+project)?", re.IGNORECASE)
 COMMAND_HELP_FOOTER = """---
 **Commands**
@@ -138,10 +139,9 @@ COMMAND_HELP_FOOTER = """---
 
 **Jira · Status and triage**
 
-- /coord status — request fresh project status. You can also ask about progress, blockers, or next steps in plain language.
+- /coord status — show project steps, Epic tickets, and their dependencies. You can also ask about progress, blockers, or next steps in plain language.
 - /coord plan continue — check project status and start eligible tickets from the approved plan when their agents have capacity.
 - /coord reset — clear saved Coordinator state for this control ticket so the next plan starts fresh.
-- /coord tickets — list direct Epic work tickets with a short description and acceptance criteria.
 - /coord ask <question> — ask about this Epic, its tickets, plan, blockers, or next steps.
 - /coord triage all or /coord triage RHCLOUD-123,RHCLOUD-456 — check existing Epic child tickets for unclear scope, acceptance criteria, ownership, or dependencies before approval.
 - /coord triage all using fullsend-triage — use Fullsend for eligible tickets when it is available in the shared catalog.
@@ -607,6 +607,9 @@ def is_plan_feedback(comment: dict) -> bool:
         return False
     body = comment_body(comment)
     first = coordinator_request_line(body)
+    # A historical ticket-list request must not invalidate a pending Jira write.
+    if re.fullmatch(r"/coord[ \t]+tickets", first, re.IGNORECASE):
+        return False
     if any(pattern.fullmatch(first) for pattern in (TRIAGE_SELECTOR_RE, LIST_RE, ASK_RE, STATUS_RE, CONTINUE_PLAN_RE, STEPS_RE)):
         return False
     return body.lstrip().casefold().startswith(COORDINATOR_ROLE_PREFIX.casefold()) or any(
@@ -1439,7 +1442,14 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
         assessment, placement_needed, plan_pending, sorted(needs_info), release_pending,
         placement_enabled=placement_enabled, draft_done=draft_done,
         triage_pending=triage_pending, release_done=release_done,
+        limit=TABLE_BODY_LIMIT if continue_plan else 9_000,
     )
+    if not continue_plan:
+        graph = dependency_graph(children, limit=9_000)
+        heading = "\n\n**Epic tickets**\n\n"
+        dependencies = "\n\n**Ticket dependencies**\n\n" + graph
+        limit = TABLE_BODY_LIMIT - comment_units(body + heading + dependencies)
+        body += heading + ticket_table(children, limit=limit) + dependencies
     if progress:
         body += "\n\n**Implementation continuation**\n\n" + "\n".join(f"- {line}" for line in progress)
     return comment_control({
@@ -1452,32 +1462,21 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
 
 
 def list_control(request: dict, config: tuple[str, str, str]) -> dict:
-    """Post a fresh ticket or agent table for a human request."""
+    """Post the current agent catalog for a human request."""
     control = checked_control(request["control_key"], config, require_parent=False)
     comment_id = str(request.get("request_comment_id") or "")
     if not re.fullmatch(r"[1-9]\d*", comment_id):
         raise ValueError("A valid request_comment_id is required")
-    command = request_comment(
-        control, comment_id, LIST_RE, requirement="an explicit /coord tickets or /coord agents request",
+    request_comment(
+        control, comment_id, LIST_RE, requirement="an explicit /coord agents request",
         single_line=True,
     )
-    selected = LIST_RE.fullmatch(coordinator_request_line(comment_body(command)))[1].lower()
-    if selected == "agents":
-        content = {"include_agent_catalog": True}
-        next_step = "Use the agent options in the published plan to see which agents can work on this Epic."
-    else:
-        parent = parent_key(control)
-        if not ISSUE_KEY_RE.fullmatch(parent):
-            raise ValueError("Control ticket needs a valid parent issue to list tickets")
-        siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
-        content = {"body": ticket_table(implementation_children(siblings, control, config[1], config[0]))}
-        next_step = "Use /coord triage all to check the tickets for missing details and unclear acceptance criteria."
     return comment_control({
         "control_key": key_of(control),
-        "action_id": f"list-{selected}-{comment_id}",
-        "comment_type": "Epic tickets" if selected == "tickets" else "Agent catalog",
-        **content,
-        "next_steps": [next_step],
+        "action_id": f"list-agents-{comment_id}",
+        "comment_type": "Agent catalog",
+        "include_agent_catalog": True,
+        "next_steps": ["Use the agent options in the published plan to see which agents can work on this Epic."],
     }, config)
 
 
