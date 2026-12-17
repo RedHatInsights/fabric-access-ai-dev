@@ -2671,6 +2671,52 @@ def test_plan_continue_checks_remaining_work_against_approved_snapshot(jira_stor
         assert "no verified coordinator approval" in history[-1]["body"]
 
 
+def test_automatic_continuation_releases_dependencies_only_after_completion(jira_store, bot_memory, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr("planner_memory_tools.persist_approved_snapshot", persist_approved_snapshot)
+    monkeypatch.setattr(actions, "require_active_task", require_active_task)
+    monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    control, first = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD, None)
+    first["fields"]["labels"] = ["repo:rbac-config"]
+    next_ticket = issue("RHCLOUD-103", labels=["repo:rbac-config"], links=[blocked_by(first["key"])])
+    store[next_ticket["key"]] = next_ticket
+    history = control["fields"]["comment"]["comments"]
+    history[:] = []
+    add_planner_comment(control, [first, next_ticket], {
+        first["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+        next_ticket["key"]: {"phase": "phase:02", "repository": "rbac-config"},
+    })
+    PLANNER_STATES[control["key"]]["validation_manifest"] = {"placement_required": True}
+    identity = {"external_key": control["key"], "source_type": "jira"}
+    task = bot_memory.memory_call("task_add", {
+        **identity, "instance_id": os.environ["BOT_INSTANCE_ID"], "status": "in_progress", "metadata": {},
+    })
+    history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all"})
+    approval = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+    assert approval["handed_off"] == [first["key"]]
+    planned = actions.fresh_assessment(control, CONFIG)[1]["planner_plan"]
+    request = {"action": "auto-continue", "control_key": control["key"],
+               "plan_comment_id": planned["comment_id"], "progress_id": "a" * 64}
+
+    first["fields"].update(status={"name": "Code Review"}, assignee={"accountId": "implementer"})
+    before_review = len(writes)
+    assert actions.dispatch(request)["started"] == []
+    assert len(writes) == before_review
+    assert task["metadata"]["auto_continue_progress"] == "a" * 64
+    assert actions.dispatch(request)["reason"] == "no_new_progress"
+
+    first["fields"]["status"] = {"name": "Release Pending"}
+    request["progress_id"] = "b" * 64
+    assert actions.dispatch(request)["started"] == [next_ticket["key"]]
+    assert CONFIG[2] in next_ticket["fields"]["labels"]
+    assert f"Sent to implementation · {next_ticket['key']}" in history[-1]["body"]
+    count = len(writes)
+    assert actions.dispatch(request)["reason"] == "no_new_progress"
+    assert len(writes) == count
+
+
 def test_placement_proceeds_with_verified_tickets_and_skips_assigned_work(jira_store, bot_memory, monkeypatch):
     store, writes = jira_store
     monkeypatch.setattr(actions.placement, "enabled", lambda: True)
