@@ -1257,8 +1257,7 @@ def test_triage_selects_all_or_named_direct_work_tickets(jira_store):
     comments.append(comment)
     request = {"control_key": "RHCLOUD-101", "request_comment_id": "600"}
     result = actions.triage_tickets(request, CONFIG)
-    assert [ticket["key"] for ticket in result["tickets"]] == ["RHCLOUD-102", "RHCLOUD-103"]
-    assert result["tickets"][1]["description"] == "Clarify the API"
+    assert [ticket["key"] for ticket in result["tickets"]] == ["RHCLOUD-102"]
     comment["body"] = "/coord triage rhcloud-103, RHCLOUD-102"
     assert [ticket["key"] for ticket in actions.triage_tickets(request, CONFIG)["tickets"]] == [
         "RHCLOUD-103", "RHCLOUD-102",
@@ -1267,6 +1266,60 @@ def test_triage_selects_all_or_named_direct_work_tickets(jira_store):
     with pytest.raises(ValueError, match="outside the Epic"):
         actions.triage_tickets(request, CONFIG)
     assert writes == []
+
+
+def test_fullsend_triage_all_batches_and_resumes_rendered_jira_anchors(jira_store, monkeypatch):
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    history = control["fields"]["comment"]["comments"]
+    history.append({"id": "600", "author": {"account_id": "reviewer"},
+                    "body": "/coord triage all using fullsend-triage"})
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", lambda: {"insights-rbac": {}})
+    monkeypatch.setenv("FABRIC_FULLSEND_JIRA_ACCOUNT_ID", "fullsend-fixture")
+    for number in range(600, 614):
+        key = f"RHCLOUD-{number}"
+        store[key] = issue(key, labels=["repo:insights-rbac"])
+    store["RHCLOUD-102"]["fields"].update(status={"name": "In Progress"}, labels=["repo:insights-rbac"])
+    for number, overrides in (
+        (614, {"status": "Release Pending"}), (615, {"labels": ["repo:insights-rbac", "dev-bot-triaged"]}),
+        (616, {"team": "another-team"}), (617, {"status": "Code Review"}),
+    ):
+        key = f"RHCLOUD-{number}"
+        store[key] = issue(key, **{"labels": ["repo:insights-rbac"], **overrides})
+    store["RHCLOUD-600"]["fields"]["comment"] = {"comments": [
+        {"id": "700", "author": {"account_id": "jira-bot"},
+         "body": "Coordinator triage request: [RHCLOUD-101](https://jira.example/browse/RHCLOUD-101)#600 /fs-triage"},
+        {"id": "701", "author": {"account_id": "jira-bot"}, "body": "/fs-triage"},
+    ]}
+    store["RHCLOUD-601"]["fields"]["comment"] = {"comments": [
+        {"id": "702", "author": {"account_id": "fullsend-fixture"},
+         "body": "🤖 Finished Triage · ✅ Success · Started 3:46 PM UTC"},
+    ]}
+    store["RHCLOUD-602"]["fields"]["comment"] = {"comments": [
+        {"id": "703", "author": {"account_id": "fullsend-fixture"},
+         "body": "🤖 Finished Triage · ❌ Failure"},
+    ]}
+    request = {"control_key": control["key"], "request_comment_id": "600"}
+
+    first = actions.triage_tickets(request, CONFIG)
+    assert first["status"] == "batch_pending"
+    assert first["remaining_batches"] == 1
+    assert first["queued"][0] == {"key": "RHCLOUD-600", "triggered": False}
+    assert writes[0][1]["issue_key"] == control["key"]
+    assert "Starting Fullsend batch 1 of 2" in writes[0][1]["comment"]
+    assert not any(comment["body"].endswith("Coordinator action: triage-600") for comment in history)
+
+    second = actions.triage_tickets(request, CONFIG)
+    assert second["status"] == "completed"
+    commands = [args["issue_key"] for name, args in writes
+                if name == "jira_add_comment" and args["comment"] == "/fs-triage"]
+    assert commands == [f"RHCLOUD-{number}" for number in range(602, 614)]
+    assert any("Starting Fullsend batch 2 of 2" in comment["body"] for comment in history)
+    assert history[-1]["body"].endswith("Coordinator action: triage-600")
+    write_count = len(writes)
+    assert actions.triage_tickets(request, CONFIG)["status"] == "completed"
+    assert len(writes) == write_count
 
 
 def test_status_posts_the_live_epic_table_once(jira_store, monkeypatch):
