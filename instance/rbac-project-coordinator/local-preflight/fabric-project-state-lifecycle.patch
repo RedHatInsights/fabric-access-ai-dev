@@ -20,9 +20,9 @@ index 82b93df..6f0339d 100644
 -          continue;
 +        // Jira search can return stale candidates. Verify the control label again.
 +        if (!labels(control).includes(controlLabel)) continue;
-+        const controlStatus = statusName(control);
-+        const closed = CLOSED_CONTROL_STATUSES.has(controlStatus.toLowerCase());
-+        if (!closed && COMPLETE.has(controlStatus.toLowerCase())) continue;
++        const controlStatus = statusName(control).trim().toLowerCase();
++        const closed = CLOSED_CONTROL_STATUSES.has(controlStatus);
++        if (!closed && COMPLETE.has(controlStatus)) continue;
          operation = `read coordinator task for ${controlKey}`;
          const task = await ctx.memory.getTaskByKey(controlKey, {
            scopeByInstance: true,
@@ -33,133 +33,13 @@ index 82b93df..6f0339d 100644
 -        if (task?.status === "archived" || isPausedTask(task)) continue;
 +        if (task?.status === "archived") continue;
 +        if (closed) {
-+          if (task) {
-+            operation = `archive closed coordinator task for ${controlKey}`;
-+            await ctx.memory.archiveClosedJiraTask(controlKey, controlStatus);
-+          }
-+          continue;
++          if (!task) continue;
++          return {
++            status: "start",
++            content: JSON.stringify({ archive_closed: { control_key: controlKey } }),
++          };
 +        }
 +        if (isPausedTask(task)) continue;
          if (!botId) {
            operation = "verify Jira bot account";
            botId = await reads.botAccountId();
-diff --git a/packages/preflights/src/shared/memory-server.ts b/packages/preflights/src/shared/memory-server.ts
-index 6b86d34..aebdd31 100644
---- a/packages/preflights/src/shared/memory-server.ts
-+++ b/packages/preflights/src/shared/memory-server.ts
-@@ -202,6 +202,7 @@ export interface MemoryServerClient {
-   listMemories(tag: string, limit?: number): Promise<readonly MemoryRecord[]>;
-   deleteMemory(id: string | number): Promise<void>;
-   archiveTask(externalKey: string): Promise<void>;
-+  archiveClosedJiraTask(externalKey: string, status: string): Promise<void>;
- }
-
- export interface MemoryRecord {
-@@ -646,12 +647,9 @@ export function createMemoryServerClient(config: MemoryServerClientConfig): Memo
-     ]);
-   }
-
--  async function readTaskDocument(
--    externalKey: string,
--    name: string,
--    options: TaskKeyLookupOptions | undefined,
--  ): Promise<MemoryTaskDocument | undefined> {
--    const sourceType = options?.sourceType ?? "jira";
-+  async function withMemoryMcp<T>(
-+    run: (callTool: (tool: string, args: Record<string, unknown>) => Promise<unknown>) => Promise<T>,
-+  ): Promise<T> {
-     const endpoint = `${normalizeMemoryBaseUrl(config.baseUrl).replace(/\/+$/, "")}/mcp`;
-     const fetchImpl: FetchLike = config.fetch ?? fetch;
-     const timeoutMs = config.timeoutMs ?? 10_000;
-@@ -771,6 +769,34 @@ export function createMemoryServerClient(config: MemoryServerClientConfig): Memo
-         throw new Error("Bot Memory MCP initialize result has an unsupported protocolVersion");
-       protocolVersion = version;
-       await request({ jsonrpc: "2.0", method: "notifications/initialized" }, true);
-+      return await run(callTool);
-+    } finally {
-+      if (sessionId && protocolVersion) {
-+        try {
-+          await fetchImpl(endpoint, {
-+            method: "DELETE",
-+            headers: {
-+              ...baseHeaders,
-+              "mcp-session-id": sessionId,
-+              "mcp-protocol-version": protocolVersion,
-+            },
-+            signal: AbortSignal.timeout(Math.min(timeoutMs, 2_000)),
-+            redirect: "error",
-+          });
-+        } catch {
-+          // Session expiry is server-managed.
-+        }
-+      }
-+    }
-+  }
-+
-+  async function readTaskDocument(
-+    externalKey: string,
-+    name: string,
-+    options: TaskKeyLookupOptions | undefined,
-+  ): Promise<MemoryTaskDocument | undefined> {
-+    const sourceType = options?.sourceType ?? "jira";
-+    return withMemoryMcp(async (callTool) => {
-       const listed = await callTool("task_document_list", {
-         external_key: externalKey,
-         source_type: sourceType,
-@@ -796,24 +822,7 @@ export function createMemoryServerClient(config: MemoryServerClientConfig): Memo
-         throw new Error("Bot Memory returned an invalid task document");
-       }
-       return result as unknown as MemoryTaskDocument;
--    } finally {
--      if (sessionId && protocolVersion) {
--        try {
--          await fetchImpl(endpoint, {
--            method: "DELETE",
--            headers: {
--              ...baseHeaders,
--              "mcp-session-id": sessionId,
--              "mcp-protocol-version": protocolVersion,
--            },
--            signal: AbortSignal.timeout(Math.min(timeoutMs, 2_000)),
--            redirect: "error",
--          });
--        } catch {
--          // Session expiry is server-managed; close failure does not hide the read result.
--        }
--      }
--    }
-+    });
-   }
-
-   return {
-@@ -863,6 +872,30 @@ export function createMemoryServerClient(config: MemoryServerClientConfig): Memo
-         throw authReject(error);
-       }
-     },
-+    async archiveClosedJiraTask(externalKey, status) {
-+      const identity = { external_key: externalKey, source_type: "jira" };
-+      await withMemoryMcp(async (callTool) => {
-+        const staged = await callTool("task_outcome_report", {
-+          ...identity,
-+          artifacts: [],
-+          evidence: [{
-+            source: "jira",
-+            reference: externalKey,
-+            resolution: "unknown",
-+            disposition: status,
-+            reason: `Jira control ticket is ${status}.`,
-+          }],
-+          notes: "Coordinator monitoring ended when the Jira control ticket closed.",
-+          workflow: "project-coordinator",
-+          reported_by: "workflow",
-+        });
-+        if (!isRecord(staged) || staged.external_key !== externalKey || !isRecord(staged.outcome))
-+          throw new Error("Bot Memory did not confirm the closed control's outcome report");
-+        const archived = await callTool("task_remove", identity);
-+        if (!isRecord(archived) || archived.external_key !== externalKey || archived.status !== "archived")
-+          throw new Error("Bot Memory did not confirm the closed control's archive");
-+      });
-+    },
-     async archiveTask(externalKey) {
-       try {
-         await http.delete<unknown>(`/api/tasks/${encodeURIComponent(externalKey)}`);

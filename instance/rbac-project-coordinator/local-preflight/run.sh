@@ -147,6 +147,9 @@ if ! grep -Fq 'const deferredPlacement = new Set(planner_plan.deferred_placement
     apply_rehor_patch "$runner_dir/fabric-project-state-active-tickets.patch"
     apply_rehor_patch "$runner_dir/fabric-project-state-partial-placement.patch"
 fi
+if grep -Fq 'await ctx.memory.archiveClosedJiraTask(' "$state_preflight"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-archive-routing.patch"
+fi
 
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"
