@@ -1,4 +1,4 @@
-FROM docker.io/library/node:22-bookworm-slim AS base
+FROM docker.io/library/node:26-bookworm-slim AS base
 
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -36,7 +36,7 @@ ENV STATIC_DIR=/app/static
 USER node
 CMD ["node", "packages/memory-server/dist/main.js"]
 
-FROM docker.io/library/node:22-bookworm-slim AS dashboard
+FROM docker.io/library/node:26-bookworm-slim AS dashboard
 
 WORKDIR /app/dashboard
 COPY dashboard/package.json dashboard/package-lock.json ./

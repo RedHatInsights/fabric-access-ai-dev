@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from impact_analysis import changed_lines
+from merge_review_results import merge_results
 from public_comment_safety import ensure_public_content
 
 
@@ -378,7 +379,9 @@ def validate_findings(data: object, manifest: dict, impact: dict) -> list[dict]:
     return validated
 
 
-def expected_feedback_comments(manifest: dict, ledger: list[dict]) -> dict[str, dict]:
+def expected_feedback_comments(manifest: dict, ledger: list[dict],
+                               reconsider_keys: set[str] | None = None) -> dict[str, dict]:
+    reconsider_keys = reconsider_keys or set()
     comments = manifest.get("participant_comments", [])
     if not isinstance(comments, list):
         raise EvidenceError("manifest.participant_comments must be an array")
@@ -394,8 +397,33 @@ def expected_feedback_comments(manifest: dict, ledger: list[dict]) -> dict[str, 
              if isinstance(entry, dict) and isinstance(entry.get("source_comment_key"), str)}
     return {
         key: comment for key, comment in by_key.items()
-        if key not in prior or prior[key].get("source_comment_updated_at") != comment.get("updated_at")
+        if (key not in prior or prior[key].get("source_comment_updated_at") != comment.get("updated_at")
+            or (key in reconsider_keys and prior[key].get("status") == "informational"
+                and not prior[key].get("human_decision")))
     }
+
+
+def validate_review_coverage(manifest: dict, results: object, ledger: list[dict]) -> None:
+    """Require every suppressed duplicate to remain visible as an open comment."""
+    plan = manifest.get("review_plan")
+    if not isinstance(plan, dict) or not isinstance(plan.get("passes"), list) or not plan["passes"]:
+        raise EvidenceError("A full review needs a non-empty review plan")
+    merged = merge_results(plan, results)
+    if not merged["completed_dimensions"]:
+        raise EvidenceError("No review dimension completed")
+    if merged["failed_dimensions"]:
+        raise EvidenceError("Cannot publish a review with failed dimensions: "
+                            + ", ".join(merged["failed_dimensions"]))
+    comments = {item["comment_key"]: item for item in manifest.get("participant_comments", [])}
+    for key in merged["duplicate_comment_keys"]:
+        comment = comments.get(key)
+        if comment is None or not isinstance(comment.get("updated_at"), str) or not any(
+            entry.get("source_comment_key") == key
+            and entry.get("source_comment_updated_at") == comment.get("updated_at")
+            and entry.get("status") == "open"
+            for entry in ledger
+        ):
+            raise EvidenceError(f"Suppressed duplicate {key} must be tracked as an open comment")
 
 
 def human_decision_target(comment: dict, manifest: dict, ledger: list[dict]) -> dict | None:
@@ -430,11 +458,12 @@ def human_decision_target(comment: dict, manifest: dict, ledger: list[dict]) -> 
     return None
 
 
-def validate_participant_feedback(data: object, manifest: dict, ledger: list[dict]) -> list[dict]:
-    """Require an explicit disposition for each new or edited participant comment."""
+def validate_participant_feedback(data: object, manifest: dict, ledger: list[dict],
+                                  reconsider_keys: set[str] | None = None) -> list[dict]:
+    """Require a disposition for each new, edited, or reconsidered comment."""
     if not isinstance(data, dict) or not isinstance(data.get("participant_feedback"), list):
         raise EvidenceError("Expected participant_feedback array")
-    expected = expected_feedback_comments(manifest, ledger)
+    expected = expected_feedback_comments(manifest, ledger, reconsider_keys)
     by_key = {}
     for item in data["participant_feedback"]:
         if not isinstance(item, dict):
@@ -1381,6 +1410,8 @@ def main() -> None:
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--findings", type=Path, help="Proposed finding JSON for a full review")
     parser.add_argument("--verdicts", type=Path, help="Verifier verdicts for proposed findings")
+    parser.add_argument("--dimension-results", type=Path,
+                        help="Raw dimension results for duplicate and coverage validation")
     parser.add_argument("--ledger", type=Path, help="Path to the previous cycle's ledger.json, if any")
     parser.add_argument("--verifications", type=Path, help="Proposed re-checks of open ledger entries")
     parser.add_argument("--verification-verdicts", type=Path, help="review-verifier's verdicts for 'addressed' re-checks")
@@ -1480,6 +1511,13 @@ def main() -> None:
         else:
             if args.verification_command_id:
                 raise EvidenceError("--verification-command-id requires --verification-only")
+            dimension_results = None
+            duplicate_keys: set[str] = set()
+            if "review_plan" in manifest:
+                if args.dimension_results is None:
+                    raise EvidenceError("Full reviews require --dimension-results")
+                dimension_results = json.loads(args.dimension_results.read_text())
+                duplicate_keys = set(merge_results(manifest["review_plan"], dimension_results)["duplicate_comment_keys"])
             findings_data = json.loads(args.findings.read_text())
             summary = validate_pr_summary(findings_data, manifest)
             findings = validate_findings(findings_data, manifest, impact)
@@ -1501,9 +1539,11 @@ def main() -> None:
                     ledger, accepted, resolved, manifest["pr"]["head_sha"], rejected
                 )
                 update_count = args.update_count + 1
-            feedback = validate_participant_feedback(findings_data, manifest, ledger)
+            feedback = validate_participant_feedback(findings_data, manifest, ledger, duplicate_keys)
             feedback = classify_participant_feedback(feedback, verdict_data)
             new_ledger = merge_participant_feedback(new_ledger, feedback, manifest)
+            if dimension_results is not None:
+                validate_review_coverage(manifest, dimension_results, new_ledger)
         format_name = "standard" if args.verification_only else manifest.get("format", "standard")
         if format_name == "custom":
             if not args.skill_results:
