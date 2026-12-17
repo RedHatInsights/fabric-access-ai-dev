@@ -95,7 +95,12 @@ from coordinator_tables import (  # noqa: E402
 )
 
 import placement  # noqa: E402
-from planner_memory_tools import InactiveCoordinatorTask, require_active_task, resolve_memory_tools  # noqa: E402
+from planner_memory_tools import (  # noqa: E402
+    InactiveCoordinatorTask,
+    read_coordinator_task,
+    require_active_task,
+    resolve_memory_tools,
+)
 
 STATES = COORD_STATES
 IMPLEMENTATION_HANDOFF_STATE = Path("data/coordinator-handoffs")
@@ -2623,16 +2628,84 @@ def report_events(request: dict, config: tuple[str, str, str]) -> dict:
     return {"control_key": key_of(control), "notices": notices, "notice_count": len(notices)}
 
 
+def archive_closed_control(control_key: str) -> dict:
+    team = bot_team_config("rbac-project-coordinator")
+    if control_key.split("-", 1)[0] != team["jira-project"]:
+        raise ValueError("Control ticket project differs from the bot catalog")
+    control = jira_call("jira_get_issue", {
+        "issue_key": control_key, "fields": "status,labels,resolutiondate", "comment_limit": 0,
+    })
+    if (
+        not isinstance(control, dict) or control.get("isError") or control.get("success") is False
+        or key_of(control) != control_key
+    ):
+        raise RuntimeError("Could not verify the Jira control ticket before archiving")
+    status = status_name(control).strip()
+    result = {"control_key": control_key, "status": "archived"}
+    if coordinator_trigger_label() not in labels(control) or status.casefold() not in {"done", "closed", "resolved"}:
+        return {**result, "status": "skipped", "reason": "control_not_closed"}
+
+    identity = {"external_key": control_key, "source_type": "jira"}
+    closure = {"status": status, "resolved_at": value(control, "resolutiondate")}
+    memory, cleanup = resolve_memory_tools()
+    try:
+        task = read_coordinator_task(control_key, memory)
+        if task is None or task.get("status") == "archived":
+            return {**result, "status": "skipped", "reason": "inactive_task"}
+        if (task.get("metadata") or {}).get("coordinator_archive") == closure:
+            # Retry an interrupted archive using an outcome already staged for this closure.
+            archived = memory("task_remove", identity)
+            if (
+                isinstance(archived, dict) and archived.get("external_key") == control_key
+                and archived.get("status") == "archived"
+            ):
+                return result
+        else:
+            marked = memory("task_update", {**identity, "metadata": {"coordinator_archive": closure}})
+            if not isinstance(marked, dict) or (marked.get("metadata") or {}).get("coordinator_archive") != closure:
+                raise RuntimeError("Bot Memory did not confirm the archive attempt")
+        outcome = memory("task_outcome_report", {
+            **identity,
+            "artifacts": [],
+            "evidence": [{
+                "source": "jira",
+                "reference": control_key,
+                "resolution": "unknown",
+                "disposition": status,
+                "reason": f"Jira control ticket is {status}.",
+            }],
+            "notes": "Coordinator monitoring ended when the Jira control ticket closed.",
+            "workflow": "project-coordinator",
+            "reported_by": "workflow",
+        })
+        if (
+            not isinstance(outcome, dict) or outcome.get("external_key") != control_key
+            or not isinstance(outcome.get("outcome"), dict)
+        ):
+            raise RuntimeError("Bot Memory did not confirm the closed control's outcome report")
+        archived = memory("task_remove", identity)
+        if (
+            not isinstance(archived, dict) or archived.get("external_key") != control_key
+            or archived.get("status") != "archived"
+        ):
+            raise RuntimeError("Bot Memory did not confirm the closed control's archive")
+        return result
+    finally:
+        cleanup()
+
+
 def dispatch(request: dict) -> dict:
     control_key = request.get("control_key")
     if not isinstance(control_key, str) or not ISSUE_KEY_RE.fullmatch(control_key):
         raise ValueError("Invalid control issue key")
+    action = request.get("action")
+    if action == "archive-closed":
+        return archive_closed_control(control_key)
     try:
         task = require_active_task(control_key)
     except InactiveCoordinatorTask:
         return {"status": "skipped", "control_key": control_key, "reason": "inactive_task"}
     config = require_config()
-    action = request.get("action")
     if action == "reset":
         return reset_control(request, config, has_task=task is not None)
     if action == "placement":
@@ -2777,7 +2850,8 @@ def main() -> None:
     except Exception as error:
         action = request.get("action")
         operation = action if isinstance(action, str) and re.fullmatch(r"[a-z-]{1,32}", action) else "coordinator action"
-        report_coordinator_failure(request.get("control_key"), operation, error)
+        if operation != "archive-closed":
+            report_coordinator_failure(request.get("control_key"), operation, error)
         raise
     print(json.dumps(result))
 

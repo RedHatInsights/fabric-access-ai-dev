@@ -88,7 +88,10 @@ PATCH
 apply_rehor_patch() {
     local patch_file="$1"
     if ! patch -s -f -C -R -F 0 -d "$build_dir" -p1 < "$patch_file" >/dev/null 2>&1; then
-        patch -s -f -F 0 -d "$build_dir" -p1 < "$patch_file" >&2
+        if ! patch -s -f -F 0 -d "$build_dir" -p1 < "$patch_file" >&2; then
+            printf 'Could not apply %s to Rehor checkout %s.\n' "${patch_file##*/}" "$rehor_checkout" >&2
+            return 1
+        fi
     fi
 }
 state_preflight="$build_dir/packages/preflights/src/preflights/fabric-project-state/index.ts"
@@ -140,7 +143,16 @@ if ! grep -Fq 'const allowedBlockers = new Set([...sourceBlockers, ...plannedDep
     "$build_dir/packages/preflights/src/preflights/fabric-project-state/planner.ts"; then
     apply_rehor_patch "$runner_dir/fabric-project-state-open-tickets.patch"
 fi
-apply_rehor_patch "$runner_dir/fabric-project-state-active-tickets.patch"
+if ! grep -Fq 'const deferredPlacement = new Set(planner_plan.deferred_placement_keys);' "$state_preflight"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-active-tickets.patch"
+    apply_rehor_patch "$runner_dir/fabric-project-state-partial-placement.patch"
+fi
+if grep -Fq 'await ctx.memory.archiveClosedJiraTask(' "$state_preflight"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-archive-routing.patch"
+fi
+if ! grep -Fq 'const splitRecommendations =' "$build_dir/packages/preflights/src/preflights/fabric-project-state/planner.ts"; then
+    apply_rehor_patch "$runner_dir/fabric-project-state-placement-evidence.patch"
+fi
 
 sdk_dir="$rehor_checkout/packages/openshell-sdk"
 mkdir -p "$build_dir/packages/openshell-sdk"
