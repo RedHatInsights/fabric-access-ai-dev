@@ -99,7 +99,6 @@ from coordinator_tables import (  # noqa: E402
 import placement  # noqa: E402
 from planner_memory_tools import (  # noqa: E402
     InactiveCoordinatorTask,
-    persist_approved_snapshot,
     read_coordinator_task,
     require_active_task,
     resolve_memory_tools,
@@ -1786,6 +1785,8 @@ def published_plan_revision(control: dict, approval_comment_id: str) -> dict | N
 
 def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     """Apply the approved setup and hand off eligible tickets in its first phase."""
+    from planner_memory_tools import persist_approved_snapshot
+
     control = checked_control(request["control_key"], config)
     control_label, team_field_id, implementation_label = config
     comment_id = str(request.get("request_comment_id") or "")

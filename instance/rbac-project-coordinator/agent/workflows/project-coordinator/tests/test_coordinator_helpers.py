@@ -19,6 +19,7 @@ sys.modules.setdefault("jira_mcp", jira_stub)
 
 import actions  # noqa: E402
 import coordinator_helpers as coordinator  # noqa: E402
+from planner_memory_tools import persist_approved_snapshot, require_active_task  # noqa: E402
 
 TEAM_FIELD = "customfield_10001"
 TEAM_ID = "b3a2bba6-3493-446f-aa14-a58d8b2334b8"
@@ -235,7 +236,7 @@ def test_search_walks_cloud_cursor_and_server_offset(monkeypatch):
 def jira_store(monkeypatch, tmp_path):
     monkeypatch.setattr(actions, "IMPLEMENTATION_HANDOFF_STATE", tmp_path / "handoffs")
     monkeypatch.setattr(actions, "require_active_task", lambda _key: None)
-    monkeypatch.setattr(actions, "persist_approved_snapshot", lambda *_args: None)
+    monkeypatch.setattr("planner_memory_tools.persist_approved_snapshot", lambda *_args: None)
     PLANNER_STATES.clear()
     planner_dir = Path(__file__).resolve().parents[1].parent / "project-planner"
     if str(planner_dir) not in sys.path:
@@ -2493,10 +2494,8 @@ def test_placement_uses_only_the_selected_control_team(jira_store, bot_memory, m
 
 @pytest.mark.parametrize("change", ["completed_progress", "open_title", "open_label", "completed_label", "unverified_baseline", "legacy_baseline"])
 def test_plan_continue_checks_remaining_work_against_approved_snapshot(jira_store, bot_memory, monkeypatch, change):
-    from planner_memory_tools import persist_approved_snapshot, require_active_task
-
     store, writes = jira_store
-    monkeypatch.setattr(actions, "persist_approved_snapshot", persist_approved_snapshot)
+    monkeypatch.setattr("planner_memory_tools.persist_approved_snapshot", persist_approved_snapshot)
     monkeypatch.setattr(actions, "require_active_task", require_active_task)
     monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     control, first = store["RHCLOUD-101"], store["RHCLOUD-102"]
