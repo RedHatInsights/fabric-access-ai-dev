@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -7,6 +8,7 @@ const jiraAuth = Buffer.from(`${process.env.JIRA_USERNAME}:${process.env.JIRA_AP
 const jira = { base: process.env.JIRA_URL, authorization: `Basic ${jiraAuth}` };
 const github = { base: process.env.GITHUB_API_URL, authorization: `Bearer ${process.env.GH_TOKEN}` };
 const memory = { base: "http://memory-server:8080" };
+const catalogRoute = "/gitlab/api/v4/projects/project-kessel%2Fddr-context/repository/files/dev-bots%2Fshared-agents.yaml";
 
 const routes = [
   { method: "POST", path: /^\/jira\/rest\/api\/3\/search\/jql$/, prefix: "/jira", upstream: jira },
@@ -33,6 +35,13 @@ createServer(async (request, response) => {
   response.once("close", () => controller.abort());
   try {
     const { pathname, search } = new URL(request.url, "http://services-gateway");
+    if (request.method === "GET" && pathname === catalogRoute && search === "?ref=main") {
+      const catalog = await readFile("/local/shared-agents.yaml");
+      response.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({ encoding: "base64", content: catalog.toString("base64") }),
+      );
+      return;
+    }
     const route = routes.find(({ method, path }) => method === request.method && path.test(pathname));
     if (!route) {
       response.writeHead(404).end();

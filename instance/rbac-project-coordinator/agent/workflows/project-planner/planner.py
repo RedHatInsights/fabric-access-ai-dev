@@ -506,7 +506,11 @@ def current_request(
         ticket_snapshot_hash = ticket_plan_digest(ticket_snapshot)
     if previous_review and previous_review.get("ticket_snapshot_hash") != ticket_snapshot_hash:
         previous_review = None
-    repo_catalog = json.loads((REVIEW_AGENT / "project-repos.json").read_text(encoding="utf-8"))
+    project_repos = load_project_repos()
+    repo_catalog = {
+        **json.loads((REVIEW_AGENT / "project-repos.json").read_text(encoding="utf-8")),
+        **project_repos,
+    }
     context = yaml.safe_load((REVIEW_AGENT / "review-context.yaml").read_text(encoding="utf-8"))
     profiles = context.get("repositories") if isinstance(context, dict) else None
     if not isinstance(profiles, dict):
@@ -535,12 +539,12 @@ def current_request(
     scope_team = control_context.get("team_id")
     if placement.enabled():
         for (owner_id, repo), name in placement.catalog_pairs(
-            catalog, load_project_repos(), team_field_id, team["jira-project"],
+            catalog, project_repos, team_field_id, team["jira-project"],
         ).items():
             if not scope_team or owner_id == scope_team:
                 placement_teams.setdefault(repo, {})[owner_id] = name
     agent_name = next(name for name, agent in catalog["agents"].items() if agent == implementation)
-    native_repositories = set(load_project_repos()) & coordinator_repositories() & {
+    native_repositories = set(project_repos) & coordinator_repositories() & {
         repo["name"] for repo in implementation["repositories"]
     }
     child_teams = {ticket["team_id"] for ticket in implementation_tickets if ticket.get("team_id")}
@@ -562,7 +566,7 @@ def current_request(
     }
     for name, route in delegated.items():
         agent = catalog["agents"][route["agent"]]
-        agent_routes[name] = {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]}
+        agent_routes.setdefault(name, {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]})
     available_repositories = native_repositories | delegated.keys()
     available_repositories.update(placement_teams.keys() & repo_catalog.keys())
     if placement.enabled():

@@ -29,6 +29,11 @@ services:
       JIRA_API_TOKEN: ${JIRA_API_TOKEN:?locauthn must supply tokens:JIRA_API_TOKEN_REHOR}
       GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
       GH_TOKEN: ${GH_TOKEN:?locauthn must supply tokens:GITHUB_TOKEN_REHOR}
+    volumes:
+      - type: bind
+        source: ${REHOR_LOCAL_CATALOG_FILE:?Run ./run.sh to fetch the shared agent catalog}
+        target: /local/shared-agents.yaml
+        read_only: true
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r => process.exit(r.ok ? 0 : 1))"]
       interval: 2s

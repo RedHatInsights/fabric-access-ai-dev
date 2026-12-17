@@ -15,7 +15,7 @@ If the machine is stopped, run `podman machine start`. Make sure `openssl` and `
 ./instance/rbac-project-coordinator/local-preflight/run.sh
 ```
 
-Dispatcher mode uses `python3` and your Mac's GitLab SSH credentials to fetch `dev-bots/shared-agents.yaml` from `main` at startup. Each coordinator run gets a copy inside its OpenCode workspace. Set `AGENTS_CONFIG_PATH` in your shell to use a different GitLab file URL. [Shared agent catalog](https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml)
+Both modes use `python3` and your Mac's GitLab SSH credentials to fetch `dev-bots/shared-agents.yaml` from `main` at startup. Preflight reads the same catalog copy as the Coordinator. It supplies repository upstreams and Jira implementation routes. Set `AGENTS_CONFIG_PATH` in your shell to use a different GitLab file URL. [Shared agent catalog](https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml)
 
 The runner builds the Rehor dispatcher, coordinator, runtime proxy, and Bot Memory from `~/Projects/rehor` by default. Set `REHOR_CHECKOUT` to use a different checkout. The dispatcher reads the live coordinator profile from `rbac-ai-dev`. It checks immediately and every 30 seconds. It runs preflight only when the coordinator service confirms it is idle and launches one coordinator run on `start`. The dispatcher skips preflight while a run is active, including after a dispatcher restart, or while the service status is unavailable. Local scans run outside the profile's deployed schedule. Press Ctrl+C to stop the stack.
 

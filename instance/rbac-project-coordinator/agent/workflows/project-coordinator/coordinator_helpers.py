@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from jira_mcp import jira_call
-from fabric_agent_catalog import CatalogError, load_catalog
+from fabric_agent_catalog import CatalogError, DEFAULT_IMPLEMENTATION_AGENT, load_catalog
 
 
 def load_bot_catalog() -> dict:
@@ -26,14 +26,18 @@ def load_bot_catalog() -> dict:
 
 
 def load_project_repos() -> dict:
-    """Load the coordinator's configured repository allowlist."""
-    path = Path(__file__).resolve().parents[2] / "project-repos.json"
-    try:
-        repositories = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError(f"Repository allowlist is unavailable or invalid: {path}") from error
-    if not isinstance(repositories, dict):
-        raise ValueError(f"Repository allowlist must be a mapping: {path}")
+    """Load repository definitions from the shared agent catalog."""
+    repositories = load_bot_catalog().get("repositories")
+    if not isinstance(repositories, dict) or not repositories:
+        raise ValueError("Shared agent catalog must define its repository URLs")
+    for name, entry in repositories.items():
+        upstream = entry.get("upstream") if isinstance(entry, dict) else None
+        if (
+            not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
+            or not isinstance(upstream, str)
+            or not re.fullmatch(r"https://(?:github\.com|gitlab(?:\.cee\.redhat)?\.com)(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*){2,}", upstream)
+        ):
+            raise ValueError("Shared agent catalog contains an invalid repository name or upstream")
     return repositories
 
 
@@ -324,19 +328,38 @@ def is_plan_repo_label(label: str) -> bool:
 
 
 def delegated_implementations() -> dict[str, dict]:
-    """Read the repositories explicitly delegated to another team's agent."""
-    routes = {}
-    for repository, entry in load_project_repos().items():
-        route = entry.get("delegated_implementation") if isinstance(entry, dict) else None
-        if route is None:
+    """Derive repository-specific Jira agents from the shared catalog."""
+    catalog = load_bot_catalog()
+    repositories = load_project_repos()
+    teams = catalog.get("teams", {})
+    candidates = defaultdict(list)
+    for name, agent in catalog.get("agents", {}).items():
+        if name == DEFAULT_IMPLEMENTATION_AGENT or agent.get("role") != "implementation":
             continue
-        if not isinstance(route, dict) or any(
-            not isinstance(route.get(field), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", route[field])
-            for field in ("agent", "team_id", "label")
+        trigger = agent.get("trigger", {})
+        jira = trigger.get("jira", {})
+        trigger_labels = jira.get("labels", [])
+        if (
+            "comment" in jira or trigger.get("use_repository_label") is not True
+            or not isinstance(trigger_labels, list) or len(trigger_labels) != 1
+            or not isinstance(trigger_labels[0], str) or not JQL_VALUE_RE.fullmatch(trigger_labels[0])
         ):
-            raise ValueError(f"Invalid delegated implementation route for {repository}")
-        routes[repository] = route
-    return routes
+            continue
+        for team_ref in agent.get("teams", []):
+            team = teams.get(team_ref, {})
+            owner = team.get("jira_team_id")
+            if not isinstance(owner, str) or not JQL_VALUE_RE.fullmatch(owner):
+                continue
+            team_repos = {repo["name"] for repo in team.get("repositories", [])}
+            for target in agent.get("repositories", []):
+                repo = target.get("name")
+                if repo in repositories and repo in team_repos and any(
+                    f"repo:{repo}" in match.get("labels", []) for match in target.get("jira", [])
+                ):
+                    route = {"agent": name, "team_id": owner, "label": trigger_labels[0]}
+                    if route not in candidates[repo]:
+                        candidates[repo].append(route)
+    return {repo: routes[0] for repo, routes in candidates.items() if len(routes) == 1}
 
 
 def delegated_implementation(issue: dict, team_field_id: str, routes: dict[str, dict]) -> dict:

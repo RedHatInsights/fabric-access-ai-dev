@@ -403,7 +403,12 @@ def build_context(
     directory = Path(tempfile.mkdtemp(prefix=request["control_key"] + "-", dir=root)).resolve()
     project_docs, project_warnings = read_project_docs(request, directory, load_jira_document)
     repo_labels = repository_label_hints(request)
-    repos, review_docs, repo_warnings = review_sources(repo_labels, directory)
+    if request.get("placement_required"):
+        from coordinator_helpers import load_project_repos
+
+        repos, review_docs, repo_warnings = review_sources(repo_labels, directory, project_repos=load_project_repos())
+    else:
+        repos, review_docs, repo_warnings = review_sources(repo_labels, directory)
     warnings = [*request["warnings"], *project_warnings, *repo_warnings]
     parent = request.get("parent") or {}
     tickets = request.get("implementation_tickets") or []

@@ -22,8 +22,8 @@ JIRA_URL=$(locauthn --context=tokens:JIRA_URL)
 GH_TOKEN=$(locauthn --context=tokens:GITHUB_TOKEN_REHOR)
 export JIRA_USERNAME JIRA_API_TOKEN JIRA_URL GH_TOKEN
 
+AGENTS_CONFIG_PATH=${AGENTS_CONFIG_PATH:-https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml}
 if [ "$mode" = dispatch ]; then
-    AGENTS_CONFIG_PATH=${AGENTS_CONFIG_PATH:-https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml}
     OPENAI_API_KEY=$(locauthn --context=tokens:OPENAI_API_KEY)
     GITLAB_TOKEN=$(locauthn --context=tokens:GITLAB_TOKEN_DDR)
     GL_USERNAME=$(locauthn --context=tokens:GITLAB_USERNAME)
@@ -170,11 +170,10 @@ fi
 cp "$memory_schema" "$build_dir/packages/memory-server/schema.sql"
 cp "$memory_schema" "$build_dir/memory-server/bot_memory_server/schema.sql"
 
-if [ "$mode" = dispatch ]; then
-    catalog_dir=$(mktemp -d "$runner_dir/.catalog.XXXXXX")
-    export REHOR_LOCAL_CATALOG_FILE="$catalog_dir/shared-agents.yaml"
-    catalog_loader="$runner_dir/../agent/workflows/project-coordinator"
-    PYTHONPATH="$catalog_loader" python3 -B - "$AGENTS_CONFIG_PATH" "$REHOR_LOCAL_CATALOG_FILE" <<'PYTHON'
+catalog_dir=$(mktemp -d "$runner_dir/.catalog.XXXXXX")
+export REHOR_LOCAL_CATALOG_FILE="$catalog_dir/shared-agents.yaml"
+catalog_loader="$runner_dir/../agent/workflows/project-coordinator"
+PYTHONPATH="$catalog_loader" python3 -B - "$AGENTS_CONFIG_PATH" "$REHOR_LOCAL_CATALOG_FILE" <<'PYTHON'
 import sys
 from pathlib import Path
 
@@ -189,6 +188,7 @@ path = Path(sys.argv[2])
 path.write_bytes(content)
 path.chmod(0o644)
 PYTHON
+if [ "$mode" = dispatch ]; then
     mkdir -p "$build_dir/dev-bot" "$build_dir/instance/rbac-project-coordinator"
     mkdir -p "$build_dir/dashboard"
     dashboard_dir="$rehor_checkout/dashboard"

@@ -380,9 +380,11 @@ def approved_delegation(
     repository = assignment.get("repository")
     agent = assignment.get("agent")
     route = routes.get(repository, {})
+    if route.get("team_id") != team_id(child, team_field_id):
+        route = {}
     if assignment.get("lane") != "agent" or (not route and not agent):
         return {}
-    if not route or agent != route["agent"] or team_id(child, team_field_id) != route["team_id"]:
+    if not route or agent != route["agent"]:
         raise ValueError(f"Approved implementation for {repository} does not match the ticket's Jira Team and configured agent")
     return route
 
@@ -453,7 +455,7 @@ def pr_followup_label_for(repo_name: str) -> str | None:
 
 
 def github_repo(repo_config: dict) -> str:
-    """Resolve the upstream GitHub repository from project-repos.json."""
+    """Resolve the configured upstream GitHub repository."""
     url = repo_config.get("upstream") or repo_config.get("url")
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?", str(url or ""))
     if not match:
@@ -1126,7 +1128,7 @@ def label_review_prs(request: dict, config: tuple[str, str, str]) -> dict:
         try:
             repo_config = project_repos.get(repo_name)
             if not isinstance(repo_config, dict):
-                raise ValueError(f"Repository {repo_name} is missing from project-repos.json")
+                raise ValueError(f"Repository {repo_name} is missing from the shared agent catalog")
             if repo_config.get("host") == "gitlab":
                 continue
             upstream = github_repo(repo_config)
