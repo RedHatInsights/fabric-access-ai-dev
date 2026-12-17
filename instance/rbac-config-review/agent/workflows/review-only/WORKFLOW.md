@@ -600,8 +600,8 @@ This PR aligns the documented role response with the fields returned by the hand
 
 ⏳ **1**　·　👍 **0**　·　✅ **0**　·　✕ **0**
 
-⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br>
-✅ **0 · 0%**　·　⬜ **1 · 100%**
+⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **0%**　·　⬜ **100%**<br>
+✅ **0**　·　⬜ **1**
 
 <details>
 <summary>⏳ · <code>F1</code> · 🔶 · <strong>Replacement operation is missing from the response</strong> · 🤖</summary>
@@ -609,6 +609,8 @@ This PR aligns the documented role response with the fields returned by the hand
 <table>
 <tbody><tr><td width="720">
 <p>📍 <a href="https://github.com/owner/repo/blob/abc123/api.py#L42"><code>api.py:42</code></a> · 💬 <a href="https://github.com/owner/repo/pull/42#discussion_r123">Thread</a></p>
+<h3>🔎 Assessment</h3>
+<p>The documented replacement operation is absent from the response.</p>
 <p><strong>When it happens</strong><br>A client handles a denied request using the response fields.</p>
 <p><strong>Why it matters</strong><br>The client cannot identify the supported operation.</p>
 <p>🛠️ <strong>Suggested fix</strong><br>Return the replacement operation in the documented field.</p>

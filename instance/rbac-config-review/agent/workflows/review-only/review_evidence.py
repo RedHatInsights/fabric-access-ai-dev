@@ -1110,7 +1110,11 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
                 content = f"{icon} {content}"
                 break
         content = content.replace("</strong> · ", "</strong><br>", 1)
-        paragraphs.append(f"<p>{content}</p>")
+        assessment = "🔎 <strong>Review bot assessment</strong><br>"
+        if content.startswith(assessment):
+            paragraphs.append(f"<h3>🔎 Assessment</h3>\n<p>{content[len(assessment):]}</p>")
+        else:
+            paragraphs.append(f"<p>{content}</p>")
     return ["<details>", f"<summary>{summary}</summary>", "", "<table>",
             '<tbody><tr><td width="720">', *paragraphs,
             "</td></tr></tbody></table>", "", "</details>"]
@@ -1170,11 +1174,12 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
     if total:
         percent = (addressed * 100 + total // 2) // total
         filled = (addressed * 10 + total // 2) // total
-        progress_counts = f"✅ **{addressed} · {percent}%**　·　⬜ **{unaddressed} · {100 - percent}%**"
+        percentages = f"**{percent}%**　·　⬜ **{100 - percent}%**"
     else:
         filled = 0
-        progress_counts = "✅ **0 · —**　·　⬜ **0 · —**"
+        percentages = "**—**　·　⬜ **—**"
     progress = "🟩" * filled + "⬜" * (10 - filled)
+    progress_counts = f"✅ **{addressed}**　·　⬜ **{unaddressed}**"
     lines = [
         f"## Review {review_number}",
         "",
@@ -1184,7 +1189,7 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
         "",
         counts,
         "",
-        f"{progress}<br>",
+        f"{progress} {percentages}<br>",
         progress_counts,
         "",
         *review_comments(findings, manifest),

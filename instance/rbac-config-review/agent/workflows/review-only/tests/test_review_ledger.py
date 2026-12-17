@@ -107,8 +107,7 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
     body = evidence.render_status_review(manifest, [first, comment, accepted, addressed, rejected], 2)
 
     assert "⏳ **2**　·　👍 **1**　·　✅ **1**　·　✕ **1**" in body
-    assert "🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜" in body
-    assert "✅ **1 · 20%**　·　⬜ **4 · 80%**" in body
+    assert "🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ **20%**　·　⬜ **80%**<br>\n✅ **1**　·　⬜ **4**" in body
     assert "<summary>⏳ · <code>F1</code> · 🔶 ·" in body
     assert "<summary>⏳ · <code>C1</code> · <strong>" in body
     assert '<a href="https://github.com/alice"><img ' in body
@@ -120,6 +119,7 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
     assert f'/blob/{"b" * 40}/api/permissions.py#L1' in body
     assert f'/blob/{"c" * 40}/client.py#L1' in body
     assert f'<a href="https://github.com/org/rbac/blob/{"a" * 40}/api.py#L1">the code</a>' in body
+    assert "<h3>🔎 Assessment</h3>" in body
     assert "<code>&lt;unsafe&gt;</code>" in body
     assert "Human @bob explicitly accepted" in body
     assert "Human @bob explicitly rejected" in body
@@ -128,9 +128,9 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
 
 
 @pytest.mark.parametrize(("statuses", "progress"), [
-    ([], "✅ **0 · —**　·　⬜ **0 · —**"),
-    (["addressed"], "✅ **1 · 100%**　·　⬜ **0 · 0%**"),
-    (["addressed", "open", "open"], "✅ **1 · 33%**　·　⬜ **2 · 67%**"),
+    ([], "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **—**　·　⬜ **—**<br>\n✅ **0**　·　⬜ **0**"),
+    (["addressed"], "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 **100%**　·　⬜ **0%**<br>\n✅ **1**　·　⬜ **0**"),
+    (["addressed", "open", "open"], "🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ **33%**　·　⬜ **67%**<br>\n✅ **1**　·　⬜ **2**"),
 ])
 def test_progress_handles_empty_complete_and_fractional_reviews(tmp_path, statuses, progress):
     manifest = snapshot(tmp_path)
