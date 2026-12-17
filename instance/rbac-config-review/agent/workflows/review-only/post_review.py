@@ -67,14 +67,14 @@ def resolve_finding_links(body: str, links: dict[str, str]) -> str:
     body = re.sub(r"\[([^\]]+)\]\(review-comment:(F[1-9]\d*)\)", replace_finding_link, body)
 
     def replace_html_finding_link(match: re.Match[str]) -> str:
-        ident = match.group(1)
+        ident, label = match.groups()
         url = links.get(ident)
         if not url:
-            return "<span>Link unavailable</span>"
-        return f'<a href="{html_escape(url, quote=True)}">Link</a>'
+            return f"<span>{label} unavailable</span>"
+        return f'<a href="{html_escape(url, quote=True)}">{label}</a>'
 
     return re.sub(
-        r'<a href="review-comment:(F[1-9]\d*)">Link</a>',
+        r'<a href="review-comment:(F[1-9]\d*)">(Link|Thread)</a>',
         replace_html_finding_link,
         body,
     )

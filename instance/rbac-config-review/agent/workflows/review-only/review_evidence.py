@@ -819,12 +819,15 @@ def validate_risk_assessment(data: object, manifest: dict,
     return result
 
 
-STATUS_BADGES = {
-    "Pending": "805B2A",
-    "Accepted": "365C82",
-    "Addressed": "3C674E",
-    "Rejected": "844D55",
+STATUS_ICONS = {
+    "Pending": "⏳",
+    "Accepted": "👍",
+    "Addressed": "✅",
+    "Rejected": "✕",
 }
+
+SEVERITY_ICONS = {"blocking": "🔶", "suggestion": "🔹", "nit": "▫️"}
+PRIORITY_ICONS = {"0": "🟥", "1": "🔶", "2": "🔹", "3": "▫️"}
 
 
 def finding_disposition(item: dict) -> str | None:
@@ -879,17 +882,12 @@ def _source_details(item: dict, manifest: dict) -> tuple[str, str, str | None]:
     return icon, _plain_text(source, 120), avatar
 
 
-def _source_image(icon: str, avatar: str | None) -> str:
+def _source_image(icon: str, avatar: str | None, source: str) -> str:
     if avatar:
-        return (f'<img src="{html_escape(avatar, quote=True)}" width="24" height="24" '
-                f'align="absmiddle" alt=""> {icon}')
-    return icon
-
-
-def _status_badge(status: str) -> str:
-    color = STATUS_BADGES[status]
-    return (f'<img src="https://img.shields.io/badge/{status}-{color}?style=for-the-badge" '
-            f'height="22" align="absmiddle" alt="{status}">')
+        label = html_escape(source, quote=True)
+        return (f'<img src="{html_escape(avatar, quote=True)}" width="18" height="18" '
+                f'align="absmiddle" alt="{label}" title="{label}">')
+    return f'<span title="{html_escape(source, quote=True)}">{icon}</span>'
 
 
 def _comment_link(item: dict, manifest: dict) -> str:
@@ -897,11 +895,11 @@ def _comment_link(item: dict, manifest: dict) -> str:
     prefix = f"https://github.com/{repo}/pull/{number}#"
     url = item.get("source_comment_url")
     if isinstance(url, str) and url.startswith(prefix):
-        return f'<a href="{html_escape(url, quote=True)}">Link</a>'
+        return f'<a href="{html_escape(url, quote=True)}">Thread</a>'
     ident = item.get("id")
     if isinstance(ident, str) and re.fullmatch(r"F[1-9]\d*", ident):
-        return f'<a href="review-comment:{html_escape(ident, quote=True)}">Link</a>'
-    return "Link unavailable"
+        return f'<a href="review-comment:{html_escape(ident, quote=True)}">Thread</a>'
+    return "Thread unavailable"
 
 
 def _decision_details(item: dict, manifest: dict) -> list[str]:
@@ -921,12 +919,30 @@ def _decision_details(item: dict, manifest: dict) -> list[str]:
     )
     if isinstance(url, str) and url == expected_url:
         link = f' · <a href="{html_escape(url, quote=True)}">Decision comment</a>'
-    icon = _source_image("👤", _safe_avatar(decision.get("avatar_url")))
     summary = _plain_text(decision.get("summary"))
     text = f"Human @{author} explicitly {status.lower()} this suggestion."
     if summary:
         text += f" {summary}"
-    return [f"<p><strong>Human decision</strong> · {icon} {html_escape(text, quote=False)}{link}</p>"]
+    return [f"<p><strong>Human decision</strong> · {html_escape(text, quote=False)}{link}</p>"]
+
+
+def _inline_text(value: str) -> str:
+    """Render code spans and GitHub links without allowing arbitrary HTML."""
+    pattern = re.compile(r"`([^`\n]+)`|\[([^\]\n]+)\]\((https://github\.com/[^\s)]+)\)")
+    parts = []
+    position = 0
+    for match in pattern.finditer(value):
+        parts.append(html_escape(value[position:match.start()], quote=False))
+        if match.group(1) is not None:
+            parts.append(f"<code>{html_escape(match.group(1), quote=False)}</code>")
+        else:
+            parts.append(
+                f'<a href="{html_escape(match.group(3), quote=True)}">'
+                f'{html_escape(match.group(2), quote=False)}</a>'
+            )
+        position = match.end()
+    parts.append(html_escape(value[position:], quote=False))
+    return "".join(parts)
 
 
 def _evidence_links(value: object) -> str:
@@ -949,6 +965,39 @@ def _evidence_links(value: object) -> str:
     return ", ".join(links)
 
 
+def _location_link(item: dict, manifest: dict) -> str:
+    location = item.get("location")
+    if not isinstance(location, dict) or location.get("repo") != manifest["pr"]["repo"]:
+        return ""
+    path, line, sha = location.get("file"), location.get("line"), location.get("sha")
+    if sha is None and location.get("side") == "added":
+        sha = item.get("first_flagged_sha")
+    if (not isinstance(path, str) or not path or ".." in path.split("/")
+            or not isinstance(line, int) or isinstance(line, bool) or line < 1
+            or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)):
+        return ""
+    url = f'https://github.com/{manifest["pr"]["repo"]}/blob/{sha}/{quote(path, safe="/")}#L{line}'
+    label = f"{path.rsplit('/', 1)[-1]}:{line}"
+    return f'📍 <a href="{html_escape(url, quote=True)}"><code>{html_escape(label)}</code></a>'
+
+
+def _severity_icon(item: dict, manifest: dict) -> str:
+    ident = item.get("id")
+    if item.get("category") != "participant_feedback" and not (isinstance(ident, str) and ident.startswith("C")):
+        return SEVERITY_ICONS.get(item.get("severity"), "")
+    key, updated_at = item.get("source_comment_key"), item.get("source_comment_updated_at")
+    comments = manifest.get("participant_comments")
+    if not isinstance(key, str) or not isinstance(updated_at, str) or not isinstance(comments, list):
+        return ""
+    for comment in comments:
+        if (isinstance(comment, dict) and comment.get("comment_key") == key
+                and comment.get("updated_at") == updated_at
+                and isinstance(comment.get("body"), str)):
+            match = re.match(r"^\s*(?:\*\*)?\[P([0-3])\]", comment["body"], re.IGNORECASE)
+            return PRIORITY_ICONS[match.group(1)] if match else ""
+    return ""
+
+
 def _close_when(item: dict, status: str) -> str:
     if status == "Addressed":
         return ("The review bot verified the fix against pinned code. The inline thread is resolved "
@@ -957,13 +1006,12 @@ def _close_when(item: dict, status: str) -> str:
         return ("A human explicitly declined the suggestion. The bot resolves its inline review thread "
                 "after publishing this status; top-level PR comments have no thread to resolve.")
     if status == "Accepted":
-        return ("A human approved the suggestion, but it remains open. Implement the expected change "
-                "and run `/review-bot verify`; it becomes Addressed only after the verifier confirms the fix.")
+        return ("A human agreed. Implement the expected change and run `/review-bot verify`; "
+                "the finding stays open until the verifier confirms the fix.")
     expected = _plain_text(item.get("expected_result"))
     action = f"Implement the expected behavior: {expected}. " if expected else "Implement the requested change. "
-    return (action + "Then run `/review-bot verify`; the status becomes Addressed only after the verifier "
-            "confirms the fix. A human may reply directly to the original inline comment to accept it "
-            "(it stays open) or reject it (the thread is resolved).")
+    return (action + "Then run `/review-bot verify`. A human may reply directly to the original inline "
+            "comment to agree (it stays open) or decline (the thread is resolved).")
 
 
 def render_review_comment(item: dict, manifest: dict) -> list[str]:
@@ -972,15 +1020,24 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
     if status is None:
         return []
     source_icon, source, avatar = _source_details(item, manifest)
-    source_html = _source_image(source_icon, avatar)
+    source_html = _source_image(source_icon, avatar, source)
+    author = item.get("source_author")
+    if not author and not item.get("source"):
+        reviewer = manifest.get("review_bot")
+        author = reviewer.get("login") if isinstance(reviewer, dict) else None
+    if isinstance(author, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", author):
+        source_html = f'<a href="https://github.com/{author}">{source_html}</a>'
     raw_claim = item.get("claim")
     claim = _plain_text(raw_claim or "Review comment", 140)
+    severity = _severity_icon(item, manifest)
+    priority = f" · {severity}" if severity else ""
     summary = (
-        f"<code>{html_escape(ident, quote=False)}</code> · {_status_badge(status)} · "
-        f"{source_html} {html_escape(source, quote=False)} · "
-        f"<strong>{html_escape(claim, quote=False)}</strong> · {_comment_link(item, manifest)}"
+        f"<code>{html_escape(ident, quote=False)}</code> · {STATUS_ICONS[status]}{priority} · "
+        f"{source_html} · <strong>{html_escape(claim, quote=False)}</strong>"
     )
-    parts = ["<details>", f"<summary>{summary}</summary>", "<blockquote>"]
+    location = _location_link(item, manifest)
+    metadata = " · ".join(part for part in (location, f"💬 {_comment_link(item, manifest)}") if part)
+    parts = [f"<p>{metadata}</p>"]
     if not raw_claim:
         parts.append(
             "<p><strong>Details</strong> · This item predates expanded summaries. "
@@ -993,7 +1050,7 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
         if assessment:
             parts.append(
                 f"<p><strong>Review bot assessment</strong> · "
-                f"{html_escape(assessment, quote=False)}</p>"
+                f"{_inline_text(assessment)}</p>"
             )
     else:
         parts.append(
@@ -1007,7 +1064,7 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
         if assessment:
             parts.append(
                 f"<p><strong>Review bot assessment</strong> · "
-                f"{html_escape(assessment, quote=False)}</p>"
+                f"{_inline_text(assessment)}</p>"
             )
         trigger = _plain_text(item.get("trigger"))
         actual = _plain_text(item.get("actual_result"))
@@ -1036,10 +1093,40 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
         evidence_links = _evidence_links(status_evidence.get("refs"))
         if evidence_links:
             parts.append(f"<p><strong>Verified code</strong> · {evidence_links}</p>")
+    evidence_links = _evidence_links(item.get("refs"))
+    if evidence_links:
+        parts.append(f"<p><strong>Evidence</strong> · {evidence_links}</p>")
     parts.extend(_decision_details(item, manifest))
-    parts.append(f"<p><strong>Close when</strong> · {html_escape(_close_when(item, status), quote=False)}</p>")
-    parts.extend(["</blockquote>", "</details>"])
-    return parts
+    closure_label = "Fix to verify" if status in {"Pending", "Accepted"} else "Resolution"
+    parts.append(f"<p><strong>{closure_label}</strong> · {_inline_text(_close_when(item, status))}</p>")
+    paragraphs = []
+    section_icons = {
+        "Review bot assessment": "🔎", "Suggested fix": "🛠️", "Fix to verify": "🛠️", "Resolution": "🛠️",
+        "Evidence": "🔗", "Verified code": "🔗", "Fix verification": "🔎", "Human decision": "💬",
+    }
+    larger_headings = {
+        "🔎 <strong>Review bot assessment</strong><br>": "🔎 Assessment",
+        "🛠️ <strong>Suggested fix</strong><br>": "🛠️ Suggested fix",
+        "🛠️ <strong>Fix to verify</strong><br>": "🛠️ Fix to verify",
+        "🔗 <strong>Evidence</strong><br>": "🔗 Evidence",
+        "🔗 <strong>Verified code</strong><br>": "🔗 Verified code",
+    }
+    for part in parts:
+        content = part.removeprefix("<p>").removesuffix("</p>")
+        for label, icon in section_icons.items():
+            if content.startswith(f"<strong>{label}</strong>"):
+                content = f"{icon} {content}"
+                break
+        content = content.replace("</strong> · ", "</strong><br>", 1)
+        for prefix, heading in larger_headings.items():
+            if content.startswith(prefix):
+                paragraphs.append(f"<h3>{heading}</h3>\n<p>{content[len(prefix):]}</p>")
+                break
+        else:
+            paragraphs.append(f"<p>{content}</p>")
+    return ["<details>", f"<summary>{summary}</summary>", "", "<br>", "", "<table>",
+            '<tbody><tr><td width="720">', *paragraphs,
+            "</td></tr></tbody></table>", "", "</details>"]
 
 
 def review_comment_statuses(findings: list[dict]) -> list[tuple[dict, str]]:
@@ -1050,13 +1137,26 @@ def review_comment_statuses(findings: list[dict]) -> list[tuple[dict, str]]:
 
 
 def review_comments(findings: list[dict], manifest: dict) -> list[str]:
-    lines = []
-    for item, _ in review_comment_statuses(findings):
-        lines.extend(render_review_comment(item, manifest))
-        lines.append("")
-    if not lines:
+    statuses = review_comment_statuses(findings)
+    if not statuses:
         return ["No review comments."]
-    return lines[:-1]
+    visible = [item for item, status in statuses if status != "Addressed"]
+    addressed = [item for item, status in statuses if status == "Addressed"]
+    lines = []
+    for item in visible:
+        if lines:
+            lines.extend(["", "---", ""])
+        lines.extend(render_review_comment(item, manifest))
+    if addressed:
+        if lines:
+            lines.extend(["", "---", ""])
+        lines.extend(["<details>", f"<summary>✅ <strong>{len(addressed)}</strong> · Findings</summary>", ""])
+        for index, item in enumerate(addressed):
+            if index:
+                lines.extend(["", "---", ""])
+            lines.extend(render_review_comment(item, manifest))
+        lines.extend(["", "</details>"])
+    return lines
 
 
 def verification_status_line(manifest: dict, command_ids: list[int], verified_at: datetime) -> str:
@@ -1085,28 +1185,53 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
     """Render expandable review comments, retaining hidden resume markers."""
     pr = manifest["pr"]
     summary = summary or validate_pr_summary({}, manifest)
+    statuses = review_comment_statuses(findings)
+    counts = "　·　".join(
+        f"{icon} **{sum(status == name for _, status in statuses)}**"
+        for name, icon in STATUS_ICONS.items()
+    )
+    total = len(statuses)
+    addressed = sum(status == "Addressed" for _, status in statuses)
+    if total:
+        percent = (addressed * 100 + total // 2) // total
+        filled = (addressed * 10 + total // 2) // total
+        percentage = f"**{percent}%**"
+    else:
+        filled = 0
+        percentage = "**—**"
+    progress = "🟩" * filled + "⬜" * (10 - filled)
     lines = [
         f"## Review {review_number}",
         "",
         summary,
         "",
-        "Expand a comment for a plain-language explanation, the suggested fix, and what closes it. "
-        "The source icon identifies the reviewer; **Link** opens the original discussion.",
-        "",
         "### Review comments",
         "",
-        (f"{_status_badge('Pending')} Pending · still open &nbsp; "
-         f"{_status_badge('Accepted')} Accepted · human approved, still open &nbsp; "
-         f"{_status_badge('Addressed')} Addressed · fix verified &nbsp; "
-         f"{_status_badge('Rejected')} Rejected · human declined"),
+        counts,
         "",
-        "**To close a comment:** implement the requested behavior and run `/review-bot verify`; "
-        "the bot marks it Addressed only after verification confirms the fix. A human may reply directly "
-        "to the original inline comment to explicitly accept it (still open) or reject it (resolved). "
-        "Accepted records human approval but does not close the comment. "
-        "Inline threads are resolved after an Addressed or human-Rejected status is published.",
+        f"{progress} {percentage}",
         "",
         *review_comments(findings, manifest),
+        "",
+        "<details>",
+        "<summary>How to read the icons</summary>",
+        "",
+        "| Icon | Meaning |",
+        "| --- | --- |",
+        "| ⏳ | Awaiting a fix or a human decision. |",
+        "| 👍 | A human agreed; the fix still needs verification. |",
+        "| ✅ | The bot verified the fix. |",
+        "| ✕ | A human declined the change. |",
+        "| ⬜ | No verified fix, including declined findings. |",
+        "| 🟥 | Critical priority. |",
+        "| 🔶 | High priority or blocking finding. |",
+        "| 🔹 | Normal priority or suggestion. |",
+        "| ▫️ | Low priority or nit. |",
+        "",
+        "Reply in the original thread to accept or reject a finding. After implementing a fix, "
+        "run `/review-bot verify`. The bot resolves inline threads after publishing ✅ or ✕.",
+        "",
+        "</details>",
     ]
     lines.extend([
         "",
