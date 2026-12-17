@@ -17,6 +17,7 @@ sandbox:
   env:
     AGENTS_CONFIG_PATH: "${{ secret('fabric-access-rehor', 'AGENTS_CONFIG_PATH') }}"
     FABRIC_PLANNER_DOCS_BASE_URL: "${{ secret('fabric-access-rehor', 'BOT_PLANNER_DOCS_BASE_URL') }}"
+    FABRIC_FULLSEND_JIRA_ACCOUNT_ID: "712020:217979e8-b2b2-4980-bfe4-94586001ec51"
 preflights:
   - id: fabric-project-state
     with:

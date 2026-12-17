@@ -58,6 +58,7 @@ from coordinator_helpers import (  # noqa: E402
     is_control_ticket,
     is_bot_authored,
     is_own_comment,
+    jira_author_id,
     is_assigned,
     is_plan_repo_label,
     key_of,
@@ -128,6 +129,10 @@ TRIAGE_SELECTOR_RE = re.compile(
     r"(?:[ \t]+using[ \t]+([a-z0-9][a-z0-9-]*))?",
     re.IGNORECASE,
 )
+FULLSEND_TRIAGE_BATCH_SIZE = 10
+TRIAGE_ANCHOR_LINK_RE = re.compile(r"\[([A-Z][A-Z0-9_]*-[1-9]\d*(?:#[\w-]+)?)\]\([^\n)]+\)")
+TRIAGED_LABEL = "dev-bot-triaged"
+FULLSEND_TRIAGE_SUCCESS = re.compile(r"^🤖\s+Finished Triage\s*·\s*✅\s+Success(?:\s*·|$)")
 STEPS_RE = re.compile(r"/coord[ \t]+steps(?:[ \t]+(.+))?", re.IGNORECASE)
 STEP_TEAM_RE = re.compile(r"team[ \t]+([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]+(.+)", re.IGNORECASE)
 STATUS_RE = re.compile(r"/coord[ \t]+status", re.IGNORECASE)
@@ -483,15 +488,16 @@ def set_labels(issue_key: str, new_labels: list[str]) -> None:
 
 def dispatch_jira_comment(
     ticket_key: str, command: str, required_labels: list[str], *, triage_request: str | None = None,
+    issue: dict | None = None,
 ) -> bool:
-    issue = get_issue(ticket_key)
+    issue = issue if issue is not None else get_issue(ticket_key)
     intent_prefix = "Coordinator triage request: "
     intent = f"{intent_prefix}{triage_request} {command}" if triage_request else None
     last_intent = None
     for item in comments(issue):
         body = comment_body(item).strip()
         if intent and body.startswith(intent_prefix) and is_bot_authored(item):
-            last_intent = body
+            last_intent = TRIAGE_ANCHOR_LINK_RE.sub(r"\1", body).replace(r"\#", "#")
         elif body == command and (intent is None or last_intent == intent) and is_bot_authored(item):
             return False
     existing = labels(issue)
@@ -1607,6 +1613,12 @@ def list_control(request: dict, config: tuple[str, str, str]) -> dict:
     }, config)
 
 
+def bulk_triage_eligible(issue: dict) -> bool:
+    status = status_name(issue).strip().casefold()
+    return (not is_complete(issue) and status not in REVIEW_STATUSES | {"in progress"}
+            and TRIAGED_LABEL not in labels(issue))
+
+
 def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
     """Collect live Jira inputs for an explicitly requested child-ticket triage."""
     control = checked_control(request["control_key"], config)
@@ -1618,12 +1630,13 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
     )
     selection = TRIAGE_SELECTOR_RE.fullmatch(coordinator_request_line(comment_body(command)))
     selector, requested_agent = selection.groups()
+    select_all = selector.casefold() == "all"
     parent = parent_key(control)
     siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
-    children = implementation_children(siblings, control, config[1], config[0], team_scoped=False)
+    children = implementation_children(siblings, control, config[1], config[0], team_scoped=select_all)
     by_key = {key_of(child): child for child in children}
-    if selector.casefold() == "all":
-        selected = sorted(by_key)
+    if select_all:
+        selected = sorted(key for key, child in by_key.items() if bulk_triage_eligible(child))
     else:
         selected = list(dict.fromkeys(key.strip().upper() for key in selector.split(",")))
         outside = sorted(set(selected) - by_key.keys())
@@ -1634,7 +1647,10 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
     settings, _ = effective_step_settings(control, options)
     (selected_agent,) = options["triage"][settings["triage"]]
     agent = (requested_agent or selected_agent).lower()
-    result = run_ticket_triage(control, config, catalog, children, selected, agent, comment_id)
+    result = run_ticket_triage(
+        control, config, catalog, children, selected, agent, comment_id,
+        batch_all=select_all,
+    )
     return {**result, "request_comment_id": comment_id}
 
 
@@ -1681,6 +1697,7 @@ def triage_planned(request: dict, config: tuple[str, str, str]) -> dict:
 def run_ticket_triage(
     control: dict, config: tuple[str, str, str], catalog: dict, children: list[dict],
     selected: list[str], agent: str, request_id: str, *, plan: dict | None = None,
+    batch_all: bool = False,
 ) -> dict:
     by_key = {key_of(child): child for child in children}
     result = {"control_key": key_of(control), "agent": agent}
@@ -1703,7 +1720,7 @@ def run_ticket_triage(
     if plan is None:
         plan = current_planner_plan(control, children, config[1], project_repos)
     assignments = plan.get("assignments", {}) if plan["current"] else {}
-    queued = []
+    routes = []
     skipped = []
     for key in selected:
         repos = {label[5:] for label in labels(by_key[key]) if is_plan_repo_label(label)}
@@ -1718,15 +1735,96 @@ def run_ticket_triage(
         except ValueError as error:
             skipped.append({"key": key, "reason": str(error)})
             continue
+        routes.append((key, trigger, repo_labels))
+    if batch_all:
+        return run_triage_batch(control, config, result, request_id, routes, skipped)
+    queued, failures = dispatch_triage_routes(key_of(control), request_id, routes)
+    return {**result, "queued": queued, "skipped": skipped + failures}
+
+
+def dispatch_triage_routes(
+    control_key: str, request_id: str, routes: list[tuple[str, str, list[str]]], *,
+    control: dict | None = None, config: tuple[str, str, str] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    queued = []
+    skipped = []
+    result_author = os.getenv("FABRIC_FULLSEND_JIRA_ACCOUNT_ID", "").strip()
+    for key, trigger, repo_labels in routes:
         try:
+            issue = None
+            if control is not None and config is not None:
+                issue = get_issue(key)
+                if not bulk_triage_eligible(issue) or not implementation_children([issue], control, config[1], config[0]):
+                    skipped.append({"key": key, "reason": "Ticket is no longer eligible for bulk triage"})
+                    continue
+                if result_author and any(
+                    jira_author_id(item) == result_author and FULLSEND_TRIAGE_SUCCESS.match(comment_body(item).lstrip())
+                    for item in comments(issue)
+                ):
+                    skipped.append({"key": key, "reason": "Fullsend already completed triage"})
+                    continue
             triggered = dispatch_jira_comment(
-                key, trigger, repo_labels, triage_request=f"{key_of(control)}#{request_id}",
+                key, trigger, repo_labels, triage_request=f"{control_key}#{request_id}", issue=issue,
             )
         except (OSError, RuntimeError, ValueError) as error:
             skipped.append({"key": key, "reason": str(error)})
         else:
             queued.append({"key": key, "triggered": triggered})
-    return {**result, "queued": queued, "skipped": skipped}
+    return queued, skipped
+
+
+def run_triage_batch(
+    control: dict, config: tuple[str, str, str], result: dict, request_id: str,
+    routes: list[tuple[str, str, list[str]]], skipped: list[dict],
+) -> dict:
+    """Queue one batch and use Jira receipts to resume an interrupted all-ticket request."""
+    control_key = key_of(control)
+    receipts = {
+        line.removeprefix("Coordinator action: ")
+        for item in comments(control) if is_own_comment(item)
+        for line in comment_body(item).splitlines() if line.startswith("Coordinator action: ")
+    }
+    final_receipt = f"triage-{request_id}"
+    if final_receipt in receipts:
+        return {**result, "status": "completed", "action_id": final_receipt}
+    batches = [routes[start:start + FULLSEND_TRIAGE_BATCH_SIZE]
+               for start in range(0, len(routes), FULLSEND_TRIAGE_BATCH_SIZE)]
+    pending = []
+    for number, batch in enumerate(batches, 1):
+        digest = hashlib.sha256(json.dumps(batch, sort_keys=True).encode()).hexdigest()[:16]
+        batch_id = f"triage-batch-{request_id}-{digest}"
+        if f"{batch_id}-done" not in receipts:
+            pending.append((number, batch_id, batch))
+    if pending:
+        number, batch_id, batch = pending[0]
+        comment_control({
+            "control_key": control_key,
+            "action_id": f"{batch_id}-start",
+            "comment_type": "Triage batch starting",
+            "body": f"Starting Fullsend batch {number} of {len(batches)} · " + ", ".join(key for key, _, _ in batch),
+            "next_steps": ["The Coordinator will queue this batch and continue with the remaining tickets."],
+        }, config, compact=True)
+        queued, failures = dispatch_triage_routes(control_key, request_id, batch, control=control, config=config)
+        details = [f"Queued in batch {number} · " + (", ".join(item["key"] for item in queued) or "None")]
+        details.extend(f"- {item['key']} · {item['reason']}" for item in failures)
+        remaining = len(pending) - 1
+        comment_control({
+            "control_key": control_key,
+            "action_id": f"{batch_id}-done",
+            "comment_type": "Triage batch progress",
+            "body": "\n\n".join(details),
+            "next_steps": ["Fullsend results will appear on the child tickets."],
+        }, config, compact=True)
+        if remaining:
+            return {**result, "status": "batch_pending", "queued": queued, "remaining_batches": remaining}
+    return {**result, "status": "completed", **comment_control({
+        "control_key": control_key,
+        "action_id": final_receipt,
+        "comment_type": "Triage",
+        "body": f"Fullsend dispatch processed {len(routes)} eligible tickets in {len(batches)} batches. "
+                f"Repository checks skipped {len(skipped)} tickets. See the batch updates for dispatch results.",
+        "next_steps": ["Review the Fullsend results on the child tickets."],
+    }, config, compact=True)}
 
 
 def setup_proposal(
