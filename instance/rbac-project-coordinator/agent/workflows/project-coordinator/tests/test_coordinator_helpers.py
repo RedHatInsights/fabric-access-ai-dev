@@ -19,6 +19,7 @@ sys.modules.setdefault("jira_mcp", jira_stub)
 
 import actions  # noqa: E402
 import coordinator_helpers as coordinator  # noqa: E402
+from planner_memory_tools import persist_approved_snapshot, require_active_task  # noqa: E402
 
 TEAM_FIELD = "customfield_10001"
 TEAM_ID = "b3a2bba6-3493-446f-aa14-a58d8b2334b8"
@@ -235,6 +236,7 @@ def test_search_walks_cloud_cursor_and_server_offset(monkeypatch):
 def jira_store(monkeypatch, tmp_path):
     monkeypatch.setattr(actions, "IMPLEMENTATION_HANDOFF_STATE", tmp_path / "handoffs")
     monkeypatch.setattr(actions, "require_active_task", lambda _key: None)
+    monkeypatch.setattr("planner_memory_tools.persist_approved_snapshot", lambda *_args: None)
     PLANNER_STATES.clear()
     planner_dir = Path(__file__).resolve().parents[1].parent / "project-planner"
     if str(planner_dir) not in sys.path:
@@ -330,6 +332,60 @@ def test_dispatch_skips_inactive_control_before_jira_access(jira_store, monkeypa
     result = actions.dispatch({"action": "comment", "control_key": control_key})
     assert result == {"status": "skipped", "control_key": control_key, "reason": "inactive_task"}
     assert jira_store[1] == []
+
+
+def test_archive_closed_control_retries_after_staging_outcome(jira_store, monkeypatch, tmp_path, capsys):
+    store, writes = jira_store
+    key = "RHCLOUD-101"
+    control = store[key]
+    task = {"external_key": key, "source_type": "jira", "instance_id": "test", "status": "paused", "metadata": {}}
+    calls = []
+
+    def jira_call(tool, args):
+        assert tool == "jira_get_issue"
+        assert args == {"issue_key": key, "fields": "status,labels,resolutiondate", "comment_limit": 0}
+        return control
+
+    def memory(tool, args):
+        calls.append(tool)
+        assert args["external_key"] == key
+        assert args["source_type"] == "jira"
+        if tool == "task_get":
+            return task
+        if tool == "task_update":
+            task["metadata"].update(args["metadata"])
+            return task
+        if tool == "task_outcome_report":
+            assert args["evidence"][0]["disposition"] == "Closed"
+            return {**task, "outcome": {"decision": "inconclusive"}}
+        if tool == "task_remove":
+            if calls.count("task_remove") == 1:
+                return None
+            task["status"] = "archived"
+            return task
+        pytest.fail(f"Unexpected Memory tool {tool}")
+
+    monkeypatch.setenv("BOT_INSTANCE_ID", "test")
+    monkeypatch.setattr(actions, "jira_call", jira_call)
+    monkeypatch.setattr(actions, "resolve_memory_tools", lambda: (memory, lambda: None))
+    request = {"action": "archive-closed", "control_key": key}
+    control["fields"]["status"]["name"] = "Release Pending"
+    assert actions.dispatch(request)["reason"] == "control_not_closed"
+    assert calls == []
+
+    control["fields"]["status"]["name"] = "Closed"
+    payload = {"archive_closed": {"control_key": key}}
+    request_file = tmp_path / "archive-closed.json"
+    request_file.write_text(json.dumps({"action": "archive-closed", **payload["archive_closed"]}))
+    monkeypatch.setattr(sys, "argv", ["actions.py", "--request-file", str(request_file)])
+    with pytest.raises(RuntimeError, match="did not confirm the closed control's archive"):
+        actions.main()
+    actions.main()
+    assert json.loads(capsys.readouterr().out) == {"control_key": key, "status": "archived"}
+    assert actions.dispatch(request)["reason"] == "inactive_task"
+    assert calls.count("task_outcome_report") == 1
+    assert calls.count("task_remove") == 2
+    assert writes == []
 
 
 def approved_handoff(store):
@@ -573,7 +629,8 @@ def test_handoff_recognizes_unassigned_placeholder_without_sprint(jira_store):
     assert any(name == "jira_update_issue" for name, _ in writes)
 
 
-def test_approved_plan_adds_block_from_prerequisite_to_dependent(jira_store):
+@pytest.mark.parametrize("finished_status", [None, "Closed", "Release Pending"])
+def test_approved_plan_adds_block_from_prerequisite_to_dependent(jira_store, finished_status):
     store, writes = jira_store
     control, prerequisite = store["RHCLOUD-101"], store["RHCLOUD-102"]
     dependent = issue("RHCLOUD-103")
@@ -588,8 +645,12 @@ def test_approved_plan_adds_block_from_prerequisite_to_dependent(jira_store):
         "id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all",
     })
 
+    finished = issue("RHCLOUD-104", status=finished_status, labels=[])
+    if finished_status:
+        store[finished["key"]] = finished
     result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
 
+    assert not any(args.get("issue_key") == finished["key"] for _, args in writes)
     assert result["dependency_links_created"] == [{"blocker": prerequisite["key"], "blocked": dependent["key"]}]
     assert result["handed_off"] == [prerequisite["key"]]
     assert coordinator.linked_issues(dependent)[0] == {prerequisite["key"]}
@@ -664,6 +725,42 @@ def test_approved_setup_labels_and_starts_implementation_without_issue_links(jir
     assert set(child["fields"]["labels"]) == {"phase:01", "repo:insights-rbac", "dev-bot-agent-ready", CONFIG[2]}
     assert set(later["fields"]["labels"]) == {"phase:02", "repo:insights-rbac", "dev-bot-agent-ready"}
     assert not any(name == "jira_create_issue_link" for name, _ in writes)
+
+
+def test_approved_repository_split_hands_off_children_and_keeps_parent_human_owned(jira_store, monkeypatch):
+    store, _ = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, parent = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["labels"] = [CONFIG[0], "dev-bot-coordinator:needs-plan"]
+    parent["fields"]["labels"] = []
+    work = [
+        issue("RHCLOUD-103", labels=["repo:insights-rbac"]),
+        issue("RHCLOUD-104", labels=["repo:rbac-config"]),
+    ]
+    store.update({item["key"]: item for item in work})
+    history = control["fields"]["comment"]["comments"]
+    history[:] = []
+    add_planner_comment(control, [parent, *work], {
+        parent["key"]: {"phase": "phase:02", "lane": "human", "repository": None},
+        work[0]["key"]: {"phase": "phase:01", "repository": "insights-rbac"},
+        work[1]["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+    }, tickets=[{
+        "id": parent["key"], "action": "split", "summary": "Retain cross-repository work",
+        "description": "Track the individual repository changes.", "dependencies": [item["key"] for item in work],
+    }, *[{"id": item["key"], "parent_id": parent["key"]} for item in work]])
+    PLANNER_STATES[control["key"]]["validation_manifest"] = {
+        "placement_required": True, "split_recommendations": {
+            parent["key"]: {"assignment": {"team": TEAM_ID, "repos": []},
+                            "repositories": ["insights-rbac", "rbac-config"], "evidence": "Separate code paths."},
+        },
+    }
+    history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all"})
+
+    result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+
+    assert result["handed_off"] == [item["key"] for item in work]
+    assert set(parent["fields"]["labels"]) == {"phase:02", coordinator.HUMAN_READY_LABEL, coordinator.HUMAN_ONLY_LABEL}
 
 
 def test_approved_plan_retains_administrative_ticket_outside_execution(jira_store, monkeypatch):
@@ -1031,14 +1128,14 @@ def test_code_review_routes_human_and_bot_prs_from_a_child_without_repo_labels(j
     monkeypatch.setattr(actions, "run_gh", run_gh)
     request = {"control_key": "RHCLOUD-101", "ticket_key": "RHCLOUD-102"}
     result = actions.label_review_prs(request, CONFIG)
-    assert edits == [(7, "dev-bot,dev-bot-review"), (8, "dev-bot"), (9, "dev-bot-review")]
-    assert [item["number"] for item in result["labeled"]] == [7, 8, 9]
+    assert edits == [(7, "dev-bot,dev-bot-review"), (9, "dev-bot-review")]
+    assert [item["number"] for item in result["labeled"]] == [7, 9]
     assert "docs" in prs[7][1]
     assert actions.label_review_prs(request, CONFIG)["labeled"] == []
     child["fields"]["status"] = {"name": "In Progress"}
     prs[7][1].clear()
     assert actions.label_review_prs(request, CONFIG)["labeled"] == []
-    assert len(edits) == 3
+    assert len(edits) == 2
     assert writes == []
 
 
@@ -1072,8 +1169,60 @@ def test_optional_pr_lookup_failure_does_not_stop_a_later_repo(jira_store, monke
     assert updated == ["dev-bot", "dev-bot-review"]
 
     store["RHCLOUD-102"]["fields"]["labels"] = [CONFIG[2], "repo:insights-rbac"]
-    with pytest.raises(RuntimeError, match="GitHub rate limit"):
-        actions.label_review_prs(request, CONFIG)
+    released = actions.label_review_prs(request, CONFIG)
+    assert released["repository_errors"] == {"insights-rbac": "GitHub rate limit"}
+    assert released["labeled"] == []
+
+
+@pytest.mark.parametrize("edit_fails", [True, False])
+def test_review_label_assignment_skips_failed_prs_and_bot_followups(jira_store, monkeypatch, edit_fails):
+    store, writes = jira_store
+    child = store["RHCLOUD-102"]
+    child["fields"]["status"] = {"name": "Code Review"}
+    child["fields"]["labels"].extend(["repo:rbac-config", CONFIG[2]])
+    monkeypatch.setenv("GH_USER_NAME", "configured-rehor")
+    upstream = "project-kessel/rbac-config"
+    monkeypatch.setattr(actions, "load_project_repos", lambda: {
+        "rbac-config": {"upstream": f"https://github.com/{upstream}.git"},
+    })
+    prs = {
+        7: ({"login": "alice"}, []),
+        8: ({"login": "PLATEX-REHOR-BOT"}, ["dev-bot-review"]),
+        9: ({"login": "bob"}, []),
+        10: ({"login": "configured-rehor"}, []),
+        11: ({"login": "other-app[bot]"}, ["dev-bot-review"]),
+    }
+    edits = []
+    denied = "GraphQL: Resource not accessible by personal access token (addLabelsToLabelable)"
+
+    def gh(args):
+        if args[:2] == ["pr", "list"]:
+            return json.dumps([
+                {"number": number, "title": "[RHCLOUD-102] Work", "author": author,
+                 "labels": [{"name": name} for name in names]}
+                for number, (author, names) in prs.items()
+            ])
+        number = int(args[2])
+        if args[:2] == ["pr", "edit"]:
+            edits.append((number, args[-1]))
+            if number == 7 and edit_fails:
+                raise RuntimeError(denied)
+            if number != 7:
+                prs[number][1].extend(args[-1].split(","))
+            return ""
+        assert args[:2] == ["pr", "view"]
+        return json.dumps({"labels": [{"name": name} for name in prs[number][1]]})
+
+    monkeypatch.setattr(actions, "run_gh", gh)
+    result = actions.label_review_prs({"control_key": "RHCLOUD-101", "ticket_key": child["key"]}, CONFIG)
+    assert edits == [(7, "dev-bot,dev-bot-review"), (9, "dev-bot,dev-bot-review"), (10, "dev-bot-review")]
+    assert [item["number"] for item in result["labeled"]] == [9, 10]
+    assert result["label_failures"] == [{
+        "repo": upstream, "number": 7, "url": f"https://github.com/{upstream}/pull/7",
+        "labels": ["dev-bot", "dev-bot-review"],
+        "error": denied if edit_fails else f"PR label update was not verified for {upstream}#7",
+    }]
+    assert writes == []
 
 
 def test_triage_selects_all_or_named_direct_work_tickets(jira_store):
@@ -1101,6 +1250,7 @@ def test_triage_selects_all_or_named_direct_work_tickets(jira_store):
 def test_status_posts_the_live_epic_table_once(jira_store, monkeypatch):
     store, writes = jira_store
     monkeypatch.setattr(actions, "require_config", lambda: CONFIG)
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     control = store["RHCLOUD-101"]
     first = store["RHCLOUD-102"]
     first["fields"]["description"] = (
@@ -1304,6 +1454,7 @@ def test_approval_places_proposed_ticket_with_its_owning_team(jira_store, monkey
     monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
     control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD, None)
     child["fields"]["labels"].append("repo:rbac-config")
     route = coordinator.delegated_implementations()["insights-chrome"]
     state = PLANNER_STATES[control["key"]]
@@ -1344,7 +1495,7 @@ def test_approval_places_proposed_ticket_with_its_owning_team(jira_store, monkey
         }
 
 
-@pytest.mark.parametrize("failure", ["history", "runtime", "unavailable"])
+@pytest.mark.parametrize("failure", ["history", "runtime", "unavailable", "concurrent_pause", "inactive"])
 def test_runtime_failure_pauses_the_control_and_posts_once(
     jira_store, monkeypatch, bot_memory, tmp_path, failure,
 ):
@@ -1367,6 +1518,10 @@ def test_runtime_failure_pauses_the_control_and_posts_once(
 
     def memory(tool, args):
         memory_calls.append(tool)
+        if failure == "concurrent_pause" and args.get("status") == "paused":
+            bot_memory.memory_call("task_update", {
+                "external_key": key, "source_type": "jira", "paused_reason": "Paused by operator",
+            })
         return bot_memory.memory_call(tool, args)
 
     def jira(tool, args):
@@ -1375,6 +1530,11 @@ def test_runtime_failure_pauses_the_control_and_posts_once(
                 writes.append((tool, args))
             return None
         if tool == "jira_get_issue" and args["issue_key"] == key and args.get("comment_limit") == 0:
+            if failure == "inactive":
+                bot_memory.memory_call("task_add", {
+                    "external_key": key, "source_type": "jira", "instance_id": os.environ["BOT_INSTANCE_ID"],
+                    "status": "archived", "metadata": {},
+                })
             return control
         if tool == "jira_get_issue" and args["issue_key"] == key and args.get("comment_limit") == 100:
             if failure == "runtime":
@@ -1389,7 +1549,16 @@ def test_runtime_failure_pauses_the_control_and_posts_once(
     with pytest.raises(RuntimeError):
         actions.main()
     task = bot_memory.memory_call("task_get", {"external_key": key, "source_type": "jira"})
+    if failure == "inactive":
+        assert task["status"] == "archived"
+        assert writes == memory_calls == []
+        return
     assert task["status"] == "paused"
+    if failure == "concurrent_pause":
+        assert task["paused_reason"] == "Paused by operator"
+        assert "coordinator_failure" not in task["metadata"]
+        assert writes == [] and memory_calls == ["task_update"]
+        return
     saved = task["metadata"]["coordinator_failure"]
     if failure == "unavailable":
         assert saved["jira_notification"] == "unconfirmed"
@@ -1970,19 +2139,36 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     access["fields"]["description"] = "Document the pipeline from rbac-config through app-interface to insights-rbac."
     route = coordinator.delegated_implementations()["insights-chrome"]
     labels = ["track-progress"]
-    framework = issue("RHCLOUD-103", team=route["team_id"], labels=labels, summary="Document the menu")
+    framework = issue(
+        "RHCLOUD-103", team=route["team_id"], labels=labels,
+        summary="Document the menu",
+    )
     store[framework["key"]] = framework
     store["RHCLOUD-100"]["fields"]["labels"] = ["repo:rbac-config"]
     finished = issue("RHCLOUD-104", status="Closed", labels=[CONFIG[0]])
     store[finished["key"]] = finished
     closed = issue("RHCLOUD-106", team="ux", status="Closed", labels=[])
     human = issue("RHCLOUD-107", team="", labels=[coordinator.HUMAN_ONLY_LABEL])
-    store.update({item["key"]: item for item in (closed, human)})
+    store[closed["key"]] = closed
     items = control["fields"]["comment"]["comments"]
     items[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
     assert actions.placement.read(control["key"], "RHCLOUD-100") is None
     request = {"control_key": control["key"], "plan_comment_id": "500"}
+    monkeypatch.setattr(actions.placement, "review_context", lambda *_args: "/tmp/placement-review.json")
+    review = actions.placement.run(actions, request, CONFIG)
+    assert review["status"] == "placement_review_required"
+    request.update(repository_review_id=review["repository_review_id"], repository_review={
+        access["key"]: {
+            "repositories": ["rbac-config"], "basis": "ticket",
+            "evidence": "The title asks for the diagram in rbac-config. The other repositories are pipeline context.",
+        },
+        framework["key"]: {
+            "repositories": ["insights-chrome"], "basis": "repository",
+            "evidence": "README.md describes how Insights Chrome renders the console menu.",
+        },
+    })
     assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
+    assert "Repository review · README.md describes" in items[-1]["body"]
     assert "Current Jira Team | Current repository | Proposed Jira Team" in items[-1]["body"]
     assert (
         "| 1 | RHCLOUD-102 | — | — | Console - Access | rbac-config | Proposed change |"
@@ -2017,11 +2203,13 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
 
     if manual:
         assert command("1100", f"/coord placement {verb}")["tickets"] == ["RHCLOUD-102", "RHCLOUD-103"]
-        assert catalog_header in items[-1]["body"]
-        assert (
-            "| framework-config | Console - Framework | implementation | Jira labels `hcc-ai-bot`"
-            " + repository label | insights-chrome |" in items[-1]["body"]
-        )
+        comment = items[-1]["body"]
+        status_header = "| Ticket | Jira Team | Repository | Placement status |"
+        assert comment.index("### Possible next steps") < comment.index(status_header)
+        assert "| RHCLOUD-103 | Console - Framework | — | Add one configured short" in comment
+        assert "- RHCLOUD-103:" not in comment
+        assert catalog_header not in comment
+        assert "### Commands" not in comment
         assert not any(name == "jira_update_issue" for name, _ in writes)
         # A proposal written by the earlier version must not overwrite ownership.
         mismatched = initial["data"]
@@ -2033,17 +2221,19 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         access["fields"][TEAM_FIELD] = TEAM_ID
         access["fields"]["labels"].append("repo:rbac-config")
         framework["fields"]["labels"].append("repo:rbac-config")
-        assert command("1102", f"/coord placement {verb}")["tickets"] == [framework["key"]]
-        assert "repository supported by the selected Team" in items[-1]["body"]
+        assert command("1102", f"/coord placement {verb}")["status"] == "placement_accepted"
+        assert "Repository is not supported by the selected Team" in items[-1]["body"]
         framework["fields"]["labels"].remove("repo:rbac-config")
         framework["fields"]["labels"].append("repo:insights-chrome")
         command_id = "1103"
     else:
         command_id = "1100"
     assert command(command_id, f"/coord placement {verb}\nThanks.")["status"] == "placement_accepted"
-    assert (catalog_header in items[-1]["body"]) == manual
+    assert catalog_header not in items[-1]["body"]
     if manual:
-        assert "app-interface, cloudwatch-aggregator" in items[-1]["body"]
+        comment = items[-1]["body"]
+        assert comment.index("### Possible next steps") < comment.index("| Ticket | Jira Team | Repository | Placement status |")
+        assert "| RHCLOUD-103 | Console - Framework | insights-chrome | Verified |" in comment
     assert items[-1]["body"].splitlines()[-1] == f"Coordinator action: placement-ready-500-{command_id}"
     assert coordinator.team_id(framework, TEAM_FIELD) == route["team_id"]
     assert coordinator.team_id(access, TEAM_FIELD) == TEAM_ID
@@ -2059,7 +2249,7 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
         control, "500", [access, framework, closed, human], TEAM_FIELD,
         actions.placement.catalog_pairs(actions.bot_registry(), actions.load_project_repos(), TEAM_FIELD, "RHCLOUD"),
     )["command"] == command_id
-    assert actions.placement.read(control["key"], "RHCLOUD-100")["revision"] == (3 if manual else 2)
+    assert actions.placement.read(control["key"], "RHCLOUD-100")["revision"] == (4 if manual else 2)
     assert not {closed["key"], human["key"]}.intersection(args.get("issue_key") for _, args in writes)
     write_count = len(writes)
     assert actions.placement.run(
@@ -2068,6 +2258,37 @@ def test_placement_confirms_every_child_without_control_team_or_repo(jira_store,
     assert len(writes) == write_count
 
 
+
+
+@pytest.mark.parametrize(("status", "assignee"), [
+    ("Closed", None),
+    ("Release Pending", None),
+    ("Code Review", None),
+    ("In Progress", {"accountId": "implementer"}),
+])
+def test_placement_approval_skips_a_ticket_that_left_scope(jira_store, bot_memory, monkeypatch, status, assignee):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD, None)
+    control["fields"]["labels"] = [CONFIG[0]]
+    store["RHCLOUD-100"]["fields"]["labels"] = ["repo:rbac-config"]
+    child["fields"]["labels"] = []
+    child["fields"].pop(TEAM_FIELD)
+    history = control["fields"]["comment"]["comments"]
+    history[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    request = {"control_key": control["key"], "plan_comment_id": "500"}
+    assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
+
+    child["fields"].update(status={"name": status}, assignee=assignee)
+    history.append({"id": "505", "author": {"account_id": "reviewer"}, "body": "/coord placement approve"})
+    result = actions.placement.run(actions, {**request, "request_comment_id": "505"}, CONFIG)
+
+    assert result["status"] == "placement_accepted"
+    assert "no open child tickets" in history[-1]["body"]
+    assert child["key"] not in history[-1]["body"]
+    assert all(tool == "jira_add_comment" for tool, _ in writes)
 
 
 def test_already_assigned_children_continue_planning_without_approval(jira_store, monkeypatch):
@@ -2093,24 +2314,22 @@ def test_already_assigned_children_continue_planning_without_approval(jira_store
         actions.bot_registry(), actions.load_project_repos(), TEAM_FIELD, "RHCLOUD",
     )
     assert actions.placement.require_accepted(control, "500", [child], TEAM_FIELD, pairs) == saved["data"]
+    child["fields"]["status"] = {"name": "Release Pending"}
+    assert actions.placement.require_accepted(control, "500", [child], TEAM_FIELD, pairs) == saved["data"]
     assert actions.placement.run(actions, request, CONFIG)["status"] == "placement_already_handled"
     assert len(writes) == 1
 
 
-@pytest.mark.parametrize(("remaining_label", "accepted"), [
-    ("repo:project-kessel/insights-rbac", True),
-    ("repo:another-owner/insights-rbac", False),
-    ("repo:project-kessel/rbac-config", False),
-    (None, False),
+@pytest.mark.parametrize("remaining_label", [
+    "repo:project-kessel/insights-rbac", "repo:another-owner/insights-rbac", None,
 ])
-def test_placement_approval_repairs_short_label_only_for_the_configured_repository(
-    jira_store, monkeypatch, remaining_label, accepted,
-):
+def test_placement_approval_preserves_jira_values_set_since_proposal(jira_store, monkeypatch, remaining_label):
     store, writes = jira_store
     monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
     control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
-    another = issue("RHCLOUD-103", labels=[], summary="Document rbac-config")
+    control["fields"].pop(TEAM_FIELD, None)
+    another = issue("RHCLOUD-103", team="", labels=[], summary="Document rbac-config")
     store[another["key"]] = another
     short_label = "repo:insights-rbac"
     labels = child["fields"]["labels"] = [short_label, "track-progress"]
@@ -2134,17 +2353,11 @@ def test_placement_approval_repairs_short_label_only_for_the_configured_reposito
     approval = {**request, "request_comment_id": "501"}
     result = actions.placement.run(actions, approval, CONFIG)
     updates = [payload for name, payload in writes if name == "jira_update_issue"]
-    if accepted:
-        assert result["status"] == "placement_accepted"
-        restored = [update for update in updates if update["issue_key"] == child["key"]]
-        assert len(restored) == 1
-        assert json.loads(restored[0]["fields"]) == {"labels": sorted([*labels, short_label])}
-        assert comments[-1]["body"].splitlines()[-1] == "Coordinator action: placement-ready-500-501"
-        assert actions.placement.run(actions, approval, CONFIG)["status"] == "placement_already_handled"
-    else:
-        assert result == {"status": "placement_incomplete", "tickets": [child["key"]]}
-        assert child["key"] in comments[-1]["body"]
-        assert not updates
+    assert result["status"] == "placement_accepted"
+    assert child["key"] in comments[-1]["body"]
+    assert [update["issue_key"] for update in updates] == [another["key"]]
+    assert set(saved["data"]["rows"]) == {another["key"]}
+
 
 @pytest.mark.parametrize(("summary", "description", "labels", "hints", "expected"), [
     ("Document the pipeline", "Put the diagram in RBAC-CONFIG.", [], set(), "rbac-config"),
@@ -2161,22 +2374,288 @@ def test_placement_approval_repairs_short_label_only_for_the_configured_reposito
             "marks": [{"type": "link", "attrs": {"href": "https://github.com/project-kessel/rbac-config"}}],
         }]},
     ]}, [], set(), "rbac-config"),
-    ("Document the pipeline", "This affects insights-rbac and rbac-config.", [], set(), "rbac-config"),
-    ("Document the pipeline", "Add a diagram.", [], set(), "rbac-config"),
     ("Document the pipeline", "Add a diagram.", [], {"insights-rbac"}, "insights-rbac"),
-    ("Document rbac-config", "This affects rbac-config.", ["repo:insights-rbac"], set(), "insights-rbac"),
-    ("Document rbac-config", "", ["repo:project-kessel/insights-rbac"], set(), "insights-rbac"),
-    ("Document insights-rbac", "Add a diagram.", ["repo:rbac-config", "repo:insights-rbac"], set(), "insights-rbac"),
-    ("Document insights-rbac", "Add a diagram.", ["repo:insights-chrome"], set(), "insights-rbac"),
 ])
 def test_placement_uses_child_repository_evidence(summary, description, labels, hints, expected):
-    child = issue("RHCLOUD-102", summary=summary, description=description, labels=labels)
+    child = issue("RHCLOUD-102", team="", summary=summary, description=description, labels=labels)
     pairs = {(TEAM_ID, repo): "Console - Access" for repo in ("rbac-config", "insights-rbac")}
     pairs[("framework-team", "insights-chrome")] = "Console - Framework"
     before = actions.placement.assignments([child], TEAM_FIELD)
-    aliases = actions.placement.qualified_repo_aliases(coordinator.load_project_repos())
-    rows = actions.placement.proposals([child], before, hints, pairs, aliases)
+    rows, evidence, _, _ = actions.placement.proposals([child], before, hints, pairs)
     assert rows == {child["key"]: {"team": TEAM_ID, "repos": [expected]}}
+    assert f"repo:{expected}" in evidence[child["key"]]
+
+
+@pytest.mark.parametrize(("team", "labels"), [
+    ("", ["repo:insights-rbac"]),
+    ("", ["repo:project-kessel/insights-rbac"]),
+    ("", ["team:console-access"]),
+    (TEAM_ID, ["repo:rbac-config", "repo:insights-rbac"]),
+])
+def test_placement_preserves_existing_labels(team, labels):
+    child = issue("RHCLOUD-102", team=team, labels=labels, summary="Document rbac-config")
+    pairs = {(TEAM_ID, "rbac-config"): "Console - Access"}
+    before = actions.placement.assignments([child], TEAM_FIELD)
+    approved = {"team": TEAM_ID, "repos": ["rbac-config"]}
+
+    assert actions.placement.proposals([child], before, {"rbac-config"}, pairs)[0] == before
+    assert not actions.placement.matches_placement_approval(
+        child, before[child["key"]], before[child["key"]], approved,
+    )
+
+
+@pytest.mark.parametrize(("summary", "description", "hints", "expected"), [
+    ("Document chrome-service-backend", "Explain its API", set(), "chrome-service-backend"),
+    ("Report an insights-rbac problem", "Request served by chrome-service-backend", set(), "chrome-service-backend"),
+    ("Document the menu", "", {"chrome-service-backend"}, "chrome-service-backend"),
+])
+def test_placement_selects_a_missing_repo_within_the_assigned_team(summary, description, hints, expected):
+    child = issue("RHCLOUD-102", team="framework-team", summary=summary, description=description, labels=[])
+    pairs = {
+        (TEAM_ID, "insights-rbac"): "Console - Access",
+        ("framework-team", "insights-chrome"): "Console - Framework",
+        ("framework-team", "chrome-service-backend"): "Console - Framework",
+    }
+    before = actions.placement.assignments([child], TEAM_FIELD)
+    proposed = actions.placement.proposals([child], before, hints, pairs)[0][child["key"]]
+
+    assert proposed == {"team": "framework-team", "repos": [expected]}
+    assert actions.placement.matches_placement_approval(child, before[child["key"]], before[child["key"]], proposed)
+    assert not actions.placement.matches_placement_approval(
+        child, before[child["key"]], before[child["key"]], {"team": TEAM_ID, "repos": ["insights-rbac"]},
+    )
+
+
+def test_repository_review_passes_a_split_to_planning_and_keeps_unknown_work_unplaced(jira_store, monkeypatch):
+    store, writes = jira_store
+    placement = actions.placement
+    monkeypatch.setattr(placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, parent = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"]["labels"] = [CONFIG[0]]
+    store["RHCLOUD-100"]["fields"]["labels"] = []
+    parent["fields"].update(summary="Document event flow", description="Document policy and configuration", labels=[])
+    unknown = issue("RHCLOUD-103", labels=[], summary="Investigate the gap", description="")
+    store[unknown["key"]] = unknown
+    history = control["fields"]["comment"]["comments"]
+    history[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    saved = {}
+    monkeypatch.setattr(placement, "read", lambda *_args: saved or None)
+    monkeypatch.setattr(placement, "save", lambda _control, data, _previous: saved.update(data=data))
+    monkeypatch.setattr(placement, "review_context", lambda *_args: "/tmp/placement-review.json")
+
+    request = {"control_key": control["key"], "plan_comment_id": "500"}
+    pending = placement.run(actions, request, CONFIG)
+    assert pending["status"] == "placement_review_required"
+    result = placement.run(actions, {
+        **request, "repository_review_id": pending["repository_review_id"], "repository_review": {
+            parent["key"]: {"repositories": ["insights-rbac", "rbac-config"], "basis": "repository",
+                            "evidence": "Both README.md files identify separate changes."},
+            unknown["key"]: {"repositories": [], "basis": "unknown",
+                             "evidence": "The ticket does not identify a component or behavior."},
+        },
+    }, CONFIG)
+
+    assert result["status"] == "placement_accepted"
+    assert parent["fields"]["labels"] == unknown["fields"]["labels"] == []
+    assert [name for name, _ in writes] == ["jira_add_comment"]
+    assert "Recommend split in Planner | Repository review · Both README.md" in history[-1]["body"]
+    assert "Don't know · The ticket does not identify" in history[-1]["body"]
+    assert saved["data"]["rows"] == {}
+    assert saved["data"]["split_recommendations"][parent["key"]]["repositories"] == ["insights-rbac", "rbac-config"]
+
+
+def test_placement_leaves_the_repo_unset_for_a_team_without_configured_repos():
+    child = issue("RHCLOUD-102", team="framework-team", summary="Document insights-rbac", labels=[])
+    pairs = {(TEAM_ID, "insights-rbac"): "Console - Access"}
+    before = actions.placement.assignments([child], TEAM_FIELD)
+
+    assert actions.placement.proposals([child], before, set(), pairs)[0] == before
+
+
+def test_placement_approval_applies_only_untouched_proposals_after_manual_placement(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, partial = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD, None)
+    partial["fields"]["labels"] = []
+    blank = issue("RHCLOUD-103", team="", labels=[], summary="Document rbac-config")
+    store[blank["key"]] = blank
+    history = control["fields"]["comment"]["comments"]
+    history[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    request = {"control_key": control["key"], "plan_comment_id": "500"}
+    saved = {}
+    monkeypatch.setattr(actions.placement, "read", lambda *_args: saved or None)
+    monkeypatch.setattr(actions.placement, "save", lambda _control, data, _previous: saved.update(data=data))
+    assert actions.placement.run(actions, request, CONFIG)["status"] == "waiting_for_placement"
+
+    partial["fields"]["labels"].append("repo:rbac-config")
+    history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord placement approve"})
+    assert actions.placement.run(
+        actions, {**request, "request_comment_id": "501"}, CONFIG,
+    )["status"] == "placement_accepted"
+    assert [args["issue_key"] for tool, args in writes if tool == "jira_update_issue"] == [blank["key"]]
+
+
+def test_placement_uses_only_the_selected_control_team(jira_store, bot_memory, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, same_team = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    same_team["fields"]["labels"] = ["repo:rbac-config"]
+    framework = coordinator.delegated_implementations()["insights-chrome"]["team_id"]
+    other = issue("RHCLOUD-103", team=framework, labels=[])
+    unowned = issue("RHCLOUD-104", team="", labels=[])
+    store.update({item["key"]: item for item in [other, unowned]})
+    history = control["fields"]["comment"]["comments"]
+    history[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+    result = actions.placement.run(
+        actions, {"control_key": control["key"], "plan_comment_id": "500"}, CONFIG,
+    )
+
+    assert result["status"] == "placement_accepted"
+    assert set(actions.placement.read(control["key"], "RHCLOUD-100")["data"]["rows"]) == {same_team["key"]}
+    assert other["key"] not in history[-1]["body"]
+    assert unowned["key"] not in history[-1]["body"]
+    assert [name for name, _ in writes] == ["jira_add_comment"]
+
+
+@pytest.mark.parametrize("change", ["completed_progress", "open_title", "open_label", "completed_label", "unverified_baseline", "legacy_baseline"])
+def test_plan_continue_checks_remaining_work_against_approved_snapshot(jira_store, bot_memory, monkeypatch, change):
+    store, writes = jira_store
+    monkeypatch.setattr("planner_memory_tools.persist_approved_snapshot", persist_approved_snapshot)
+    monkeypatch.setattr(actions, "require_active_task", require_active_task)
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    control, first = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD, None)
+    control["fields"]["labels"] = [CONFIG[0], "repo:rbac-config", "dev-bot-coordinator:needs-plan"]
+    first["fields"]["labels"] = ["repo:rbac-config"]
+    later = [
+        issue(key, labels=["repo:rbac-config"], links=[blocked_by(first["key"])])
+        for key in ("RHCLOUD-103", "RHCLOUD-104")
+    ]
+    store.update({item["key"]: item for item in later})
+    history = control["fields"]["comment"]["comments"]
+    history[:] = []
+    add_planner_comment(control, [first, *later], {
+        first["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+        **{item["key"]: {"phase": "phase:02", "repository": "rbac-config"} for item in later},
+    })
+    PLANNER_STATES[control["key"]]["validation_manifest"] = {"placement_required": True}
+    identity = {"external_key": control["key"], "source_type": "jira"}
+    task = bot_memory.memory_call("task_add", {
+        **identity, "instance_id": os.environ["BOT_INSTANCE_ID"], "status": "in_progress", "metadata": {},
+    })
+    history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all"})
+    applied = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+    assert applied["handed_off"] == [first["key"]]
+    approved_snapshot = task["metadata"]["approved_plan_snapshot"]
+    assert f" {coordinator.ticket_plan_digest(approved_snapshot)}" in history[-1]["body"]
+
+    first["fields"].update(
+        status={"name": "Release Pending"}, assignee={"accountId": "implementation-bot"},
+        summary="Clarified title after implementation",
+    )
+    if change == "open_title":
+        later[0]["fields"]["summary"] = "New scope for unfinished work"
+    if change == "open_label":
+        later[0]["fields"]["labels"].append("changed-planning-input")
+    if change == "completed_label":
+        first["fields"]["labels"].append("changed-planning-input")
+    if change == "legacy_baseline":
+        task["metadata"] = {"plan_snapshot": approved_snapshot}
+    if change == "unverified_baseline":
+        task["metadata"]["approved_plan_snapshot"][later[0]["key"]]["priority"] = "Unverified metadata"
+    history.append({"id": "502", "author": {"account_id": "reviewer"}, "body": "/coord plan continue"})
+    actions.project_status({"control_key": control["key"], "request_comment_id": "502"}, CONFIG, continue_plan=True)
+
+    expected_handoff = change in {"completed_progress", "legacy_baseline"}
+    for item in later:
+        assert (CONFIG[2] in item["fields"]["labels"]) is expected_handoff
+    if expected_handoff:
+        assert "Sent to implementation · RHCLOUD-103, RHCLOUD-104" in history[-1]["body"]
+    elif change != "open_title":
+        assert "no verified coordinator approval" in history[-1]["body"]
+
+
+def test_placement_proceeds_with_verified_tickets_and_skips_assigned_work(jira_store, bot_memory, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    monkeypatch.setattr(actions, "load_project_repos", coordinator.load_project_repos)
+    control, verified = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD, None)
+    verified["fields"]["labels"] = ["repo:rbac-config"]
+    pending = issue("RHCLOUD-103", team="", labels=["repo:not-configured"])
+    assigned = issue("RHCLOUD-104", labels=[], summary="Document rbac-config")
+    assigned["fields"]["assignee"] = {"accountId": "implementer"}
+    store.update({item["key"]: item for item in [pending, assigned]})
+    history = control["fields"]["comment"]["comments"]
+    history[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]
+
+    result = actions.placement.run(
+        actions, {"control_key": control["key"], "plan_comment_id": "500"}, CONFIG,
+    )
+
+    assert result["status"] == "placement_accepted"
+    assert set(actions.placement.read(control["key"], "RHCLOUD-100")["data"]["rows"]) == {verified["key"]}
+    assert pending["key"] in history[-1]["body"]
+    assert assigned["key"] not in history[-1]["body"]
+    assert "2 ticket(s) will wait for placement" in history[-1]["body"]
+    assert [name for name, _ in writes] == ["jira_add_comment"]
+
+
+def test_approval_and_continue_keep_work_deferred_after_it_gets_placement(jira_store, monkeypatch):
+    store, writes = jira_store
+    monkeypatch.setattr(actions.placement, "enabled", lambda: True)
+    control, verified = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"].pop(TEAM_FIELD, None)
+    verified["fields"]["labels"] = ["repo:rbac-config"]
+    pending = issue("RHCLOUD-103", team="", labels=[])
+    store[pending["key"]] = pending
+    history = control["fields"]["comment"]["comments"]
+    history[:] = []
+    add_planner_comment(control, [verified], {
+        verified["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+    })
+    state = PLANNER_STATES[control["key"]]
+    state["validation_manifest"] = {
+        "placement_required": True,
+        "placement_teams": {"rbac-config": {TEAM_ID: "Console - Access"}},
+        "deferred_placement_keys": [pending["key"]],
+    }
+    history.append({"id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all"})
+
+    result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+
+    assert result["handed_off"] == [verified["key"]]
+    assert set(result["plan_snapshot"]) == {verified["key"]}
+    pending["fields"][TEAM_FIELD] = {"id": TEAM_ID}
+    pending["fields"]["labels"] = ["repo:rbac-config"]
+    history.append({"id": "502", "author": {"account_id": "reviewer"}, "body": "/coord plan continue"})
+    actions.project_status({"control_key": control["key"], "request_comment_id": "502"}, CONFIG, continue_plan=True)
+    assert "No additional implementation tickets are ready to start." in history[-1]["body"]
+    assert "Use /coord plan to include the newly placed tickets." in history[-1]["body"]
+    assert not any(args.get("issue_key") == pending["key"] for _, args in writes)
+
+
+def test_placement_tables_show_existing_repository_labels_as_assigned():
+    rows = {
+        "RHCLOUD-102": {"team": "framework-team", "repos": ["ai-web-clients"]},
+        "RHCLOUD-103": {"team": "framework-team", "repos": []},
+        "RHCLOUD-104": {"team": "framework-team", "repos": []},
+    }
+    pairs = {("framework-team", "insights-chrome"): "Console - Framework"}
+    placement = actions.placement
+    recorded = {"RHCLOUD-103": ["RedHatInsights/insights-chrome"]}
+    proposal = placement.proposal_table(rows, rows, pairs, recorded)
+    status = placement.assignment_table(rows, pairs, placement.gaps(rows, pairs), repo_labels=recorded)
+
+    for table in (proposal, status):
+        assert "ai-web-clients | Repository assigned · Repository is outside the configured catalog |" in table
+        assert "RedHatInsights/insights-chrome | Repository assigned · Add one configured short" in table
+    unassigned = next(line for line in proposal.splitlines() if "| RHCLOUD-104 |" in line)
+    assert unassigned.endswith("| Needs input | — |")
 
 
 def test_information_tables_handle_empty_lists_and_media_only_descriptions():
@@ -2227,8 +2706,10 @@ def test_placement_failures_have_one_jira_receipt(jira_store, bot_memory, monkey
     store, writes = jira_store
     monkeypatch.setattr(actions.placement, "enabled", lambda: True)
     control = store["RHCLOUD-101"]
+    control["fields"].pop(TEAM_FIELD, None)
     child = store["RHCLOUD-102"]
     child["fields"]["labels"] = []
+    child["fields"].pop(TEAM_FIELD)
     store["RHCLOUD-100"]["fields"]["labels"] = ["repo:rbac-config"]
     items = control["fields"]["comment"]["comments"]
     items[:] = [{"id": "500", "author": {"account_id": "reviewer"}, "body": "/coord plan"}]

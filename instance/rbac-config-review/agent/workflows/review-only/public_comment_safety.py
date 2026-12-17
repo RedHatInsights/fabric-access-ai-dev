@@ -57,7 +57,7 @@ def _is_payment_card(value: str) -> bool:
     return total % 10 == 0
 
 
-def ensure_public_content(text: object, label: str = "Comment") -> None:
+def ensure_public_content(text: object, label: str = "Comment", *, allow_email_addresses: bool = False) -> None:
     """Fail closed on known credential forms without echoing matched text.
 
     This checks common credentials and a few high-confidence personal/payment
@@ -71,12 +71,13 @@ def ensure_public_content(text: object, label: str = "Comment") -> None:
             raise PublicContentError(
                 f"{label} contains recognizable {name}; remove the value before publication"
             )
-    for match in _EMAIL.finditer(text):
-        domain = match.group("domain").casefold()
-        if domain not in _RESERVED_EMAIL_DOMAINS and not domain.endswith((".example", ".invalid", ".test")):
-            raise PublicContentError(
-                f"{label} contains an email address; remove it before publication"
-            )
+    if not allow_email_addresses:
+        for match in _EMAIL.finditer(text):
+            domain = match.group("domain").casefold()
+            if domain not in _RESERVED_EMAIL_DOMAINS and not domain.endswith((".example", ".invalid", ".test")):
+                raise PublicContentError(
+                    f"{label} contains an email address; remove it before publication"
+                )
     if any(_is_payment_card(match.group()) for match in _CARD_NUMBER.finditer(text)):
         raise PublicContentError(
             f"{label} contains a recognizable payment-card number; remove it before publication"

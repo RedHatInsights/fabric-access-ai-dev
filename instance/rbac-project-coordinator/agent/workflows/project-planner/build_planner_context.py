@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote, urlsplit
 REVIEW_AGENT = Path(__file__).resolve().parents[4] / "rbac-config-review" / "agent"
 sys.path.insert(0, str(REVIEW_AGENT / "workflows" / "review-only"))
 from build_context import ContextError, fetch_doc, update_related_repo  # noqa: E402
-from review_config import github_repo_url, load_config  # noqa: E402
+from review_config import load_config  # noqa: E402
 
 MAX_DOC_FILES = 20
 MAX_DOC_BYTES = 128 * 1024
@@ -124,6 +124,10 @@ def repository_label_hints(request: dict) -> list[str]:
         for label in issue.get("repo_labels", [])
         if isinstance(label, str) and label.startswith("repo:")
     }
+    labels.update(
+        f"repo:{repo}" for split in request.get("split_recommendations", {}).values()
+        for repo in split["repositories"]
+    )
     return sorted(labels)
 
 
@@ -307,12 +311,16 @@ def read_git_docs(request: dict, source: dict, location: str, directory: Path) -
         return [], [*warnings, f"Could not load project documentation `{location}` for {source.get('key', 'the control ticket')}: {exc}."]
 
 
-def review_sources(labels: list[str], directory: Path) -> tuple[list[dict], list[dict], list[str]]:
+def review_sources(
+    labels: list[str], directory: Path, *, project_repos: dict | None = None,
+) -> tuple[list[dict], list[dict], list[str]]:
     if not labels:
         return [], [], []
     try:
         config = load_config(REVIEW_AGENT / "review-context.yaml")["repositories"]
-        allowlist = json.loads((REVIEW_AGENT / "project-repos.json").read_text())
+        allowlist = project_repos if project_repos is not None else json.loads(
+            (REVIEW_AGENT / "project-repos.json").read_text(),
+        )
     except SAFE_ERRORS as exc:
         return [], [], [f"Could not load review context configuration: {exc}."]
 
@@ -322,7 +330,7 @@ def review_sources(labels: list[str], directory: Path) -> tuple[list[dict], list
     for label in labels:
         key = label.removeprefix("repo:")
         entry = allowlist.get(key)
-        if not entry:
+        if not entry or not entry.get("upstream"):
             warnings.append(f"Repository label `{label}` is absent from the review repository allowlist.")
             continue
         profile = config.get(key, {})
@@ -331,8 +339,15 @@ def review_sources(labels: list[str], directory: Path) -> tuple[list[dict], list
             *profile.get("related", []),
         ]
         for item in entries:
-            repo = github_repo_url(item["url"])
-            result = repos.setdefault(repo, {"repo": repo, "relationships": []})
+            try:
+                url, ref, folder, web_prefix, kind = docs_location(item["url"])
+                if ref != "HEAD" or folder or kind != "tree":
+                    raise ValueError("expected a repository URL")
+            except ValueError:
+                warnings.append(f"Could not load repository context for `{item['id']}`: invalid repository URL.")
+                continue
+            repo = urlsplit(url).path.lstrip("/")
+            result = repos.setdefault(url, {"repo": repo, "url": url, "web_prefix": web_prefix, "relationships": []})
             relationship = item["relationship"]
             if relationship not in result["relationships"]:
                 result["relationships"].append(relationship)
@@ -341,10 +356,13 @@ def review_sources(labels: list[str], directory: Path) -> tuple[list[dict], list
 
     def checkout(index: int, entry: dict) -> dict:
         repo = entry["repo"]
-        url = f"https://github.com/{repo}"
+        url = entry["url"]
         destination = directory / "repos" / str(index)
         sha = update_related_repo(url, destination)
-        return {**entry, "path": str(destination), "sha": sha, "url": f"{url}/tree/{sha}"}
+        return {
+            "repo": entry["repo"], "relationships": entry["relationships"], "path": str(destination),
+            "sha": sha, "url": f"{url}{entry['web_prefix']}/tree/{sha}",
+        }
 
     def fetch(index: int, url: str, name: str) -> dict:
         content, permalink = fetch_doc(url)
@@ -437,6 +455,8 @@ def build_context(
         "agent_routes": request["agent_routes"],
         **({"placement_required": True} if request.get("placement_required") else {}),
         **({"placement_teams": request["placement_teams"]} if "placement_teams" in request else {}),
+        **({"deferred_placement_keys": request["deferred_placement_keys"]} if "deferred_placement_keys" in request else {}),
+        **({"split_recommendations": request["split_recommendations"]} if "split_recommendations" in request else {}),
         **({"delegated_implementations": request["delegated_implementations"]}
            if request.get("delegated_implementations") else {}),
         "focus": request["focus"],

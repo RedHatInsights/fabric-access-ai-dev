@@ -210,6 +210,14 @@ def test_clarification_label_follows_current_repository_review(modules, monkeypa
     state_module = importlib.import_module("planner_task_document_state")
     children = [{"key": "RHCLOUD-102", "labels": []}, {"key": "RHCLOUD-103", "labels": ["dev-bot-needs-info"]}]
     snapshot_hash = helper.ticket_plan_digest(helper.planner_ticket_snapshot(children, "customfield_1"))
+    active = {
+        "key": "RHCLOUD-104",
+        "status": "In Progress",
+        "assignee": {"accountId": "implementer"},
+        "labels": ["dev-bot-needs-info"],
+    }
+    children.append(active)
+    monkeypatch.setattr(actions.placement, "enabled", lambda: False)
     candidate = {
         "tickets": [{"ticket_id": "RHCLOUD-102", "repository": None},
                     {"ticket_id": "RHCLOUD-103", "repository": "rbac-config"}],

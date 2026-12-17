@@ -253,12 +253,14 @@ def test_planner_rejects_control_team_different_from_catalog(planner, jira, monk
 @pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted", "human-only", "closed", "placed"])
 def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tmp_path, repository_form):
     store, _ = jira
+    store["RHCLOUD-102"]["fields"]["description"] += "\nContact planner-owner@support.example.com."
     repository = "insights-rbac" if repository_form == "fullsend" else "rbac-config"
     store["RHCLOUD-100"]["fields"]["labels"] = [f"repo:{repository}"]
     exempt = repository_form in {"human-only", "closed"}
     if exempt:
         monkeypatch.setattr(planner.placement, "enabled", lambda: True)
         control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+        control["fields"][TEAM_FIELD] = None
         child["fields"][TEAM_FIELD] = None
         if repository_form == "closed":
             child["fields"]["status"]["name"] = "Closed"
@@ -279,7 +281,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     if repository_form == "placed":
         store["RHCLOUD-102"]["fields"]["labels"] = [f"repo:{repository}"]
         monkeypatch.setattr(planner.placement, "enabled", lambda: True)
-        monkeypatch.setattr(planner.placement, "require_accepted", lambda *_args: None)
+        monkeypatch.setattr(planner.placement, "require_accepted", lambda *_args: {"rows": {"RHCLOUD-102": {}}})
     monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
     builder = importlib.import_module("build_planner_context")
     monkeypatch.setattr(builder, "update_related_repo", lambda url, destination: "deadbeef")
@@ -345,16 +347,13 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         plan["questions"] = [{
             "id": "Q-1", "question": "Who owns publication of this guide?", "ticket_ids": ["RHCLOUD-102"],
         }]
-    assert planner.validate_plan(plan, manifest) == []
     if repository_form == "closed":
-        for action in ("refine", "split", "remove_from_epic"):
-            ticket = plan["tickets"][0]
-            plan["diff"] = [{"id": "D1", "ticket_id": ticket["id"], "operation": action, "summary": "Edit ticket"}]
-            assert f"D1 cannot {action} completed ticket RHCLOUD-102" in planner.validate_plan(plan, manifest)
-            ticket["action"] = action
-            assert f"RHCLOUD-102 is completed and cannot use action {action}" in planner.validate_plan(plan, manifest)
-            ticket["action"] = "keep"
-        plan["diff"] = []
+        assert manifest["implementation_tickets"] == []
+        assert "plan references Jira tickets outside the current snapshot: RHCLOUD-102" in planner.validate_plan(
+            plan, manifest,
+        )
+        return
+    assert planner.validate_plan(plan, manifest) == []
     manifest_path.with_name("plan.v1.yaml").write_text(json.dumps(plan))
     review_path = manifest_path.with_name("repository-review.yaml")
     if not manifest.get("placement_required"):
@@ -1238,6 +1237,64 @@ def test_planner_starts_from_version_one_after_a_verified_reset(planner, coordin
     assert request["plan_version"] == 1
     assert request["focus"] == "fresh scope"
     assert request["prior_questions"] == request["answers"] == []
+
+
+@pytest.mark.parametrize(("status", "assignee", "planned"), [
+    ("Closed", None, False),
+    ("Release Pending", None, False),
+    ("Code Review", None, False),
+    ("In Progress", {"accountId": "human"}, False),
+    ("In Progress", {"displayName": "Unassigned"}, True),
+    ("New", {"accountId": "human"}, True),
+])
+def test_planner_inventory_contains_work_still_in_scope(planner, jira, status, assignee, planned):
+    store, _ = jira
+    child = store["RHCLOUD-102"]
+    child["fields"].update(status={"name": status}, assignee=assignee)
+
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+
+    expected = [child["key"]] if planned else []
+    assert [ticket["key"] for ticket in request["implementation_tickets"]] == expected
+    assert list(request["ticket_snapshot"]) == expected
+
+
+def test_partial_placement_limits_planner_inventory(planner, jira, monkeypatch):
+    store, _ = jira
+    monkeypatch.setattr(planner.placement, "enabled", lambda: True)
+    control, placed = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    control["fields"][TEAM_FIELD] = None
+    placed["fields"]["labels"] = ["repo:rbac-config"]
+    from copy import deepcopy
+
+    unplaced = deepcopy(placed)
+    unplaced["key"] = "RHCLOUD-103"
+    unplaced["fields"]["labels"] = []
+    store[unplaced["key"]] = unplaced
+    split = deepcopy(unplaced)
+    split["key"] = "RHCLOUD-104"
+    store[split["key"]] = split
+    recommendations = {split["key"]: {
+        "assignment": {"team": TEAM_ID, "repos": []},
+        "repositories": ["insights-rbac", "rbac-config"], "evidence": "Both repositories need changes.",
+    }}
+    rows = {placed["key"]: {"team": TEAM_ID, "repos": ["rbac-config"]}}
+    planner.placement.save(control, {
+        "control": control["key"], "parent": "RHCLOUD-100", "request": "504",
+        "command": "504", "accepted": True, "before": rows, "rows": rows,
+        "split_recommendations": recommendations,
+    }, None)
+    control["fields"]["comment"]["comments"].append({
+        "id": "505", "author": {"account_id": "jira-bot"},
+        "body": "Coordinator action: placement-ready-504-504",
+    })
+
+    request = planner.current_request(control["key"], "504", "RHCLOUD-100")
+
+    assert list(request["ticket_snapshot"]) == [placed["key"], split["key"]]
+    assert [ticket["key"] for ticket in request["implementation_tickets"]] == [placed["key"], split["key"]]
+    assert request["split_recommendations"] == recommendations
+    assert request["deferred_placement_keys"] == [unplaced["key"]]
 
 
 def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):

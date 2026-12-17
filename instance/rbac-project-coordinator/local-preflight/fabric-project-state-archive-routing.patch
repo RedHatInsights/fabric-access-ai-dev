@@ -1,0 +1,34 @@
+diff --git a/packages/preflights/src/preflights/fabric-project-state/index.ts b/packages/preflights/src/preflights/fabric-project-state/index.ts
+index 1d39513..3f846cf 100644
+--- a/packages/preflights/src/preflights/fabric-project-state/index.ts
++++ b/packages/preflights/src/preflights/fabric-project-state/index.ts
+@@ -465,9 +465,9 @@ export const fabricProjectState = definePreflight({
+         ]);
+         // Jira search can return stale candidates. Verify the control label again.
+         if (!labels(control).includes(controlLabel)) continue;
+-        const controlStatus = statusName(control);
+-        const closed = CLOSED_CONTROL_STATUSES.has(controlStatus.toLowerCase());
+-        if (!closed && COMPLETE.has(controlStatus.toLowerCase())) continue;
++        const controlStatus = statusName(control).trim().toLowerCase();
++        const closed = CLOSED_CONTROL_STATUSES.has(controlStatus);
++        if (!closed && COMPLETE.has(controlStatus)) continue;
+         operation = `read coordinator task for ${controlKey}`;
+         const task = await ctx.memory.getTaskByKey(controlKey, {
+           scopeByInstance: true,
+@@ -477,11 +477,11 @@ export const fabricProjectState = definePreflight({
+           throw new Error("Memory returned a task outside this instance");
+         if (task?.status === "archived") continue;
+         if (closed) {
+-          if (task) {
+-            operation = `archive closed coordinator task for ${controlKey}`;
+-            await ctx.memory.archiveClosedJiraTask(controlKey, controlStatus);
+-          }
+-          continue;
++          if (!task) continue;
++          return {
++            status: "start",
++            content: JSON.stringify({ archive_closed: { control_key: controlKey } }),
++          };
+         }
+         if (isPausedTask(task)) continue;
+         if (!botId) {
