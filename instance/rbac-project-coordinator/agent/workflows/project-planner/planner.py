@@ -32,6 +32,8 @@ from coordinator_helpers import (  # noqa: E402
     delegated_implementations,
     get_issue_with_history,
     is_bot_authored,
+    is_complete,
+    is_planning_ticket,
     is_plan_repo_label,
     key_of,
     labels,
@@ -46,6 +48,7 @@ from coordinator_helpers import (  # noqa: E402
     is_control_ticket,
     linked_issues,
     planner_ticket_snapshot,
+    requires_placement,
     search_all,
     status_name,
     ticket_plan_digest,
@@ -437,28 +440,23 @@ def current_request(
     parent_context = issue_context(parent_issue, team_field_id)
     control_context = issue_context(control, team_field_id)
     implementation_tickets = []
+    deferred_placement_keys = []
+    split_recommendations = {}
     ticket_snapshot_hash = ""
     ticket_snapshot = {}
     if re.fullmatch(r"customfield_\d+", team_field_id):
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
-        children = implementation_children(siblings, control, team_field_id, control_label)
+        children = implementation_children(
+            siblings, control, team_field_id, control_label, team_scoped=placement.enabled(),
+        )
         control_keys = {key_of(control)} | {
             key_of(item) for item in siblings
             if parent_key(item) == parent and is_control_ticket(item, control_label)
         }
-        obsolete_questions = {
-            item["id"] for item in prior_questions
-            if item.get("ticket_ids") and control_keys.issuperset(item["ticket_ids"])
-        }
-        prior_questions = [item for item in prior_questions if item["id"] not in obsolete_questions]
-        answers = {key: answer for key, answer in answers.items() if key not in obsolete_questions}
-        carried_resolutions = [
-            record for record in carried_resolutions
-            if record["resolution"]["question_id"] not in obsolete_questions
-        ]
+        planning_children = [item for item in children if is_planning_ticket(item)]
         if placement.enabled():
             try:
-                placement.require_accepted(
+                confirmation = placement.require_accepted(
                     control, comment_id, children, team_field_id,
                     placement.catalog_pairs(bot_registry(), load_project_repos(), team_field_id, team["jira-project"]),
                 )
@@ -472,11 +470,39 @@ def current_request(
                         "next_steps": ["Review the Jira Team and repo labels, then post /coord placement status."],
                     }, require_config())
                 raise
-        implementation_tickets = [
-            issue_context(item, team_field_id, team)
-            for item in children
+            verified = confirmation["rows"]
+            live = placement.assignments(children, team_field_id)
+            split_recommendations = {
+                key: split for key, split in confirmation.get("split_recommendations", {}).items()
+                if key in live
+            }
+            deferred_placement_keys = sorted(live.keys() - verified.keys() - split_recommendations.keys())
+            planning_children = [
+                item for item in planning_children
+                if not requires_placement(item) or key_of(item) in verified or key_of(item) in split_recommendations
+            ]
+        planning_keys = {key_of(item) for item in planning_children}
+        epic_children = implementation_children(siblings, control, team_field_id, control_label, team_scoped=False)
+        skipped_keys = {key_of(item) for item in epic_children} - planning_keys
+        completed_keys = {key_of(item) for item in epic_children if is_complete(item)}
+        obsolete_questions = {
+            item["id"] for item in prior_questions
+            if item.get("ticket_ids") and (
+                control_keys.issuperset(item["ticket_ids"])
+                or skipped_keys.intersection(item["ticket_ids"])
+            )
+        }
+        prior_questions = [item for item in prior_questions if item["id"] not in obsolete_questions]
+        answers = {key: answer for key, answer in answers.items() if key not in obsolete_questions}
+        carried_resolutions = [
+            record for record in carried_resolutions
+            if record["resolution"]["question_id"] not in obsolete_questions
         ]
-        ticket_snapshot = planner_ticket_snapshot(children, team_field_id)
+        implementation_tickets = [issue_context(item, team_field_id, team) for item in planning_children]
+        for context in [parent_context, control_context, *implementation_tickets]:
+            context["blockers"] = [key for key in context["blockers"] if key not in completed_keys]
+            context["related"] = [key for key in context["related"] if key not in skipped_keys]
+        ticket_snapshot = planner_ticket_snapshot(planning_children, team_field_id)
         ticket_snapshot_hash = ticket_plan_digest(ticket_snapshot)
     if previous_review and previous_review.get("ticket_snapshot_hash") != ticket_snapshot_hash:
         previous_review = None
@@ -506,11 +532,13 @@ def current_request(
     implementation = implementation_bot()
     catalog = bot_registry()
     placement_teams = {}
+    scope_team = control_context.get("team_id")
     if placement.enabled():
         for (owner_id, repo), name in placement.catalog_pairs(
             catalog, load_project_repos(), team_field_id, team["jira-project"],
         ).items():
-            placement_teams.setdefault(repo, {})[owner_id] = name
+            if not scope_team or owner_id == scope_team:
+                placement_teams.setdefault(repo, {})[owner_id] = name
     agent_name = next(name for name, agent in catalog["agents"].items() if agent == implementation)
     native_repositories = set(load_project_repos()) & coordinator_repositories() & {
         repo["name"] for repo in implementation["repositories"]
@@ -547,6 +575,8 @@ def current_request(
         "comment_id": comment_id,
         **({"placement_required": True, "placement_teams": placement_teams} if placement.enabled() else {}),
         "plan_version": plan_version,
+        **({"deferred_placement_keys": deferred_placement_keys} if deferred_placement_keys else {}),
+        **({"split_recommendations": split_recommendations} if split_recommendations else {}),
         "control": control_context,
         "parent": parent_context,
         "implementation_tickets": implementation_tickets,
@@ -619,6 +649,8 @@ def planner_validation_manifest(manifest: dict) -> dict:
         "control_team_id": (manifest.get("team") or {}).get("jira_team_id", ""),
         **({"placement_required": True} if manifest.get("placement_required") else {}),
         **({"placement_teams": manifest["placement_teams"]} if "placement_teams" in manifest else {}),
+        **({"deferred_placement_keys": manifest["deferred_placement_keys"]} if "deferred_placement_keys" in manifest else {}),
+        **({"split_recommendations": manifest["split_recommendations"]} if "split_recommendations" in manifest else {}),
         "parent": {"key": manifest.get("parent_key") or parent.get("key")},
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),

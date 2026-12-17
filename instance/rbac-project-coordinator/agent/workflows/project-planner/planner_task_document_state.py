@@ -100,6 +100,8 @@ def validate_state(
     }
     if snapshot_keys != implementation_keys:
         raise TaskDocumentError("Planner validation manifest and ticket snapshot cover different Jira tickets")
+    if snapshot_keys.intersection(manifest.get("deferred_placement_keys", [])):
+        raise TaskDocumentError("Planner ticket snapshot includes work still waiting for placement")
     if value["status"] == "mapping":
         if value["plan"] is not None or value["repository_review"] is not None or "publication_input" in value:
             raise TaskDocumentError("Repository-mapping state cannot contain a plan")
@@ -173,7 +175,9 @@ def validate_state(
     # The schema checks the publication fingerprint as a SHA-256 digest.
     # Scan the remaining content for recognizable credentials and personal data.
     scannable = {key: item for key, item in value.items() if key != "publication_input"}
-    ensure_public_content(json.dumps(scannable, ensure_ascii=False), "Stored planner state")
+    ensure_public_content(
+        json.dumps(scannable, ensure_ascii=False), "Stored planner state", allow_email_addresses=True,
+    )
     return value
 
 

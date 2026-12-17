@@ -36,10 +36,8 @@ def bot_memory(monkeypatch):
             return task
         if tool == "task_update":
             task = tasks[task_key]
-            if arguments.get("only_if_active") and (
-                task["status"] in {"paused", "archived"} or task.get("paused_reason")
-            ):
-                return None
+            if "status" in arguments:
+                task["status"] = arguments["status"]
             if "paused_reason" in arguments:
                 task.update(status="paused", paused_reason=arguments["paused_reason"])
             task.setdefault("metadata", {}).update(arguments.get("metadata") or {})

@@ -172,6 +172,7 @@ def validate_plan(
         tickets = []
     existing_by_key = {str(item.get("key")): item for item in manifest.get("implementation_tickets", [])}
     existing = set(existing_by_key)
+    split_recommendations = manifest.get("split_recommendations", {})
     completed = {
         key for key, item in existing_by_key.items() if is_complete(item)
     } if not allow_legacy_completed_edits else set()
@@ -198,7 +199,10 @@ def validate_plan(
             errors.append(f"{ticket_id} is completed and cannot use action {action}")
         if not str(ticket.get("summary") or "").strip() or not str(ticket.get("description") or "").strip():
             errors.append(f"{ticket_id or 'ticket'} needs a summary and description")
+        split_recommended = ticket_id in split_recommendations
         if excluded_from_execution(ticket):
+            if split_recommended:
+                errors.append(f"{ticket_id} must address its repository split recommendation")
             excluded.add(ticket_id)
             routing = ticket["routing"]
             if action != "keep" or ticket_id not in existing:
@@ -238,6 +242,11 @@ def validate_plan(
         question_blocked_human = (
             ticket_id in question_ticket_ids and routing.get("lane") == "human"
         )
+        if split_recommended and (
+            (action != "split" and not (action == "keep" and question_blocked_human))
+            or routing.get("lane") != "human" or routing.get("repository") is not None
+        ):
+            errors.append(f"{ticket_id} must be a human-owned split parent without a repository, or raise a blocking question")
         if not isinstance(readiness, dict) or not readiness_checks.issubset(readiness):
             errors.append(f"{ticket_id or 'ticket'} needs all Definition of Ready checks")
         elif any(not isinstance(readiness.get(check), bool) for check in readiness_checks):
@@ -255,7 +264,7 @@ def validate_plan(
         if action == "split" and routing.get("lane") != "human":
             errors.append(f"{ticket_id} is a split parent and must remain human-owned until its child work is complete")
         repository = routing.get("repository")
-        if repository is None and (question_blocked_human or (exempt and routing.get("lane") == "human")):
+        if repository is None and (question_blocked_human or split_recommended or (exempt and routing.get("lane") == "human")):
             pass
         elif (not isinstance(repository, str)
                 or repository not in set(manifest.get("available_repositories", []))):
@@ -270,7 +279,7 @@ def validate_plan(
             elif (not isinstance(repository, str) or not isinstance(ticket_team_id, str)
                   or ticket_team_id not in placement_teams.get(repository, {})):
                 errors.append(f"{ticket_id} needs a routing.team_id supported by its Jira repository")
-        if existing_ticket and manifest.get("placement_required") and (
+        if existing_ticket and manifest.get("placement_required") and not split_recommended and (
             not exempt or repository is not None
         ) and existing_ticket.get("repo_labels") != [f"repo:{repository}"]:
             errors.append(f"{ticket_id} routing must preserve its confirmed Jira repository placement")
@@ -357,6 +366,14 @@ def validate_plan(
                 errors.append(f"split parent {ticket_id} needs at least one child ticket")
             if any(child_id not in dependencies for child_id in children):
                 errors.append(f"split parent {ticket_id} must depend on each child ticket")
+            if ticket_id in split_recommendations:
+                child_repositories = {
+                    route["repository"] for child_id in children
+                    if isinstance(route := tickets_by_id[child_id].get("routing"), dict)
+                    and isinstance(route.get("repository"), str)
+                }
+                if len(child_repositories) < 2:
+                    errors.append(f"{ticket_id} repository split needs child work in at least two repositories")
 
     questions = plan.get("questions")
     if not isinstance(questions, list):
