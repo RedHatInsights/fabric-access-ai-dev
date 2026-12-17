@@ -94,12 +94,25 @@ def save(control, data, previous):
     ensure_task_record(control_key, str(value(control, "summary") or control_key), epic_key)
     memory, cleanup = resolve_memory_tools()
     try:
-        args = {"external_key": control_key, "name": NAME, "source_type": "jira", "data": data}
+        identity = {"external_key": control_key, "name": NAME, "source_type": "jira"}
+        args = {**identity, "data": data}
         if previous is None:
-            return memory("task_document_create", args)
-        return memory("task_document_update", {
-            **args, "expected_id": previous["id"], "expected_revision": previous["revision"],
-        })
+            saved = memory("task_document_create", args)
+        else:
+            saved = memory("task_document_update", {
+                **args, "expected_id": previous["id"], "expected_revision": previous["revision"],
+            })
+        # A lost response or a competing identical write can leave the intended
+        # document in place even when the MCP client returns None.
+        if saved is None:
+            saved = memory("task_document_get", identity)
+        if (
+            not isinstance(saved, dict) or saved.get("name") != NAME or saved.get("data") != data
+            or type(saved.get("id")) is not int or saved["id"] < 1
+            or type(saved.get("revision")) is not int or saved["revision"] < 1
+        ):
+            raise RuntimeError("Bot Memory did not confirm the placement document write")
+        return saved
     finally:
         cleanup()
 
@@ -419,7 +432,7 @@ def run(actions, request, config):
                 "command": None, "accepted": False, "before": live, "rows": rows,
             }
             try:
-                save(control, previous, stored)
+                stored = save(control, previous, stored)
             except Exception:
                 return failed("Bot Memory could not save the proposed placement.")
         rows = previous["rows"]
