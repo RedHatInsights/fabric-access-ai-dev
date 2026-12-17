@@ -1157,8 +1157,11 @@ def test_status_graph_groups_jira_dependencies_by_phase(jira_store):
     actions.project_status({"control_key": control["key"], "request_comment_id": "600"}, CONFIG)
     body = writes[0][1]["comment"]
     assert "**Phase 1**\n\n- RHCLOUD-104" in body
-    assert "**Phase 2**\n\n- RHCLOUD-102\n    - RHCLOUD-103\n        - RHCLOUD-104 (Phase 1)" in body
-    assert "**Unphased**\n\n- RHCLOUD-105\n    - RHCLOUD-998 (outside this Epic's work tickets)" in body
+    assert (
+        "**Phase 2**\n\n- RHCLOUD-102\n"
+        "\u2003\u2003• RHCLOUD-103\n\u2003\u2003\u2003\u2003• RHCLOUD-104 (Phase 1)"
+    ) in body
+    assert "**Unphased**\n\n- RHCLOUD-105\n\u2003\u2003• RHCLOUD-998 (outside this Epic's work tickets)" in body
 
 
 def test_status_graph_terminates_on_circular_jira_links():
@@ -1166,7 +1169,7 @@ def test_status_graph_terminates_on_circular_jira_links():
         issue("RHCLOUD-102", links=[blocked_by("RHCLOUD-103")]),
         issue("RHCLOUD-103", links=[blocked_by("RHCLOUD-102")]),
     ]
-    assert "        - RHCLOUD-102 (circular dependency)" in actions.dependency_graph(tickets, limit=9_000)
+    assert "\u2003\u2003\u2003\u2003• RHCLOUD-102 (circular dependency)" in actions.dependency_graph(tickets, limit=9_000)
 
 
 def test_list_agents_shows_cross_team_catalog_and_repository_bullets(jira_store, monkeypatch):

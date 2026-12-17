@@ -133,7 +133,10 @@ def dependency_graph(issues: list[dict], *, limit: int) -> str:
                         tickets[node]["blockers"], key=lambda blocker: ticket_key_order({"key": blocker}), reverse=True,
                     )
                     stack.extend((blocker, (*ancestors, node)) for blocker in blockers)
-                line = f"{'    ' * len(ancestors)}- {table_cell(node)}{detail}"
+                # The Jira MCP Markdown converter only recognizes top-level lists.
+                # Use visible indentation and a bullet for child rows in Jira.
+                bullet = "\u2003\u2003" * len(ancestors) + "• " if ancestors else "- "
+                line = f"{bullet}{table_cell(node)}{detail}"
                 size += comment_units(line) + 1
                 if size > limit - 160:
                     return "\n".join(lines).rstrip() + "\n\nMore dependencies omitted to fit this Jira comment."
