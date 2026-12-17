@@ -71,7 +71,7 @@ def accept_one(manifest, report, ident="F1"):
 
 
 def assert_comment_card(body, ident="F1", status="Pending", dimension=None):
-    assert f"<summary>{evidence.STATUS_ICONS[status]} · <code>{ident}</code> ·" in body
+    assert f"<summary><code>{ident}</code> · {evidence.STATUS_ICONS[status]} ·" in body
     assert '<table>\n<tbody><tr><td width="720">' in body
     if dimension is not None:
         assert f"<strong>Review dimension</strong><br>{dimension}</p>" in body
@@ -107,13 +107,15 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
     body = evidence.render_status_review(manifest, [first, comment, accepted, addressed, rejected], 2)
 
     assert "⏳ **2**　·　👍 **1**　·　✅ **1**　·　✕ **1**" in body
-    assert "🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ **20%**　·　⬜ **80%**<br>\n✅ **1**　·　⬜ **4**" in body
-    assert "<summary>⏳ · <code>F1</code> · 🔶 ·" in body
-    assert "<summary>⏳ · <code>C1</code> · <strong>" in body
+    assert "🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ **20%**<br>\n✅ **1**　·　⬜ **4**" in body
+    assert "<summary><code>F1</code> · ⏳ · 🔶 ·" in body
+    assert "<summary><code>C1</code> · ⏳ · <strong>" in body
     assert '<a href="https://github.com/alice"><img ' in body
     assert 'alt="Human (@alice)"' in body
     assert body.count('<table>\n<tbody><tr><td width="720">') == 5
     assert body.count("<tr>") == 5
+    assert body.count("</summary>\n\n<br>\n\n<table>") == 5
+    assert body.count("</details>\n\n---\n\n<details>") == 4
     assert "<blockquote>" not in body
     assert '<a href="review-comment:F1">Thread</a>' in body
     assert f'/blob/{"b" * 40}/api/permissions.py#L1' in body
@@ -128,9 +130,9 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
 
 
 @pytest.mark.parametrize(("statuses", "progress"), [
-    ([], "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **—**　·　⬜ **—**<br>\n✅ **0**　·　⬜ **0**"),
-    (["addressed"], "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 **100%**　·　⬜ **0%**<br>\n✅ **1**　·　⬜ **0**"),
-    (["addressed", "open", "open"], "🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ **33%**　·　⬜ **67%**<br>\n✅ **1**　·　⬜ **2**"),
+    ([], "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **—**<br>\n✅ **0**　·　⬜ **0**"),
+    (["addressed"], "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 **100%**<br>\n✅ **1**　·　⬜ **0**"),
+    (["addressed", "open", "open"], "🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ **33%**<br>\n✅ **1**　·　⬜ **2**"),
 ])
 def test_progress_handles_empty_complete_and_fractional_reviews(tmp_path, statuses, progress):
     manifest = snapshot(tmp_path)

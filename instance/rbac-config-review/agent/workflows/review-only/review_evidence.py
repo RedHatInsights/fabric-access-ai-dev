@@ -1032,7 +1032,7 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
     severity = _severity_icon(item, manifest)
     priority = f" · {severity}" if severity else ""
     summary = (
-        f"{STATUS_ICONS[status]} · <code>{html_escape(ident, quote=False)}</code>{priority} · "
+        f"<code>{html_escape(ident, quote=False)}</code> · {STATUS_ICONS[status]}{priority} · "
         f"<strong>{html_escape(claim, quote=False)}</strong> · {source_html}"
     )
     location = _location_link(item, manifest)
@@ -1115,7 +1115,7 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
             paragraphs.append(f"<h3>🔎 Assessment</h3>\n<p>{content[len(assessment):]}</p>")
         else:
             paragraphs.append(f"<p>{content}</p>")
-    return ["<details>", f"<summary>{summary}</summary>", "", "<table>",
+    return ["<details>", f"<summary>{summary}</summary>", "", "<br>", "", "<table>",
             '<tbody><tr><td width="720">', *paragraphs,
             "</td></tr></tbody></table>", "", "</details>"]
 
@@ -1130,11 +1130,12 @@ def review_comment_statuses(findings: list[dict]) -> list[tuple[dict, str]]:
 def review_comments(findings: list[dict], manifest: dict) -> list[str]:
     lines = []
     for item, _ in review_comment_statuses(findings):
+        if lines:
+            lines.extend(["", "---", ""])
         lines.extend(render_review_comment(item, manifest))
-        lines.append("")
     if not lines:
         return ["No review comments."]
-    return lines[:-1]
+    return lines
 
 
 def verification_status_line(manifest: dict, command_ids: list[int], verified_at: datetime) -> str:
@@ -1174,10 +1175,10 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
     if total:
         percent = (addressed * 100 + total // 2) // total
         filled = (addressed * 10 + total // 2) // total
-        percentages = f"**{percent}%**　·　⬜ **{100 - percent}%**"
+        percentage = f"**{percent}%**"
     else:
         filled = 0
-        percentages = "**—**　·　⬜ **—**"
+        percentage = "**—**"
     progress = "🟩" * filled + "⬜" * (10 - filled)
     progress_counts = f"✅ **{addressed}**　·　⬜ **{unaddressed}**"
     lines = [
@@ -1189,7 +1190,7 @@ def render_status_review(manifest: dict, findings: list[dict], review_number: in
         "",
         counts,
         "",
-        f"{progress} {percentages}<br>",
+        f"{progress} {percentage}<br>",
         progress_counts,
         "",
         *review_comments(findings, manifest),
