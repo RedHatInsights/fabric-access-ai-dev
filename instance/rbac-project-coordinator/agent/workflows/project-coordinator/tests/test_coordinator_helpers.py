@@ -2727,7 +2727,8 @@ def test_placement_failures_have_one_jira_receipt(jira_store, bot_memory, monkey
 
     def memory_tool(tool, args):
         if tool == failed_tool:
-            raise RuntimeError("MCP write failed")
+            # The real Python MCP client returns None for tool errors.
+            return None
         return memory_call(tool, args)
 
     monkeypatch.setattr(bot_memory, "memory_call", memory_tool)
@@ -2748,3 +2749,27 @@ def test_placement_failures_have_one_jira_receipt(jira_store, bot_memory, monkey
     count = len(writes)
     actions.placement.run(actions, request, CONFIG)
     assert len(writes) == count
+
+
+def test_placement_can_confirm_a_proposal_using_its_saved_revision(jira_store, bot_memory, monkeypatch):
+    store, _ = jira_store
+    control = store["RHCLOUD-101"]
+    row = {"team": TEAM_ID, "repos": ["rbac-config"]}
+    proposal = {
+        "control": control["key"], "parent": "RHCLOUD-100", "request": "500",
+        "command": None, "accepted": False, "before": {"RHCLOUD-102": row}, "rows": {"RHCLOUD-102": row},
+    }
+    first = actions.placement.save(control, proposal, None)
+    accepted = {**proposal, "command": "500", "accepted": True}
+    memory_call = bot_memory.memory_call
+
+    def memory_tool(tool, args):
+        response = memory_call(tool, args)
+        # Lose the acknowledgement after Memory commits the update.
+        return None if tool == "task_document_update" else response
+
+    monkeypatch.setattr(bot_memory, "memory_call", memory_tool)
+    saved = actions.placement.save(control, accepted, first)
+    assert saved["id"] == first["id"]
+    assert saved["revision"] == first["revision"] + 1
+    assert saved["data"] == accepted
