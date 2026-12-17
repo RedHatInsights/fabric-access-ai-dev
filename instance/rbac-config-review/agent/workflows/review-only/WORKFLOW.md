@@ -589,7 +589,8 @@ has a documentation mismatch:
 ## Example comments
 
 The publisher replaces `review-comment:F1` with the GitHub URL of the inline
-thread. Finding IDs use code styling to avoid wrapping.
+thread. Finding IDs use code styling to avoid wrapping. Verified findings
+appear together in a collapsed ✅ group.
 
 ```markdown
 ## Review 2
@@ -598,9 +599,9 @@ This PR aligns the documented role response with the fields returned by the hand
 
 ### Review comments
 
-⏳ **1**　·　👍 **0**　·　✅ **0**　·　✕ **0**
+⏳ **1**　·　👍 **0**　·　✅ **1**　·　✕ **0**
 
-⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ **0%**
+🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ **50%**
 
 <details>
 <summary><code>F1</code> · ⏳ · 🔶 · 🤖 · <strong>Replacement operation is missing from the response</strong></summary>
@@ -614,9 +615,31 @@ This PR aligns the documented role response with the fields returned by the hand
 <p>The documented replacement operation is absent from the response.</p>
 <p><strong>When it happens</strong><br>A client handles a denied request using the response fields.</p>
 <p><strong>Why it matters</strong><br>The client cannot identify the supported operation.</p>
-<p>🛠️ <strong>Suggested fix</strong><br>Return the replacement operation in the documented field.</p>
-<p>🛠️ <strong>Close when</strong><br>Implement the change and run <code>/review-bot verify</code>.</p>
+<h3>🛠️ Suggested fix</h3>
+<p>Return the replacement operation in the documented field.</p>
+<h3>🛠️ Fix to verify</h3>
+<p>Implement the change and run <code>/review-bot verify</code>.</p>
 </td></tr></tbody></table>
+
+</details>
+
+---
+
+<details>
+<summary>✅ <strong>1</strong> · Findings</summary>
+
+<details>
+<summary><code>F2</code> · ✅ · 🔹 · 🤖 · <strong>Clarify the response documentation</strong></summary>
+
+<br>
+
+<table>
+<tbody><tr><td width="720">
+<p>💬 <a href="https://github.com/owner/repo/pull/42#discussion_r456">Thread</a></p>
+<p>🔎 <strong>Fix verification</strong><br>The verifier confirmed the updated field name.</p>
+</td></tr></tbody></table>
+
+</details>
 
 </details>
 

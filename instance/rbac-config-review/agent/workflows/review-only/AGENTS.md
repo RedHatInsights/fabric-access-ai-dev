@@ -757,7 +757,8 @@ retryable.
    review-comment cards. Each card has a status icon, source avatar and a short
    claim. Its framed expansion links to the source discussion and
    explains the comment, impact, suggested fix, human decision or verification
-   evidence, and closure condition. Status meanings are only `Pending`,
+   evidence, and closure condition. Group verified findings in a collapsed
+   section. Status meanings are only `Pending`,
    `Accepted`, `Addressed`, and `Rejected`; `Accepted` and `Rejected` require
    an explicit human decision, while `Addressed` requires verifier-confirmed
    code evidence. Verifier-refuted candidates remain in the output JSON and

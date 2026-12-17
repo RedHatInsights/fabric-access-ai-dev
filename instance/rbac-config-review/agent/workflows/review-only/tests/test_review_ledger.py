@@ -123,11 +123,32 @@ def test_status_review_uses_icons_framed_details_and_pinned_links(tmp_path):
     assert f'/blob/{"c" * 40}/client.py#L1' in body
     assert f'<a href="https://github.com/org/rbac/blob/{"a" * 40}/api.py#L1">the code</a>' in body
     assert "<h3>🔎 Assessment</h3>" in body
+    assert "<h3>🛠️ Suggested fix</h3>" in body
+    assert "<h3>🛠️ Fix to verify</h3>" in body
+    assert "<h3>🔗 Evidence</h3>" in body
     assert "<code>&lt;unsafe&gt;</code>" in body
     assert "Human @bob explicitly accepted" in body
     assert "Human @bob explicitly rejected" in body
     assert "Fixed" in body
     assert "<code>/review-bot verify</code>" in body
+    group = body.index("<summary>✅ <strong>1</strong> · Findings</summary>")
+    assert body.index("<summary><code>C4</code>") < group < body.index("<summary><code>C3</code>")
+
+
+def test_addressed_findings_share_one_collapsed_group(tmp_path):
+    manifest = snapshot(tmp_path)
+    findings = [
+        {"id": "F1", "status": "addressed"},
+        {"id": "F2", "status": "open"},
+        {"id": "F3", "status": "addressed"},
+        {"id": "C1", "status": "informational"},
+    ]
+    body = evidence.render_status_review(manifest, findings, 1)
+    group = body.index("<summary>✅ <strong>2</strong> · Findings</summary>")
+    assert body.index("<summary><code>F2</code>") < group
+    assert group < body.index("<summary><code>F1</code>") < body.index("<summary><code>F3</code>")
+    assert body.count("<summary>✅ <strong>2</strong> · Findings</summary>") == 1
+    assert "<summary><code>C1</code>" not in body
 
 
 @pytest.mark.parametrize(("statuses", "progress"), [

@@ -1097,11 +1097,19 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
     if evidence_links:
         parts.append(f"<p><strong>Evidence</strong> · {evidence_links}</p>")
     parts.extend(_decision_details(item, manifest))
-    parts.append(f"<p><strong>Close when</strong> · {_inline_text(_close_when(item, status))}</p>")
+    closure_label = "Fix to verify" if status in {"Pending", "Accepted"} else "Resolution"
+    parts.append(f"<p><strong>{closure_label}</strong> · {_inline_text(_close_when(item, status))}</p>")
     paragraphs = []
     section_icons = {
-        "Review bot assessment": "🔎", "Suggested fix": "🛠️", "Close when": "🛠️",
+        "Review bot assessment": "🔎", "Suggested fix": "🛠️", "Fix to verify": "🛠️", "Resolution": "🛠️",
         "Evidence": "🔗", "Verified code": "🔗", "Fix verification": "🔎", "Human decision": "💬",
+    }
+    larger_headings = {
+        "🔎 <strong>Review bot assessment</strong><br>": "🔎 Assessment",
+        "🛠️ <strong>Suggested fix</strong><br>": "🛠️ Suggested fix",
+        "🛠️ <strong>Fix to verify</strong><br>": "🛠️ Fix to verify",
+        "🔗 <strong>Evidence</strong><br>": "🔗 Evidence",
+        "🔗 <strong>Verified code</strong><br>": "🔗 Verified code",
     }
     for part in parts:
         content = part.removeprefix("<p>").removesuffix("</p>")
@@ -1110,9 +1118,10 @@ def render_review_comment(item: dict, manifest: dict) -> list[str]:
                 content = f"{icon} {content}"
                 break
         content = content.replace("</strong> · ", "</strong><br>", 1)
-        assessment = "🔎 <strong>Review bot assessment</strong><br>"
-        if content.startswith(assessment):
-            paragraphs.append(f"<h3>🔎 Assessment</h3>\n<p>{content[len(assessment):]}</p>")
+        for prefix, heading in larger_headings.items():
+            if content.startswith(prefix):
+                paragraphs.append(f"<h3>{heading}</h3>\n<p>{content[len(prefix):]}</p>")
+                break
         else:
             paragraphs.append(f"<p>{content}</p>")
     return ["<details>", f"<summary>{summary}</summary>", "", "<br>", "", "<table>",
@@ -1128,13 +1137,25 @@ def review_comment_statuses(findings: list[dict]) -> list[tuple[dict, str]]:
 
 
 def review_comments(findings: list[dict], manifest: dict) -> list[str]:
+    statuses = review_comment_statuses(findings)
+    if not statuses:
+        return ["No review comments."]
+    visible = [item for item, status in statuses if status != "Addressed"]
+    addressed = [item for item, status in statuses if status == "Addressed"]
     lines = []
-    for item, _ in review_comment_statuses(findings):
+    for item in visible:
         if lines:
             lines.extend(["", "---", ""])
         lines.extend(render_review_comment(item, manifest))
-    if not lines:
-        return ["No review comments."]
+    if addressed:
+        if lines:
+            lines.extend(["", "---", ""])
+        lines.extend(["<details>", f"<summary>✅ <strong>{len(addressed)}</strong> · Findings</summary>", ""])
+        for index, item in enumerate(addressed):
+            if index:
+                lines.extend(["", "---", ""])
+            lines.extend(render_review_comment(item, manifest))
+        lines.extend(["", "</details>"])
     return lines
 
 

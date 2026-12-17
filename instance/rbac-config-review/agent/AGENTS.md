@@ -95,7 +95,8 @@ expandable item with its stable ID, status icon, source avatar, and a short
 claim. Show a severity or priority icon when it is known. A framed expansion
 links to the source thread and explains
 what the comment says, when it applies, why it matters, the suggested fix, and
-what closes it. Use only `Pending`, `Accepted`, `Addressed`, and `Rejected`:
+what closes it. Group verified findings in a collapsed section. Use only
+`Pending`, `Accepted`, `Addressed`, and `Rejected`:
 `Accepted` and `Rejected` require an explicit human decision in a direct reply
 to a tracked inline comment; `Addressed` requires verifier-confirmed code
 evidence; all other actionable comments remain `Pending`. Model dispositions
