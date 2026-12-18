@@ -42,16 +42,29 @@ def _validate(repo: str, pr: int, head: str, base: str) -> None:
         raise ValueError("Repository, PR, or revision is invalid")
 
 
-def _check_revision(repo: str, pr: int, head: str, base: str) -> None:
+def _read_pull(repo: str, pr: int) -> dict:
     result = _api([f"repos/{repo}/pulls/{pr}"])
     _require_success(result, "Cannot read PR before approval labeling")
     pull = json.loads(result.stdout)
-    if (not isinstance(pull, dict) or pull.get("state") != "open"
+    if not isinstance(pull, dict):
+        raise RuntimeError("GitHub returned an invalid PR before approval labeling")
+    labels = pull.get("labels")
+    if (not isinstance(labels, list)
+            or any(not isinstance(label, dict) or not isinstance(label.get("name"), str)
+                   for label in labels)):
+        raise RuntimeError("GitHub returned invalid PR labels before approval labeling")
+    return pull
+
+
+def _check_revision(repo: str, pr: int, head: str, base: str) -> list[dict]:
+    pull = _read_pull(repo, pr)
+    if (pull.get("state") != "open"
             or not isinstance(pull.get("head"), dict)
             or not isinstance(pull.get("base"), dict)
             or pull["head"].get("sha") != head
             or pull["base"].get("sha") != base):
         raise RuntimeError("PR head or base changed before approval labeling")
+    return pull["labels"]
 
 
 def _label_path(repo: str) -> str:
@@ -84,7 +97,10 @@ def _ensure_label(repo: str) -> None:
     _require_success(updated, "Cannot update approval label")
 
 
-def _remove_label(repo: str, pr: int) -> bool:
+def _remove_label(repo: str, pr: int, labels: list[dict] | None = None) -> bool:
+    current_labels = _read_pull(repo, pr)["labels"] if labels is None else labels
+    if not any(label.get("name") == APPROVAL_LABEL["name"] for label in current_labels):
+        return False
     result = _api([
         "--include",
         f"repos/{repo}/issues/{pr}/labels/{quote(APPROVAL_LABEL['name'], safe='')}",
@@ -114,9 +130,9 @@ def synchronize(repo: str, pr: int, head: str, base: str, mode: str,
     if mode == "clear" and ledger_path is not None:
         raise ValueError("clear mode does not accept a ledger")
 
-    _check_revision(repo, pr, head, base)
+    labels = _check_revision(repo, pr, head, base)
     if mode == "clear":
-        removed = _remove_label(repo, pr)
+        removed = _remove_label(repo, pr, labels)
         return {"label": APPROVAL_LABEL["name"], "action": "removed" if removed else "absent"}
 
     ledger = json.loads(ledger_path.read_text())
@@ -128,7 +144,7 @@ def synchronize(repo: str, pr: int, head: str, base: str, mode: str,
         raise ValueError("Verified ledger contains an unsupported finding or participant-comment status")
     approved = all(entry["status"] != "open" for entry in ledger)
     if not approved:
-        removed = _remove_label(repo, pr)
+        removed = _remove_label(repo, pr, labels)
         _check_revision(repo, pr, head, base)
         return {
             "label": APPROVAL_LABEL["name"],
