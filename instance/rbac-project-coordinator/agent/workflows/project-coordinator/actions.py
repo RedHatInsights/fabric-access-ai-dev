@@ -1477,9 +1477,7 @@ def continue_ready_tickets(control: dict, config: tuple[str, str, str], children
     failures = []
     for ticket in assessment["ready"]:
         key = ticket["key"]
-        assignment = plan["assignments"].get(key, {})
-        if assignment.get("lane") != "agent":
-            continue
+        assignment = plan["assignments"][key]
         try:
             result = handoff({
                 "control_key": key_of(control), "ticket_key": key,
