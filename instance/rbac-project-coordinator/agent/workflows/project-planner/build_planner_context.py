@@ -450,6 +450,8 @@ def build_context(
         "control": request["control"],
         "parent": request["parent"],
         "implementation_tickets": request["implementation_tickets"],
+        **({"external_dependencies": request["external_dependencies"]}
+           if request.get("external_dependencies") else {}),
         "ticket_snapshot": request["ticket_snapshot"],
         "ticket_snapshot_hash": request["ticket_snapshot_hash"],
         "available_repositories": request["available_repositories"],
@@ -468,6 +470,8 @@ def build_context(
         "prior_questions": request.get("prior_questions", []),
         "answers": request.get("answers", []),
         **({"carried_question_resolutions": carried_resolutions} if carried_resolutions else {}),
+        **({"incremental_plan_guard": request["incremental_plan_guard"]}
+           if request.get("incremental_plan_guard") else {}),
         "request_id": request["request_id"],
         "project_documents": project_docs,
         "repo_checkouts": repos,

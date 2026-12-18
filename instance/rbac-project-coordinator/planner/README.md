@@ -123,6 +123,65 @@ plan resolves the question. `dev-bot-agent-ready` and
 `dev-bot-human-ready` mark the approved work lane. The coordinator adds the
 configured implementation label only when it dispatches agent work.
 
+Questions declare `scope: tickets` or `scope: epic`. A ticket-scoped question
+names one or more tickets and can be answered without changing project scope;
+those tickets are parked during approval while the rest of the plan proceeds.
+An Epic-scoped question keeps approval blocked. Older plans without `scope`
+are treated as Epic-scoped.
+
+Parking reasons include open ticket questions, missing implementation routes,
+incomplete external blockers, dependent tickets, and an accepted manual park.
+The coordinator records reasons on the ticket, adds `dev-bot-unclarified`, and
+keeps parked work out of the executable DAG. Criteria covered only by parked
+tickets are marked `deferred`. A ticket can be unparked only after every reason
+is resolved; its dependents are recalculated from the DAG.
+
+`/coord resolve` reads the latest 50 Jira comments per issue and applies the
+configured per-ticket and run limits. It can run after new comments, a cleared
+external blocker, or a completed Fullsend batch when those settings are enabled.
+Resolver context includes read-only snapshots of routed repositories, declared
+project and review documents, and open PRs for planned tickets. Actions can cite
+only paths, documents, PRs, Jira issues, and comments verified in that context.
+`/coord accept` records the human decision. Small validated answers and park or
+unpark actions update the current plan as a minor revision. Dependency changes
+also apply directly when they preserve the validated parking set and acyclic
+DAG. Scope changes, ticket creation, refinement, rerouting, and unresolved
+closure decisions go through the Planner and still require `/coord plan approve`
+before Jira writes or handoffs. The direct close track requires a merged PR
+that references an already-done ticket, or an existing Jira duplicate link to
+a ticket in the same Epic. Without the duplicate link, route the proposal
+through the Planner and require approval. `/coord reopen KEY` is limited to
+tickets with a Coordinator closure footer. Use `/coord park KEY [reason]` and
+`/coord unpark KEY` for explicit manual parking changes.
+
+Approved decisions and ticket-specific plan changes are also recorded in each
+affected Jira description's bounded `Coordinator updates` block. It uses stable
+plan references, keeps the five newest detailed entries, and folds older
+entries into a deterministic summary. The Coordinator strips this block before
+snapshot hashing, while the Planner can read it as evidence. Preserve it when
+editing a ticket description.
+
+The Resolver can record a factual answer automatically only in `auto-factual`
+mode when a verified citation supports it with high confidence. Under
+`confirm-all`, factual answers are proposed as `R-N` actions too. Policy,
+product, priority, and scope choices always need a human decision. An
+`scope: tickets` question parks its named tickets and dependents; an open
+`scope: epic` question blocks approval and triggers a full planning run.
+`/coord reject R-N <reason>` records a rejection without applying the action.
+Use `/coord steps` to set answer mode, automatic scan triggers, and the
+control/Epic/child/external/total comment limits.
+
+Accepted Resolver Planner-track actions start a draft from the `/coord accept`
+comment. The Planner builds an incremental guard from the saved plan and live
+ticket snapshot. It limits changes to the affected tickets and direct DAG
+neighbours, permits phase recomputation and covered/deferred flips, and caps
+new proposals at the accepted create actions. A stale plan, an open Epic-scoped
+question, a large affected set, or a human `/coord plan` request selects a full
+run. The deterministic validator checks incremental bounds before publication;
+published state drops the temporary guard so later direct updates are not
+restricted by it. Accepted Resolver actions are marked consumed only after the
+plan comment and task document are published.
+
 ## Jira source of truth
 
 Jira is canonical for the Epic, control ticket, child issues, links, labels,
@@ -208,6 +267,8 @@ deployment parameter.
 | `BOT_PLANNER_DOCS_BASE_URL` | HTTPS repository or directory used to resolve relative Git paths |
 | `BOT_PLANNER_DOCS_GLOB` | Default directory filter, `*.md` |
 | `BOT_PLANNER_DOCS_ALLOWED_REPOSITORIES` | Comma separated HTTPS repositories approved for full document URL declarations. The base repository and supported HTTPS upstreams in the review catalog are also allowed. |
+| `COORDINATOR_CLOSED_STATUSES` | Comma separated Jira status names considered closed; defaults to `Done,Closed,Resolved`. Jira transition IDs are discovered at runtime. |
+| `COORDINATOR_REOPEN_STATUSES` | Comma separated Jira status names allowed for `/coord reopen`; defaults to `To Do,Open,Reopened`. |
 
 The dispatcher reads Jira `/myself` through its authenticated host-side route
 and passes the verified account ID in the sandbox input envelope's

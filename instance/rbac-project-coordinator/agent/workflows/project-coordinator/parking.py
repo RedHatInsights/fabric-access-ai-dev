@@ -1,0 +1,226 @@
+"""Bot Memory records for explicitly parked Coordinator work."""
+
+from __future__ import annotations
+
+import os
+import re
+from datetime import datetime, timezone
+from urllib.parse import unquote
+
+from planner_memory_tools import resolve_memory_tools
+
+NAME = "coordinator-parking-v1"
+KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")
+
+
+def _task_helpers():
+    from planner_task_document_state import _memory_task, ensure_task_record
+
+    return _memory_task, ensure_task_record
+
+
+def _checked_document(result, control_key: str) -> dict:
+    if (
+        not isinstance(result, dict) or result.get("name") != NAME
+        or not isinstance(result.get("data"), dict)
+        or result["data"].get("control_key") != control_key
+        or not isinstance(result["data"].get("records"), dict)
+        or type(result.get("id")) is not int or result["id"] < 1
+        or type(result.get("revision")) is not int or result["revision"] < 1
+    ):
+        raise RuntimeError("Bot Memory returned an invalid Coordinator parking document")
+    for key, record in result["data"]["records"].items():
+        if (
+            not KEY_RE.fullmatch(key) or not isinstance(record, dict)
+            or record.get("status") not in {"parked", "unparked"}
+            or not isinstance(record.get("reasons"), list)
+        ):
+            raise RuntimeError("Bot Memory returned an invalid Coordinator parking record")
+    return result
+
+
+def read(control_key: str) -> dict:
+    """Return active parking records, or an empty mapping for a new task."""
+    if not KEY_RE.fullmatch(control_key):
+        raise ValueError("Invalid Coordinator control key for parking lookup")
+    memory_call, cleanup = resolve_memory_tools()
+    memory_task, _ = _task_helpers()
+    try:
+        task, documents = memory_task(memory_call, control_key, allow_missing=True)
+        if task is None or not any(item.get("name") == NAME for item in documents):
+            return {"control_key": control_key, "records": {}}
+        result = memory_call("task_document_get", {
+            "external_key": control_key, "source_type": "jira", "name": NAME,
+        })
+        document = _checked_document(result, control_key)
+        return document["data"]
+    finally:
+        cleanup()
+
+
+def write(control_key: str, parent_key: str, title: str, records: dict) -> dict:
+    """Optimistically update one control-scoped document and verify the write."""
+    if not KEY_RE.fullmatch(control_key) or not KEY_RE.fullmatch(parent_key):
+        raise ValueError("Invalid Jira key for Coordinator parking document")
+    if not isinstance(records, dict) or any(
+        not KEY_RE.fullmatch(key) or not isinstance(value, dict)
+        for key, value in records.items()
+    ):
+        raise ValueError("Invalid Coordinator parking record set")
+    instance_id = os.environ.get("BOT_INSTANCE_ID", "")
+    if not instance_id:
+        raise RuntimeError("BOT_INSTANCE_ID is required for Coordinator parking records")
+    memory_call, cleanup = resolve_memory_tools()
+    memory_task, ensure_task_record = _task_helpers()
+    try:
+        ensure_task_record(control_key, title, parent_key)
+        _, documents = memory_task(memory_call, control_key)
+        existing_meta = next((item for item in documents if item.get("name") == NAME), None)
+        identity = {"external_key": control_key, "source_type": "jira", "name": NAME}
+        data = {"control_key": control_key, "records": records}
+        args = {**identity, "data": data}
+        if existing_meta is None:
+            saved = memory_call("task_document_create", args)
+        else:
+            current = _checked_document(memory_call("task_document_get", identity), control_key)
+            saved = memory_call("task_document_update", {
+                **args, "expected_id": current["id"], "expected_revision": current["revision"],
+            })
+        if saved is None:
+            saved = memory_call("task_document_get", identity)
+        verified = _checked_document(saved, control_key)
+        if verified["data"] != data:
+            raise RuntimeError("Bot Memory did not confirm the Coordinator parking records")
+        return verified["data"]
+    finally:
+        cleanup()
+
+
+def record(
+    ticket_key: str,
+    *,
+    reasons: list[dict],
+    plan_version: int,
+    author: str,
+    source_comment_id: str,
+    existing: dict | None = None,
+) -> dict:
+    if not KEY_RE.fullmatch(ticket_key):
+        raise ValueError("Invalid ticket key for Coordinator parking record")
+    if not isinstance(reasons, list) or not reasons:
+        raise ValueError("A parked ticket needs at least one recorded reason")
+    if (existing and existing.get("status") == "parked" and existing.get("reasons") == reasons
+            and existing.get("plan_version") == plan_version
+            and existing.get("source_comment_id") == source_comment_id):
+        return existing
+    return {
+        "status": "parked",
+        "reasons": reasons,
+        "plan_version": plan_version,
+        "parked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "author": author,
+        "source_comment_id": source_comment_id,
+    }
+
+
+def close_record(existing: dict, *, author: str, source_comment_id: str) -> dict:
+    return {
+        **existing,
+        "status": "unparked",
+        "unparked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "unparked_by": author,
+        "unparked_comment_id": source_comment_id,
+    }
+
+
+def footer_reasons(description: str) -> list[dict]:
+    """Recover structured park reasons from the Jira description fallback line."""
+    lines = description.splitlines()
+    start = next((index for index, line in enumerate(lines) if line.strip() == "---- coordinator-updates:start ----"), None)
+    end = next((index for index, line in enumerate(lines) if line.strip() == "---- coordinator-updates:end ----"), None)
+    if start is not None and end is not None and start < end:
+        lines = lines[start + 1:end]
+
+    def parse_machine(machine: str) -> list[dict]:
+        payload = machine.removeprefix("[park-reasons] ")
+        reasons = []
+        for component in payload.split("; "):
+            name, sep, data = component.partition("=")
+            if not sep:
+                continue
+            if name == "question":
+                ids = sorted({item for item in data.split(",") if re.fullmatch(r"Q-[1-9][0-9]*", item)})
+                if ids:
+                    reasons.append({"type": "question", "question_ids": ids})
+            elif name == "external_dependency":
+                for item in data.split(","):
+                    match = re.fullmatch(r"([A-Z][A-Z0-9_]*-[1-9][0-9]*)\(([^()|]*)\|(epic|outside)\)", item)
+                    if match:
+                        reasons.append({
+                            "type": "external_dependency", "blocker_key": match[1],
+                            "status": match[2], "in_epic": match[3] == "epic",
+                        })
+            elif name == "dependent_of":
+                keys = sorted({item for item in data.split(",") if KEY_RE.fullmatch(item)})
+                if keys:
+                    reasons.append({"type": "dependent_of", "ticket_ids": keys})
+            elif name == "no_implementation_agent":
+                repository, sep, team = data.partition("|")
+                if sep:
+                    reasons.append({"type": name, "repository": repository, "team": team})
+            elif name == "manual":
+                match = re.fullmatch(
+                    r"comment:([1-9][0-9]*) by ([^ ]+) reason:([A-Za-z0-9%._~-]+)", data,
+                )
+                if match:
+                    reasons.append({
+                        "type": "manual", "text": unquote(match[3]),
+                        "author": unquote(match[2]), "source_comment_id": match[1],
+                    })
+                    continue
+                # Keep existing tickets recoverable after upgrade from the
+                # original footer format, which had no copy of the reason.
+                legacy = re.fullmatch(r"comment:([1-9][0-9]*) by (.+)", data)
+                if legacy:
+                    reasons.append({
+                        "type": "manual", "text": "Manual parking request",
+                        "author": legacy[2], "source_comment_id": legacy[1],
+                    })
+        return reasons
+
+    header = re.compile(r"^\[[^]]+\] Plan v[1-9][0-9]* · ([a-z_]+) · ")
+    for index, line in enumerate(lines):
+        match = header.match(line.strip())
+        if not match or match[1] not in {"parked", "unparked"}:
+            continue
+        if match[1] == "unparked":
+            return []
+        end_index = next((
+            offset for offset in range(index + 1, len(lines))
+            if header.match(lines[offset].strip())
+        ), len(lines))
+        machine = next((
+            item.strip() for item in lines[index + 1:end_index]
+            if item.strip().startswith("[park-reasons] ")
+        ), "")
+        if machine:
+            return parse_machine(machine)
+        return []
+
+    parking_section = False
+    for line in lines:
+        if line.strip() == "Parking in force:":
+            parking_section = True
+            continue
+        if line.strip() in {"Decisions in force:", "Scope changes:"} or line.strip().startswith("Superseded:"):
+            parking_section = False
+        match = re.fullmatch(r"- [A-Z][A-Z0-9_]*-[1-9][0-9]*: (\[park-reasons\].+)", line.strip())
+        if parking_section and match:
+            return parse_machine(match[1])
+    # Compatibility with old descriptions that stored the machine line outside
+    # the managed block.
+    machine = next((line.strip() for line in lines if line.strip().startswith("[park-reasons] ")), "")
+    return parse_machine(machine) if machine else []
+
+
+__all__ = ["NAME", "close_record", "footer_reasons", "read", "record", "write"]
