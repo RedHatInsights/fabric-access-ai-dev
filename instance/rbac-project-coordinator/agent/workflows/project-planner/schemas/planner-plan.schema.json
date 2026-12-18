@@ -145,6 +145,7 @@
           }
         },
         "available_repositories": { "type": "array", "items": { "$ref": "#/$defs/text" }, "uniqueItems": true },
+        "parking_inputs": { "type": "object" },
         "delegated_implementations": {
           "type": "object",
           "additionalProperties": {
@@ -229,7 +230,7 @@
         "id": { "type": "string", "pattern": "^AC-[1-9][0-9]*$" },
         "text": { "$ref": "#/$defs/text" },
         "origin": { "enum": ["explicit", "inferred"] },
-        "status": { "enum": ["covered", "partially_covered", "gap", "dropped"] },
+        "status": { "enum": ["covered", "partially_covered", "gap", "dropped", "deferred"] },
         "dropped_by_human": { "type": "boolean" }
       },
       "additionalProperties": true
@@ -312,8 +313,11 @@
       "properties": {
         "criterion_id": { "type": "string", "pattern": "^AC-[1-9][0-9]*$" },
         "question": { "$ref": "#/$defs/text" },
+        "scope": { "enum": ["tickets", "epic"] },
         "ticket_ids": { "type": "array", "items": { "type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" } }
       },
+      "if": { "required": ["scope"], "properties": { "scope": { "const": "tickets" } } },
+      "then": { "required": ["ticket_ids"], "properties": { "ticket_ids": { "minItems": 1 } } },
       "additionalProperties": true
     },
     "plan": {
@@ -329,6 +333,18 @@
         "criteria": { "type": "array", "items": { "$ref": "#/$defs/criterion" } },
         "tickets": { "type": "array", "items": { "$ref": "#/$defs/ticket" } },
         "questions": { "type": "array", "items": { "$ref": "#/$defs/question" } },
+        "parking": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["key", "reasons"],
+            "properties": {
+              "key": { "type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" },
+              "reasons": { "type": "array", "minItems": 1, "items": { "type": "object", "required": ["type"] } }
+            },
+            "additionalProperties": false
+          }
+        },
         "assumptions": { "type": "array", "items": { "$ref": "#/$defs/text" } },
         "diff": { "type": "array", "items": { "$ref": "#/$defs/diff" } }
       },

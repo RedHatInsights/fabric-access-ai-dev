@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 import yaml
 
 from coordinator_helpers import COMPLETED_TICKET_EDIT_ACTIONS, is_complete, requires_placement
+from parking import expected_parking
 
 PLAN_ID_RE = re.compile(r"(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)\Z")
 JIRA_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
@@ -149,8 +150,8 @@ def validate_plan(
             errors.append(f"{cid or 'criterion'} needs text")
         if not isinstance(criterion.get("origin"), str) or criterion.get("origin") not in {"explicit", "inferred"}:
             errors.append(f"{cid or 'criterion'} origin must be explicit or inferred")
-        if not isinstance(criterion.get("status"), str) or criterion.get("status") not in {"covered", "partially_covered", "gap", "dropped"}:
-            errors.append(f"{cid or 'criterion'} status must be covered, partially_covered, gap, or dropped")
+        if not isinstance(criterion.get("status"), str) or criterion.get("status") not in {"covered", "partially_covered", "gap", "dropped", "deferred"}:
+            errors.append(f"{cid or 'criterion'} status must be covered, partially_covered, gap, dropped, or deferred")
         if criterion.get("status", "open") == "dropped" and not criterion.get("dropped_by_human"):
             errors.append(f"{cid} can be dropped only after an explicit human decision")
 
@@ -404,8 +405,26 @@ def validate_plan(
             errors.append("question ticket_ids must be a list")
         elif any(not isinstance(ticket_id, str) or ticket_id not in tickets_by_id for ticket_id in references):
             errors.append("question references an unknown ticket")
+        scope = question.get("scope", "epic")
+        if not isinstance(scope, str) or scope not in {"tickets", "epic"}:
+            errors.append(f"{question_id or 'question'} scope must be tickets or epic")
+        elif scope == "tickets" and (not isinstance(references, list) or not references):
+            errors.append(f"{question_id or 'question'} with tickets scope needs at least one ticket_id")
     if not context_available and not question_ids:
         errors.append("a context-free plan must include at least one blocking question")
+
+    # Old plans do not contain parking information and retain their original
+    # global question gate. A ticket-scoped question is valid only in a plan
+    # that supplies the independently verifiable parking snapshot.
+    parking = plan.get("parking")
+    if parking is not None or any(question.get("scope") == "tickets" for question in questions if isinstance(question, dict)):
+        try:
+            expected = expected_parking(plan, manifest.get("parking_inputs", {}))
+        except (KeyError, TypeError, ValueError) as error:
+            errors.append(f"parking inputs are invalid: {error}")
+        else:
+            if parking != expected:
+                errors.append("parking list disagrees with verified questions, blockers, routes, or manual reasons")
 
     answers = {
         str(item.get("question_id")): item
@@ -482,12 +501,21 @@ def validate_plan(
         elif question_id not in resolved_questions:
             errors.append(f"{question_id} must carry forward its previously cited human resolution")
 
+    parked_ids = {
+        item.get("key") for item in (parking or [])
+        if isinstance(item, dict) and isinstance(item.get("key"), str)
+    } if isinstance(parking, list) else set()
     for criterion in criteria:
         if not isinstance(criterion, dict):
             continue
         cid = str(criterion.get("id") or "")
         if criterion.get("status", "open") != "dropped" and not criterion_coverage.get(cid):
             errors.append(f"acceptance criterion {cid} has no covering ticket after planned removals")
+        covering = criterion_coverage.get(cid, set())
+        if covering and covering <= parked_ids and criterion.get("status") != "deferred":
+            errors.append(f"acceptance criterion {cid} is covered only by parked tickets and must be deferred")
+        elif criterion.get("status") == "deferred" and (not covering or not covering <= parked_ids):
+            errors.append(f"deferred acceptance criterion {cid} must be covered only by parked tickets")
         if criterion.get("status") == "dropped" and cid not in dropped_criteria:
             errors.append(f"acceptance criterion {cid} can be dropped only by a cited human answer")
         if cid in dropped_criteria and criterion.get("status") != "dropped":
@@ -687,6 +715,24 @@ def render_approval_sections(plan: dict, manifest: dict | None = None, *, jira_b
         lines.append(line)
     if not questions:
         lines.append("- None")
+    parking = plan.get("parking") or []
+    if parking:
+        lines.extend(["", "## Parked on approval", ""])
+        for entry in parking:
+            readable = []
+            for reason in entry["reasons"]:
+                kind = reason["type"]
+                if kind == "question":
+                    readable.append("Questions " + ", ".join(reason["question_ids"]))
+                elif kind == "external_dependency":
+                    readable.append(f"Blocked by {reason['blocker']} ({reason['status']})")
+                elif kind == "dependent_of":
+                    readable.append("Depends on parked " + ", ".join(reason["ancestors"]))
+                elif kind == "no_implementation_agent":
+                    readable.append(f"No implementation agent for {reason['repository']} and Team {reason['team']}")
+                elif kind == "manual":
+                    readable.append(reason.get("reason", "Manually parked"))
+            lines.append(f"- **{entry['key']}** · " + "; ".join(readable))
     resolutions = plan.get("question_resolutions") or []
     lines += ["", "## Human answers incorporated", ""]
     if resolutions:

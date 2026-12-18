@@ -134,6 +134,28 @@ def test_sandbox_handoff_builds_request_in_memory(planner, jira, monkeypatch):
     assert retry["request_id"] == request["request_id"]
 
 
+def test_planner_reads_blocker_status_outside_the_epic(planner, jira, monkeypatch):
+    store, _ = jira
+    external = make_issue("RHCLOUD-900", team=None)
+    external["fields"]["status"] = {"name": "In Progress"}
+    store["RHCLOUD-900"] = external
+    store["RHCLOUD-102"]["fields"]["issuelinks"] = [{
+        "type": {"name": "Blocks", "inward": "is blocked by"},
+        "inwardIssue": {"key": "RHCLOUD-900"},
+    }]
+    monkeypatch.setattr(planner, "search_all", lambda *_args: [
+        issue for issue in store.values() if issue["key"] != "RHCLOUD-900"
+    ])
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert request["parking_inputs"]["blockers"]["RHCLOUD-102"] == [{
+        "key": "RHCLOUD-900", "status": "In Progress", "in_epic": False,
+    }]
+    external["fields"]["status"] = {"name": "Done"}
+    refreshed = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert refreshed["request_id"] != request["request_id"]
+    assert refreshed["parking_inputs"]["blockers"]["RHCLOUD-102"][0]["status"] == "Done"
+
+
 def test_sandbox_build_requires_parent_even_with_stale_file(planner, jira, monkeypatch):
     store, tmp_path = jira
     monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
@@ -828,6 +850,44 @@ def test_legacy_build_to_publish_context_gap(planner, coordinator, jira, monkeyp
     assert f"{coordinator.PLANNER_RECEIPT} 504" in posted[0]["comment"]
 
 
+def test_parking_reasons_include_transitive_dependents_and_live_blockers(planner):
+    parking = importlib.import_module("parking")
+    plan = {
+        "questions": [{"id": "Q-1", "scope": "tickets", "ticket_ids": ["RHCLOUD-101"]}],
+        "tickets": [
+            {"id": "RHCLOUD-101", "routing": {"lane": "agent", "repository": "repo-a", "team_id": "team-a"}, "dependencies": []},
+            {"id": "RHCLOUD-102", "routing": {"lane": "human"}, "dependencies": ["RHCLOUD-101"]},
+            {"id": "P-1", "routing": {"lane": "agent", "repository": "repo-b", "team_id": "team-a"}, "dependencies": ["RHCLOUD-102"]},
+        ],
+    }
+    inputs = {
+        "blockers": {
+            "RHCLOUD-101": [
+                {"key": "RHCLOUD-900", "status": "In Progress", "in_epic": False},
+                {"key": "RHCLOUD-901", "status": "Release Pending", "in_epic": True},
+            ],
+            "RHCLOUD-102": [],
+        },
+        "routes": [{"team": "team-a", "repository": "repo-a"}],
+    }
+    assert parking.expected_parking(plan, inputs) == [
+        {"key": "P-1", "reasons": [
+            {"type": "no_implementation_agent", "repository": "repo-b", "team": "team-a"},
+            {"type": "dependent_of", "ancestors": ["RHCLOUD-101", "RHCLOUD-102"]},
+        ]},
+        {"key": "RHCLOUD-101", "reasons": [
+            {"type": "question", "question_ids": ["Q-1"]},
+            {"type": "external_dependency", "blocker": "RHCLOUD-900", "status": "In Progress", "in_epic": False},
+        ]},
+        {"key": "RHCLOUD-102", "reasons": [
+            {"type": "dependent_of", "ancestors": ["RHCLOUD-101"]},
+        ]},
+    ]
+    inputs["blockers"].pop("RHCLOUD-102")
+    with pytest.raises(ValueError, match="no verified blocker snapshot"):
+        parking.expected_parking(plan, inputs)
+
+
 def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planner):
     contract = importlib.import_module("plan_contract")
     manifest = {
@@ -881,6 +941,28 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     }
 
     assert contract.validate_plan(plan, manifest) == []
+    plan["questions"] = [{"id": "Q-1", "question": "What should this ticket do?", "scope": "tickets"}]
+    assert "Q-1 with tickets scope needs at least one ticket_id" in contract.validate_plan(plan, manifest)
+    plan["questions"][0]["ticket_ids"] = ["P-1"]
+    parking_inputs = {"blockers": {}, "routes": [{"team": "", "repository": "rbac-config"}]}
+    plan["parking"] = [{"key": "P-1", "reasons": [{"type": "question", "question_ids": ["Q-1"]}]}]
+    assert any("must be deferred" in error for error in contract.validate_plan(plan, {**manifest, "parking_inputs": parking_inputs}))
+    plan["criteria"][0]["status"] = "deferred"
+    assert contract.validate_plan(plan, {**manifest, "parking_inputs": parking_inputs}) == []
+    assert "P-1" in contract.render_approval_sections(plan).split("## Parked on approval")[1]
+    plan["parking"][0]["reasons"][0]["question_ids"] = ["Q-2"]
+    assert "parking list disagrees with verified questions, blockers, routes, or manual reasons" in contract.validate_plan(
+        plan, {**manifest, "parking_inputs": parking_inputs},
+    )
+    plan.pop("parking")
+    plan["criteria"][0]["status"] = "gap"
+    plan["questions"][0]["scope"] = "epic"
+    assert contract.validate_plan(plan, manifest) == []
+    plan["questions"][0]["scope"] = ["invalid"]
+    assert "Q-1 scope must be tickets or epic" in contract.validate_plan(plan, manifest)
+    plan["questions"][0].pop("scope")
+    assert contract.validate_plan(plan, manifest) == []
+    plan["questions"] = []
     rendered = contract.render_approval_sections(plan, manifest)
     assert "## Proposed changes" in rendered
     assert "Use the change IDs to select what to approve." in rendered

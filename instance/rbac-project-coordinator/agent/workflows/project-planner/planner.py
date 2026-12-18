@@ -440,6 +440,8 @@ def current_request(
     parent_context = issue_context(parent_issue, team_field_id)
     control_context = issue_context(control, team_field_id)
     implementation_tickets = []
+    planning_children = []
+    siblings = []
     deferred_placement_keys = []
     split_recommendations = {}
     ticket_snapshot_hash = ""
@@ -567,6 +569,35 @@ def current_request(
     for name, route in delegated.items():
         agent = catalog["agents"][route["agent"]]
         agent_routes.setdefault(name, {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]})
+    # Preserve the live status of all Jira blockers, including issues outside
+    # the Epic. Their keys and status are independent of the planned DAG.
+    sibling_by_key = {key_of(issue): issue for issue in siblings}
+    blocker_keys = set().union(*(linked_issues(issue)[0] for issue in planning_children))
+    blocker_issues = {key: sibling_by_key[key] for key in blocker_keys if key in sibling_by_key}
+    for blocker_key in sorted(blocker_keys - blocker_issues.keys()):
+        blocker_issues[blocker_key] = get_issue(blocker_key, fields="status")
+    blocker_snapshot = {
+        key_of(issue): [
+            {"key": key, "status": status_name(blocker_issues[key]), "in_epic": key in sibling_by_key}
+            for key in sorted(linked_issues(issue)[0])
+        ]
+        for issue in planning_children
+    }
+    parking_inputs = {
+        "blockers": blocker_snapshot,
+        "routes": [
+            {"team": owner, "repository": repository}
+            for owner, repository in sorted(
+                {(team["jira_team_id"], repository) for repository in native_repositories}
+                | {(route["team_id"], repository) for repository, route in delegated.items()}
+            )
+        ],
+        "tickets": {
+            ticket["key"]: {"team_id": ticket.get("team_id", ""), "assignee": ticket.get("assignee", "")}
+            for ticket in implementation_tickets
+        },
+        "manual": {},
+    }
     available_repositories = native_repositories | delegated.keys()
     available_repositories.update(placement_teams.keys() & repo_catalog.keys())
     if placement.enabled():
@@ -591,6 +622,7 @@ def current_request(
         "previous_repository_review": previous_review,
         "team": team,
         "agent_routes": agent_routes,
+        "parking_inputs": parking_inputs,
         **({"delegated_implementations": delegated} if delegated else {}),
         "focus": focus,
         "prior_questions": prior_questions,
@@ -663,6 +695,7 @@ def planner_validation_manifest(manifest: dict) -> dict:
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),
         "available_repositories": manifest.get("available_repositories", []),
+        **({"parking_inputs": manifest["parking_inputs"]} if "parking_inputs" in manifest else {}),
         **({"delegated_implementations": manifest["delegated_implementations"]}
            if manifest.get("delegated_implementations") else {}),
         "context_available": manifest.get("context_available", True),

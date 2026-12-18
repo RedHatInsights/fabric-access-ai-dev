@@ -1041,6 +1041,8 @@ def handoff(
     child = checked_child(
         control, ticket_key, config[0], team_field=team_field_id if placement.enabled() else None,
     )
+    if "dev-bot-unclarified" in labels(child):
+        raise ValueError(f"{ticket_key} is parked and cannot be handed off")
     planned_assignment = planner_plan["assignments"].get(ticket_key)
     if not planned_assignment:
         raise ValueError(f"{ticket_key} is missing from the current PLANNER assignment map")

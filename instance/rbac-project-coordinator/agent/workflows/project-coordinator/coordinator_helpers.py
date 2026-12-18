@@ -1228,9 +1228,10 @@ def evaluate(
     if implementation_label in control_labels:
         gaps.append("Control ticket has the implementation bot label")
 
+    parked_keys = {key_of(issue) for issue in children if "dev-bot-unclarified" in labels(issue)}
     repo_issues = [
         issue for issue in children
-        if key_of(issue) not in deferred_placement_keys and requires_placement(issue)
+        if key_of(issue) not in deferred_placement_keys | parked_keys and requires_placement(issue)
     ] if placement_team_id is not None else [control]
     allowed_repos = {label[5:] for issue in repo_issues for label in labels(issue) if is_plan_repo_label(label)}
     if not allowed_repos and (children or not allow_empty_work) and (placement_team_id is None or repo_issues):
@@ -1254,9 +1255,9 @@ def evaluate(
     }
     by_key.update({ticket["key"]: ticket for ticket in tickets})
     phases: dict[str, list[dict]] = defaultdict(list)
-    planning_keys = {key_of(issue) for issue in children if is_planning_ticket(issue)} - deferred_placement_keys
+    planning_keys = {key_of(issue) for issue in children if is_planning_ticket(issue)} - deferred_placement_keys - parked_keys
     for ticket in tickets:
-        if ticket["key"] in deferred_placement_keys or ticket["status"].lower() in COMPLETE_STATUSES:
+        if ticket["key"] in deferred_placement_keys | parked_keys or ticket["status"].lower() in COMPLETE_STATUSES:
             continue
         phase_labels = ticket["phase_labels"]
         if ticket["key"] in planning_keys:
@@ -1323,6 +1324,9 @@ def evaluate(
     if not gaps:
         for ticket in tickets:
             if ticket["key"] in deferred_placement_keys:
+                continue
+            if ticket["key"] in parked_keys:
+                blocked_tickets.append({"key": ticket["key"], "reasons": ["ticket is parked"]})
                 continue
             incomplete_ancestors, external_ancestors = dependency_state(ticket["key"])
             is_complete = ticket["status"].lower() in COMPLETE_STATUSES

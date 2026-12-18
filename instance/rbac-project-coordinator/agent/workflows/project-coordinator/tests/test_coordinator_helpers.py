@@ -181,6 +181,16 @@ def test_a_later_phase_ticket_waits_only_for_its_own_dependencies():
     assert {item["key"] for item in result["ready"]} == {"RHCLOUD-104", "RHCLOUD-105"}
 
 
+def test_parked_ticket_does_not_block_unrelated_ready_work():
+    control = issue("RHCLOUD-101", labels=["dev-bot-coordinator", "repo:rbac-config"])
+    parked = issue("RHCLOUD-102", labels=["dev-bot-unclarified"])
+    ready = issue("RHCLOUD-103", labels=["phase:01", "dev-bot-agent-ready"])
+    result = coordinator.evaluate(control, [parked, ready], {"rbac-config"}, CONFIG[2])
+    assert result["gaps"] == []
+    assert [item["key"] for item in result["ready"]] == ["RHCLOUD-103"]
+    assert result["blocked_tickets"] == [{"key": "RHCLOUD-102", "reasons": ["ticket is parked"]}]
+
+
 def test_control_phase_stops_handoff_without_a_relation_link():
     control = issue("RHCLOUD-101", labels=["dev-bot-coordinator", "repo:rbac-config", "phase:01"])
     first = issue("RHCLOUD-102", labels=["phase:01"])
