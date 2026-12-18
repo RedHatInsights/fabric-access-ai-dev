@@ -401,6 +401,13 @@ def is_complete(issue: dict) -> bool:
     return status_name(issue).lower() in COMPLETE_STATUSES
 
 
+def is_started_agent_work(issue: dict, assignment: dict) -> bool:
+    status = status_name(issue).strip().casefold()
+    items = labels(issue)
+    return (assignment.get("lane") == "agent" and assignment.get("phase") in items
+            and AGENT_READY_LABEL in items and status in REVIEW_STATUSES | {"in progress"})
+
+
 def is_planning_ticket(issue: dict) -> bool:
     """Select Jira work whose placement and plan can still be revised."""
     status = status_name(issue).strip().casefold()
@@ -1102,7 +1109,10 @@ def current_planner_plan(
                 planned_dependencies = set(assignment.get("dependencies", [])) if isinstance(assignment, dict) else set()
                 planned_dependencies = {generated.get(dep, dep) for dep in planned_dependencies}
                 planned_dependencies &= expected_tickets
+                issue = original_by_key[key]
                 stable_fields = {"priority", "issue_type", "team_id", "assignee", "related", "acceptance_criteria"}
+                if applied and is_started_agent_work(issue, assignment or {}):
+                    stable_fields.discard("assignee")
                 planned = planned_by_id.get(key, {})
                 allowed_text = {(source.get("summary"), source.get("description"))}
                 if applying and planned.get("action") in {"refine", "split"}:
@@ -1117,7 +1127,6 @@ def current_planner_plan(
                 live_text = (live.get("summary"), live.get("description"))
                 if live_text not in allowed_text or any(source.get(field) != live.get(field) for field in stable_fields):
                     valid = False
-                issue = original_by_key[key]
                 if key not in excluded and placement_required:
                     if HUMAN_ONLY_LABEL in labels(issue) and (assignment or {}).get("lane") != "human":
                         valid = False

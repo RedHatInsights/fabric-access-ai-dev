@@ -75,6 +75,7 @@ from coordinator_helpers import (  # noqa: E402
     search_all,
     is_complete,
     is_planning_ticket,
+    is_started_agent_work,
     requires_placement,
     refinement_search_text,
     status_name,
@@ -947,10 +948,13 @@ def active_implementation_keys(project, repository, handoff_labels, trigger_labe
     return active
 
 
-def continuation_matches_approval(control_key: str, children: list[dict], live_snapshot: dict, receipts: set[str]) -> bool:
-    """Check unfinished work against an approved snapshot and allow completed-ticket progress."""
+def continuation_matches_approval(
+    control_key: str, children: list[dict], live_snapshot: dict, receipts: set[str], assignments: dict,
+) -> bool:
+    """Check scope against approval while allowing assigned work to progress."""
     completed = {key_of(child) for child in children if is_complete(child)}
-    if not receipts or not completed:
+    started = {key_of(child) for child in children if is_started_agent_work(child, assignments.get(key_of(child), {}))}
+    if not receipts or not (completed or started):
         return False
     task = require_active_task(control_key)
     metadata = (task or {}).get("metadata") or {}
@@ -962,12 +966,10 @@ def continuation_matches_approval(control_key: str, children: list[dict], live_s
         if baseline.keys() != live_snapshot.keys():
             continue
         comparable = dict(live_snapshot)
-        for key in completed & comparable.keys():
-            comparable[key] = {
-                **comparable[key],
-                "summary": baseline[key]["summary"],
-                "assignee": baseline[key]["assignee"],
-            }
+        for key in (completed | started) & comparable.keys():
+            comparable[key] = {**comparable[key], "assignee": baseline[key]["assignee"]}
+            if key in completed:
+                comparable[key]["summary"] = baseline[key]["summary"]
         if comparable == baseline:
             return True
     return False
@@ -1015,7 +1017,9 @@ def handoff(
             raise ValueError("Plan inputs changed after approval; refresh the PLANNER plan and request approval")
         applied_hashes = applied_plan_hashes(control_comments, planner_plan["plan_digest"])
         if actual_snapshot_hash not in applied_hashes and not (
-            continuing_plan and continuation_matches_approval(key_of(control), children, live_snapshot, applied_hashes)
+            continuing_plan and continuation_matches_approval(
+                key_of(control), children, live_snapshot, applied_hashes, planner_plan["assignments"],
+            )
         ):
             raise ValueError("The current ticket snapshot has no verified coordinator approval. Run /coord plan and approve the refreshed plan.")
     ticket_key = request["ticket_key"]
@@ -1466,6 +1470,75 @@ def plan_was_applied(plan: dict, history: list[dict]) -> bool:
     return bool(applied_plan_hashes(history, plan["plan_digest"]))
 
 
+def continue_ready_tickets(control: dict, config: tuple[str, str, str], children: list[dict], assessment: dict) -> tuple[list[str], list[str]]:
+    plan = assessment["planner_plan"]
+    snapshot = ticket_plan_digest(ticket_plan_snapshot(children, config[1], config[2], planner_plan=plan))
+    started = []
+    failures = []
+    for ticket in assessment["ready"]:
+        key = ticket["key"]
+        assignment = plan["assignments"][key]
+        try:
+            result = handoff({
+                "control_key": key_of(control), "ticket_key": key,
+                "repos": [assignment["repository"]], "approved_plan_snapshot_hash": snapshot,
+            }, config, continuing_plan=True)
+        except (OSError, RuntimeError, ValueError) as error:
+            failures.append(f"{key} · {error}")
+        else:
+            if result["triggered"]:
+                started.append(key)
+    return started, failures
+
+
+def auto_continue(request: dict, config: tuple[str, str, str], task: dict | None) -> dict:
+    control_key = request["control_key"]
+    progress_id = request.get("progress_id", "")
+    if not isinstance(progress_id, str) or not re.fullmatch(r"[0-9a-f]{64}", progress_id):
+        raise ValueError("Automatic continuation requires a Jira progress fingerprint")
+    skipped = {"control_key": control_key, "status": "skipped"}
+    if not task or (task.get("metadata") or {}).get("auto_continue_progress") == progress_id:
+        return {**skipped, "reason": "no_new_progress"}
+    control = checked_control(control_key, config)
+    if is_complete(control) or set(labels(control)) & STATES != {"dev-bot-coordinator:active"}:
+        return {**skipped, "reason": "project_inactive"}
+    children, assessment = fresh_assessment(control, config)
+    planned = assessment["planner_plan"]
+    if planned["comment_id"] != request.get("plan_comment_id"):
+        return {**skipped, "reason": "plan_changed"}
+    history = comments(control)
+    latest_request = next((str(item.get("id") or "") for item in reversed(history)
+                           if planner_focus(item) is not None), None)
+    current_request = not latest_request or any(
+        planner_receipt(item) == latest_request and str(item.get("id") or "") == planned["comment_id"]
+        for item in history
+    )
+    started, failures = [], []
+    if (planned["current"] and current_request and not planned.get("questions")
+            and not assessment["gaps"] and plan_was_applied(planned, history)):
+        started, failures = continue_ready_tickets(control, config, children, assessment)
+    if started:
+        comment_control({
+            "control_key": control_key, "action_id": f"auto-continue-{progress_id}",
+            "comment_type": "Implementation continuation",
+            "body": "Sent to implementation · " + ", ".join(started),
+            "next_steps": ["Use /coord status to see the current implementation and review state."],
+        }, config, compact=True)
+    memory, cleanup = resolve_memory_tools()
+    try:
+        saved = memory("task_update", {
+            "external_key": control_key, "source_type": "jira",
+            "metadata": {"auto_continue_progress": progress_id},
+        })
+        if (not isinstance(saved, dict) or saved.get("external_key") != control_key
+                or saved.get("instance_id") != task.get("instance_id")
+                or (saved.get("metadata") or {}).get("auto_continue_progress") != progress_id):
+            raise RuntimeError("Bot Memory did not confirm automatic continuation progress")
+    finally:
+        cleanup()
+    return {"control_key": control_key, "status": "checked", "started": started, "failures": failures}
+
+
 def project_status(request: dict, config: tuple[str, str, str], *, continue_plan: bool = False) -> dict:
     """Post the current Jira placement, planning, and execution steps."""
     control = checked_control(request["control_key"], config)
@@ -1521,23 +1594,7 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
         elif assessment["gaps"]:
             progress.extend(assessment["gaps"])
         else:
-            snapshot = ticket_plan_digest(ticket_plan_snapshot(children, config[1], config[2], planner_plan=planned))
-            started = []
-            for ticket in assessment["ready"]:
-                key = ticket["key"]
-                repository = planned["assignments"][key]["repository"]
-                try:
-                    result = handoff({
-                        "control_key": control_key,
-                        "ticket_key": key,
-                        "repos": [repository],
-                        "approved_plan_snapshot_hash": snapshot,
-                    }, config, continuing_plan=True)
-                except (OSError, RuntimeError, ValueError) as error:
-                    progress.append(f"{key} · {error}")
-                else:
-                    if result["triggered"]:
-                        started.append(key)
+            started, progress = continue_ready_tickets(control, config, children, assessment)
             if started:
                 progress.insert(0, "Sent to implementation · " + ", ".join(started))
                 _, assessment = fresh_assessment(checked_control(control_key, config), config)
@@ -1565,7 +1622,7 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
     elif release_pending and not is_complete(control):
         next_step = "Post /coord complete after verifying the Epic acceptance criteria."
     elif continue_plan:
-        next_step = "Use /coord plan continue when a blocker clears or an implementation slot opens."
+        next_step = "The Coordinator checks for more handoffs as Jira work progresses. Use /coord plan continue to check now."
     else:
         next_step = "Use /coord status to refresh the project progress."
     body = project_status_table(
@@ -1586,7 +1643,7 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
     return comment_control({
         "control_key": control_key,
         "action_id": action_id,
-        "comment_type": "Project status",
+        "comment_type": "Implementation continuation" if continue_plan else "Project status",
         "body": body,
         "next_steps": [next_step] + (
             ["Use /coord plan to include the newly placed tickets."]
@@ -2996,6 +3053,8 @@ def dispatch(request: dict) -> dict:
         return project_status(request, config)
     if action == "continue-plan":
         return project_status(request, config, continue_plan=True)
+    if action == "auto-continue":
+        return auto_continue(request, config, task)
     if action == "list":
         return list_control(request, config)
     if action == "triage-tickets":

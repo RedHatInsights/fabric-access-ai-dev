@@ -5,6 +5,12 @@ When preflight returns `archive_closed`, call `actions.py --request-file` with
 the live Jira status and archives the existing Bot Memory task. End the cycle
 after this action. A closed control needs no Jira comment or snapshot update.
 
+When preflight returns `auto_continue`, pass that object unchanged to
+`actions.py --request-file` and end the cycle after the action returns. The
+action verifies the current approved plan and applies the usual handoff checks.
+Review frees an implementation slot. Release Pending, Done, Closed, and
+Resolved also satisfy prerequisites. A Jira update is posted when work starts.
+
 If an action returns status skipped with reason inactive_task, stop processing that control. Leave Jira, GitHub, and Bot Memory state as it is.
 
 Validated actions pause the Bot Memory task and post a Jira notice on a runtime
@@ -436,7 +442,7 @@ state loss.
   python3 instance/rbac-project-coordinator/agent/workflows/project-coordinator/actions.py --request-file /tmp/coordinator-request.json
   ```
 
-- Supported actions include `list`, `sync-needs-info`, `triage-tickets`, `triage-planned`, `approve-setup`, `handoff`, `continue-plan`, `reset`, `archive-closed`,
+- Supported actions include `list`, `sync-needs-info`, `triage-tickets`, `triage-planned`, `approve-setup`, `handoff`, `continue-plan`, `auto-continue`, `reset`, `archive-closed`,
   `label-review-prs`, `report-events`, `create-tickets` for legacy explicitly
   selected proposals, `set-state`, and `comment`. Use a distinct request per
   action and inspect the result before reporting success. Handoff errors name
