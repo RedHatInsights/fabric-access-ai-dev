@@ -24,6 +24,11 @@ APPLYING_HEADING = "COORDINATOR: Coordinator update - Applying approved plan"
 
 STEP_SETTINGS_MARKER = "Coordinator step settings:"
 TRIAGE_MODES = ("false", "only-unclear", "always")
+RESOLVE_DEFAULTS = {
+    "resolve-answers": "auto-factual", "resolve-after-triage": "false",
+    "resolve-on-unblock": "true", "resolve-on-comments": "false",
+    "resolve-comment-limit": "30 50 10 5 100",
+}
 TRIAGE_MODE_ALIASES = {"unclear": "only-unclear", "only unclear": "only-unclear",
                        "only for unclear tickets": "only-unclear"}
 STEP_AGENTS = {
@@ -223,13 +228,27 @@ def parse_step_changes(text: str, options: dict) -> dict[str, str]:
     changes = {}
     for part in text.split(","):
         fields = part.strip().lower().split(maxsplit=1)
-        if not fields or (fields[0] not in options and fields[0] != "triage-agent"):
+        if not fields or (fields[0] not in options and fields[0] not in {"triage-agent", "resolve"}):
             raise ValueError("Use a step and its setting for each change. Separate changes with commas.")
         if len(fields) == 1:
+            if fields[0] == "resolve":
+                raise ValueError("Choose a resolve setting and value")
             setting = "triage" if fields[0] == "triage-agent" else fields[0]
             available = ", ".join(options[setting]) or "none"
             raise ValueError(f"Choose a value for {fields[0].capitalize()}. Available settings are {available}.")
         stage, value = fields
+        if stage == "resolve":
+            setting, separator, value = value.partition(" ")
+            stage = f"resolve-{setting}"
+            value = value.strip()
+            if stage == "resolve-comment-limit":
+                value = " ".join(value.split())
+            if not separator or not valid_resolve_setting(stage, value):
+                raise ValueError("Choose a valid resolve setting and value")
+            if stage in changes:
+                raise ValueError(f"Specify {stage} once per command")
+            changes[stage] = value
+            continue
         if stage == "triage-agent":
             stage = "triage"
         elif stage in {"triage", "triage-mode"}:
@@ -244,6 +263,19 @@ def parse_step_changes(text: str, options: dict) -> dict[str, str]:
             raise ValueError(f"{value} is unavailable for {stage}. Available settings are {available}.")
         changes[stage] = value
     return changes
+
+
+def valid_resolve_setting(stage: str, value: str) -> bool:
+    if stage == "resolve-answers":
+        return value in {"auto-factual", "confirm-all"}
+    if stage in {"resolve-after-triage", "resolve-on-unblock", "resolve-on-comments"}:
+        return value in {"true", "false"}
+    if stage == "resolve-comment-limit":
+        fields = value.split()
+        return (len(fields) == 5 and all(re.fullmatch(r"[1-9][0-9]{0,15}", field)
+                                        and int(field) <= 9_007_199_254_740_991 for field in fields)
+                and int(fields[1]) <= 50)
+    return False
 
 
 def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
@@ -261,7 +293,9 @@ def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
             continue
         changes = json.loads(lines[-2].removeprefix(STEP_SETTINGS_MARKER + " "))
         if not isinstance(changes, dict) or any(
-            stage not in allowed_values or not isinstance(value, str) or value not in allowed_values[stage]
+            not isinstance(value, str) or not (
+                stage in allowed_values and value in allowed_values[stage] or valid_resolve_setting(stage, value)
+            )
             for stage, value in changes.items()
         ):
             raise ValueError("Stored Coordinator step settings are invalid")
@@ -270,6 +304,15 @@ def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
             if stage not in selections or request_id > selections[stage][0]:
                 selections[stage] = request_id, value
     return selections
+
+
+def effective_resolve_settings(control: dict, *, changes: dict[str, str] | None = None,
+                               request_id: int = 0) -> dict[str, str]:
+    recorded = recorded_step_changes(control)
+    for stage, value in (changes or {}).items():
+        if stage in RESOLVE_DEFAULTS and (stage not in recorded or request_id > recorded[stage][0]):
+            recorded[stage] = request_id, value
+    return {stage: recorded.get(stage, (0, default))[1] for stage, default in RESOLVE_DEFAULTS.items()}
 
 
 def effective_step_settings(

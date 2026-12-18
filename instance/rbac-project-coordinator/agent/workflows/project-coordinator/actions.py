@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path.cwd() / ".claude" / "skills"))
@@ -91,6 +92,7 @@ from coordinator_agent_routes import (  # noqa: E402
     agent_selection_marker,
     approval_choices,
     comment_route,
+    effective_resolve_settings,
     effective_step_settings,
     parse_step_changes,
     stage_agents,
@@ -196,10 +198,13 @@ def checked_control(
     require_parent: bool = True,
     require_team: bool = True,
     allow_pending_reset: bool = False,
+    issue: dict | None = None,
 ) -> dict:
     if not ISSUE_KEY_RE.fullmatch(control_key):
         raise ValueError("Invalid control issue key")
-    control = get_issue(control_key)
+    control = issue if issue is not None else get_issue(control_key)
+    if key_of(control) != control_key:
+        raise ValueError("Control ticket response does not match the requested key")
     control_label, team_field_id, _ = config
     if control_label not in labels(control):
         raise ValueError("Control marker is missing")
@@ -1453,6 +1458,7 @@ def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
             except ValueError as error:
                 issue = str(error)
     settings, _ = effective_step_settings(control, options, changes=changes, request_id=int(comment_id))
+    resolve_settings = effective_resolve_settings(control, changes=changes, request_id=int(comment_id))
     rows = ["| Step | Team | Current setting | Available settings | Trigger |",
             "| --- | --- | --- | --- | --- |"]
     for stage, available in options.items():
@@ -1478,6 +1484,14 @@ def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
             f"| {step_name} | {team} | {table_cell(current)} | "
             f"{', '.join(available) or '—'} | {table_cell(', '.join(triggers)) or '—'} |"
         )
+    for stage, title, available in (
+        ("resolve-answers", "Resolve answers", "auto-factual, confirm-all"),
+        ("resolve-after-triage", "Resolve after triage", "true, false"),
+        ("resolve-on-unblock", "Resolve on unblock", "true, false"),
+        ("resolve-on-comments", "Resolve on comments", "true, false"),
+        ("resolve-comment-limit", "Resolve comment limits", "control epic child external total"),
+    ):
+        rows.append(f"| {title} | {team} | {table_cell(resolve_settings[stage])} | {available} | /coord resolve |")
     rows.extend(catalog_team_step_rows(catalog, team_ref))
     triage = "fullsend" if "fullsend" in options["triage"] else "built-in"
     next_steps = [
@@ -1501,7 +1515,8 @@ def step_settings(request: dict, config: tuple[str, str, str]) -> dict:
         "control_key": key_of(control), "action_id": f"reply-{comment_id}", "comment_type": "Step settings",
         "body": body, "next_steps": next_steps,
     }, config, step_changes=changes)
-    return {**result, "settings": settings, "available_settings": {key: list(values) for key, values in options.items()}}
+    return {**result, "settings": settings, "resolve_settings": resolve_settings,
+            "available_settings": {key: list(values) for key, values in options.items()}}
 
 
 def plan_was_applied(plan: dict, history: list[dict]) -> bool:
@@ -1621,6 +1636,10 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
     )
     if planned.get("parking"):
         body += "\n\n**Parked tickets**\n\n" + parked_status_table(control, planned, children)
+    resolve_settings = effective_resolve_settings(control)
+    body += "\n\n**Resolve settings**\n\n" + "\n".join(
+        f"- {name.removeprefix('resolve-')}: {value}" for name, value in resolve_settings.items()
+    )
     if siblings is not None:
         epic_tickets = implementation_children(siblings, control, config[1], config[0], team_scoped=False)
         graph = dependency_graph(epic_tickets, limit=9_000)
@@ -3129,6 +3148,160 @@ def archive_closed_control(control_key: str) -> dict:
         cleanup()
 
 
+def resolve_collect(request: dict, config: tuple[str, str, str]) -> dict:
+    """Prepare a bounded resolver manifest from the verified preflight."""
+    from build_planner_context import read_project_docs, review_sources
+    from planner import issue_context, load_jira_document
+    from resolver_intake import epic_comments_from_preflight, resolver_context_from_preflight
+
+    control_key = str(request.get("control_key") or "")
+    request_id = str(request.get("request_comment_id") or "")
+    if not ISSUE_KEY_RE.fullmatch(control_key) or not re.fullmatch(r"[1-9][0-9]*", request_id):
+        raise ValueError("Resolve requires a control ticket and request comment ID")
+    raw = jira_call("jira_get_issue", {"issue_key": control_key, "fields": "*all", "comment_limit": 0})
+    if not isinstance(raw, dict) or raw.get("isError") or raw.get("success") is False:
+        raise RuntimeError("Could not read the Coordinator control ticket")
+    control = checked_control(control_key, config, allow_pending_reset=True, issue=raw)
+    if is_complete(control):
+        raise ValueError("A closed Coordinator control cannot start resolver intake")
+    context = resolver_context_from_preflight(control_key, parent_key(control), request_id)
+    epic_snapshot = epic_comments_from_preflight(control_key, parent_key(control), request_id)
+    if [item["id"] for item in epic_snapshot["comments"]] != [
+        item["comment_id"] for item in context["comments"] if item["ticket"] == parent_key(control)
+    ]:
+        raise RuntimeError("Resolver Epic comments do not match the verified intake")
+    repos = load_project_repos()
+    catalog = bot_registry()
+    control_context = issue_context(control, config[1])
+    parent_context = dict(context["epic"])
+    children = [dict(child) for child in context.get("children", [])]
+    for item in [parent_context, *children]:
+        item["repo_labels"] = sorted(label for label in item.get("labels", []) if is_plan_repo_label(label))
+    docs_request = {
+        "control": control_context, "parent": parent_context, "implementation_tickets": children,
+        "docs_base": (os.getenv("FABRIC_PLANNER_DOCS_BASE_URL", "").strip()
+                      or os.getenv("BOT_PLANNER_DOCS_BASE_URL", "").strip()),
+        "docs_glob": os.getenv("BOT_PLANNER_DOCS_GLOB", "").strip() or "*.md",
+        "docs_allowed_repositories": sorted({
+            entry["upstream"] for entry in repos.values() if isinstance(entry, dict) and entry.get("upstream")
+        }),
+    }
+    labels_for_review = sorted({label for item in [control_context, parent_context, *children]
+                                for label in item.get("repo_labels", [])})
+    root = Path("data/resolver-context")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory = Path(tempfile.mkdtemp(prefix=f"{control_key}-", dir=root)).resolve()
+    project_docs, doc_warnings = read_project_docs(docs_request, directory, load_jira_document)
+    checkouts, review_docs, repo_warnings = review_sources(labels_for_review, directory, project_repos=repos)
+    context.update({
+        "control": control_context,
+        "catalog_routes": {
+            name: {key: agent[key] for key in ("role", "teams", "repositories", "trigger") if key in agent}
+            for name, agent in catalog.get("agents", {}).items() if isinstance(agent, dict)
+        },
+        "repo_checkouts": checkouts, "review_documents": review_docs, "project_documents": project_docs,
+        "warnings": [*doc_warnings, *repo_warnings],
+    })
+    manifest = directory / "manifest.json"
+    manifest.write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest.chmod(0o600)
+    return {"status": "ready", "control_key": control_key, "manifest": str(manifest),
+            "comment_count": len(context["comments"]), "warnings": context["warnings"]}
+
+
+def resolve_validate(request: dict, config: tuple[str, str, str]) -> dict:
+    """Validate the resolver's proposal against its authenticated input."""
+    import yaml
+    from resolver_intake import resolver_context_from_preflight
+    from resolver_validation import validate_resolution
+
+    root = Path("data/resolver-context").resolve()
+    manifest_path = Path(str(request.get("manifest") or "")).resolve()
+    resolution_path = Path(str(request.get("resolution") or "")).resolve()
+    if (not manifest_path.is_relative_to(root) or manifest_path.name != "manifest.json"
+            or resolution_path.parent != manifest_path.parent or resolution_path.name != "resolution.yaml"):
+        raise ValueError("Resolver files must be in the collected context directory")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("control_key") != request["control_key"]:
+        raise ValueError("Resolver manifest belongs to another control ticket")
+    request_id = str(manifest.get("request_comment_id") or "")
+    epic_key = str(manifest.get("epic_key") or "")
+    trusted = resolver_context_from_preflight(request["control_key"], epic_key, request_id)
+    for key in ("comments", "watermark", "next_watermark", "started_at", "planner_plan", "epic", "children",
+                "external_statuses", "settings", "counts", "unprocessed_tickets"):
+        if manifest.get(key) != trusted.get(key):
+            raise ValueError(f"Resolver manifest {key} differs from the verified preflight")
+    for checkout in manifest.get("repo_checkouts", []):
+        path = Path(str(checkout.get("path") or "")).resolve()
+        if not path.is_relative_to(manifest_path.parent / "repos"):
+            raise ValueError("Resolver repository snapshot is outside its context directory")
+    resolution = yaml.safe_load(resolution_path.read_text(encoding="utf-8"))
+    repositories = load_project_repos()
+    jira_cache = {}
+    pr_cache = {}
+
+    def jira_issue(key: str) -> dict | None:
+        if key not in jira_cache:
+            try:
+                result = jira_call("jira_get_issue", {"issue_key": key, "fields": "summary,parent,issuelinks", "comment_limit": 0})
+            except Exception:
+                result = None
+            jira_cache[key] = result if (isinstance(result, dict) and not result.get("isError")
+                                         and result.get("success") is not False and key_of(result) == key) else None
+        return jira_cache[key]
+
+    def pull_request(repository: str, number: int) -> dict | None:
+        key = (repository, number)
+        if key not in pr_cache:
+            try:
+                upstream = github_repo(repositories[repository])
+                result = json.loads(run_gh(["pr", "view", str(number), "--repo", upstream,
+                                            "--json", "number,title,body,state,mergedAt"]))
+            except (KeyError, ValueError, RuntimeError, json.JSONDecodeError):
+                result = None
+            pr_cache[key] = result if isinstance(result, dict) and result.get("number") == number else None
+        return pr_cache[key]
+
+    def direct_close_verified(action: dict) -> bool:
+        ticket = action.get("ticket")
+        if not isinstance(ticket, str) or not ISSUE_KEY_RE.fullmatch(ticket):
+            return False
+        if action.get("close_reason") == "already_done":
+            for citation in action.get("citations", []):
+                if citation.get("type") != "pr":
+                    continue
+                pr = pull_request(citation["repository"], citation["number"])
+                text = f"{(pr or {}).get('title') or ''}\n{(pr or {}).get('body') or ''}"
+                if pr and pr.get("state") == "MERGED" and pr.get("mergedAt") and re.search(rf"\b{re.escape(ticket)}\b", text, re.IGNORECASE):
+                    return True
+            return False
+        duplicate = action.get("duplicate_of")
+        if not isinstance(duplicate, str) or not ISSUE_KEY_RE.fullmatch(duplicate):
+            return False
+        issue, other = jira_issue(ticket), jira_issue(duplicate)
+        if not issue or not other or parent_key(issue) != epic_key or parent_key(other) != epic_key:
+            return False
+        for link in value(issue, "issuelinks") or []:
+            if "duplicat" not in str((link.get("type") or {}).get("name") or "").casefold():
+                continue
+            if key_of(link.get("inwardIssue") or link.get("inward_issue") or link.get("outwardIssue") or link.get("outward_issue")) == duplicate:
+                return True
+        return False
+
+    result = validate_resolution(
+        manifest, resolution, jira_exists=lambda key: jira_issue(key) is not None,
+        pr_exists=lambda repo, number: pull_request(repo, number) is not None,
+        direct_close_verified=direct_close_verified,
+    )
+    if result["status"] == "invalid":
+        return result
+    output = manifest_path.parent / "validated-resolution.json"
+    output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    output.chmod(0o600)
+    return {"status": "valid", "validated": str(output), "action_count": len(result["actions"]),
+            "dropped": result["dropped"], "rejected_citations": result["rejected_citations"]}
+
+
 def dispatch(request: dict) -> dict:
     control_key = request.get("control_key")
     if not isinstance(control_key, str) or not ISSUE_KEY_RE.fullmatch(control_key):
@@ -3143,6 +3316,10 @@ def dispatch(request: dict) -> dict:
     config = require_config()
     if action == "reset":
         return reset_control(request, config, has_task=task is not None)
+    if action == "resolve-collect":
+        return resolve_collect(request, config)
+    if action == "resolve-validate":
+        return resolve_validate(request, config)
     if action == "placement":
         return placement.run(sys.modules[__name__], request, config)
     if action == "set-state":

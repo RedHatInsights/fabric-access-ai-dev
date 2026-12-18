@@ -24,6 +24,7 @@ from coordinator_updates import (  # noqa: E402
     Update, append_updates, footer_parking_reasons, strip_coordinator_updates, with_parking_reasons,
 )
 from planner_memory_tools import persist_approved_snapshot, require_active_task  # noqa: E402
+from resolver_intake import epic_comments_from_preflight, resolver_context_from_preflight  # noqa: E402
 
 TEAM_FIELD = "customfield_10001"
 TEAM_ID = "b3a2bba6-3493-446f-aa14-a58d8b2334b8"
@@ -53,6 +54,56 @@ def test_sandbox_coordinator_identity_comes_from_dispatcher_input(tmp_path, monk
     monkeypatch.setenv("BOT_COORDINATOR_JIRA_BOT_ID", "stale-configured-id")
     monkeypatch.setenv("FABRIC_COORDINATOR_JIRA_BOT_ID", "stale-sandbox-id")
     assert coordinator.coordinator_bot_id() == "jira-account-123"
+
+
+def test_resolver_uses_verified_bounded_epic_comments(tmp_path, monkeypatch):
+    snapshot = {
+        "ticket": "RHCLOUD-100", "started_at": "2026-12-18T12:00:00Z", "total": 90,
+        "comments": [{"id": "42", "created": "2026-12-18T11:00:00Z", "body": "A decision", "authorId": "user"}],
+    }
+    payload = {"projects": [{
+        "control_key": "RHCLOUD-101", "parent_key": "RHCLOUD-100",
+        "new_comments": [{"id": "500", "body": "/coord resolve"}], "resolve_epic_comments": snapshot,
+        "resolve_intake": {
+            "request_comment_id": "500", "started_at": "2026-12-18T12:00:00Z",
+            "settings": {"limits": [30, 50, 10, 5, 100], "answers": "auto-factual",
+                         "after_triage": False, "on_unblock": True, "on_comments": False},
+            "watermark": {"time": "2026-12-18T10:00:00Z", "last_ids": []},
+            "next_watermark": {"time": "2026-12-18T12:00:00Z", "last_ids": []},
+            "epic": {"key": "RHCLOUD-100"}, "children": [], "counts": [{"processed": 1}],
+            "comments": [{"comment_id": "42", "ticket": "RHCLOUD-100", "body": "A decision",
+                          "created": "2026-12-18T11:00:00Z", "author_class": "human"}],
+        },
+    }]}
+    envelope = {"schemaVersion": 1, "metadata": {"action": "start", "scripts": [
+        {"name": "fabric-project-state", "status": "start"},
+    ]}, "prompt": json.dumps(payload)}
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps(envelope))
+    input_file.chmod(0o600)
+    monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
+    monkeypatch.setenv("REHOR_INPUT_FILE", str(input_file))
+    assert epic_comments_from_preflight("RHCLOUD-101", "RHCLOUD-100", "500") == snapshot
+    assert resolver_context_from_preflight("RHCLOUD-101", "RHCLOUD-100", "500")["comments"][0]["comment_id"] == "42"
+    intake = payload["projects"][0]["resolve_intake"]
+    intake["settings"]["limits"][4] = 101
+    intake["comments"] = [{**intake["comments"][0], "comment_id": str(i + 1)} for i in range(101)]
+    intake["counts"] = [{"processed": 101}]
+    envelope["prompt"] = json.dumps(payload)
+    input_file.write_text(json.dumps(envelope))
+    assert len(resolver_context_from_preflight("RHCLOUD-101", "RHCLOUD-100", "500")["comments"]) == 101
+    intake["settings"]["limits"][4] = 100
+    envelope["prompt"] = json.dumps(payload)
+    input_file.write_text(json.dumps(envelope))
+    with pytest.raises(RuntimeError, match="invalid resolver intake"):
+        resolver_context_from_preflight("RHCLOUD-101", "RHCLOUD-100", "500")
+    with pytest.raises(RuntimeError, match="Epic does not match"):
+        epic_comments_from_preflight("RHCLOUD-101", "RHCLOUD-999", "500")
+    with pytest.raises(RuntimeError, match="request is absent"):
+        epic_comments_from_preflight("RHCLOUD-101", "RHCLOUD-100", "501")
+    input_file.chmod(0o644)
+    with pytest.raises(RuntimeError, match="unsafe input file"):
+        epic_comments_from_preflight("RHCLOUD-101", "RHCLOUD-100", "500")
 
 
 def test_sandbox_coordinator_identity_fails_closed_when_dispatcher_input_is_missing(tmp_path, monkeypatch):
@@ -374,6 +425,78 @@ def test_parking_writer_is_verified_and_retryable(jira_store, bot_memory):
     assert "dev-bot-unclarified" not in child["fields"]["labels"]
     assert footer_parking_reasons(child["fields"]["description"]) is None
     assert read_parking(control, child["key"])["data"]["active"] is False
+
+
+@pytest.fixture
+def isolate_resolver_planner_import():
+    # resolve_collect imports planner while jira_store has patched its state
+    # reader. Do not leave those captured functions in later planner tests.
+    previous = sys.modules.pop("planner", None)
+    yield
+    sys.modules.pop("planner", None)
+    if previous is not None:
+        sys.modules["planner"] = previous
+
+
+def test_resolve_collect_uses_bounded_preflight_without_jira_history(jira_store, monkeypatch, tmp_path,
+                                                                      isolate_resolver_planner_import):
+    store, _ = jira_store
+    control = store["RHCLOUD-101"]
+    epic_comment = {"id": "42", "created": "2026-12-18T11:00:00Z", "body": "A decision", "authorId": "user"}
+    intake_comment = {"comment_id": "42", "ticket": "RHCLOUD-100", "body": "A decision",
+                      "created": "2026-12-18T11:00:00Z", "author_class": "human"}
+    project = {
+        "control_key": control["key"], "parent_key": "RHCLOUD-100",
+        "planner_plan": {"questions": [{"id": "Q-1", "scope": "tickets"}]},
+        "new_comments": [{"id": "500", "body": "/coord resolve"}],
+        "resolve_epic_comments": {"ticket": "RHCLOUD-100", "started_at": "2026-12-18T12:00:00Z",
+                                  "total": 150, "comments": [epic_comment]},
+        "resolve_intake": {"request_comment_id": "500", "started_at": "2026-12-18T12:00:00Z",
+                           "settings": {"limits": [30, 50, 10, 5, 100], "answers": "auto-factual",
+                                        "after_triage": False, "on_unblock": True, "on_comments": False},
+                           "watermark": {"time": "2026-12-18T10:00:00Z", "last_ids": []},
+                           "next_watermark": {"time": "2026-12-18T12:00:00Z", "last_ids": []},
+                           "counts": [{"processed": 1}],
+                           "epic": {"key": "RHCLOUD-100", "description": "Brief", "labels": []},
+                           "children": [], "comments": [intake_comment]},
+    }
+    envelope = {"schemaVersion": 1, "metadata": {"action": "start", "scripts": [
+        {"name": "fabric-project-state", "status": "start"},
+    ]}, "prompt": json.dumps({"projects": [project]})}
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps(envelope))
+    input_file.chmod(0o600)
+    monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
+    monkeypatch.setenv("REHOR_INPUT_FILE", str(input_file))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def read_issue(tool, args):
+        calls.append((tool, args))
+        return control
+
+    monkeypatch.setattr(actions, "jira_call", read_issue)
+    import build_planner_context
+    monkeypatch.setattr(build_planner_context, "read_project_docs", lambda *_args: ([], []))
+    monkeypatch.setattr(build_planner_context, "review_sources", lambda *_args, **_kwargs: ([], [], []))
+    result = actions.resolve_collect({"control_key": control["key"], "request_comment_id": "500"}, CONFIG)
+    assert result["status"] == "ready"
+    assert calls == [("jira_get_issue", {"issue_key": control["key"], "fields": "*all", "comment_limit": 0})]
+    manifest = json.loads(Path(result["manifest"]).read_text())
+    assert manifest["comments"] == [intake_comment]
+    assert Path(result["manifest"]).stat().st_mode & 0o077 == 0
+    resolution = {
+        "comments": [{"comment_id": "42", "ticket": "RHCLOUD-100", "classification": "actionable", "actions": ["A-1"]}],
+        "actions": [{"id": "A-1", "type": "answer", "ticket": "RHCLOUD-100", "question": "Q-1",
+                     "kind": "factual", "confidence": "high", "proposal": "Record the decision.",
+                     "citations": [{"type": "comment", "ticket": "RHCLOUD-100", "comment_id": "42", "quote": "A decision"}]}],
+    }
+    resolution_path = Path(result["manifest"]).with_name("resolution.yaml")
+    resolution_path.write_text(json.dumps(resolution))
+    validated = actions.resolve_validate({"control_key": control["key"], "manifest": result["manifest"],
+                                          "resolution": str(resolution_path)}, CONFIG)
+    assert validated["status"] == "valid"
+    assert json.loads(Path(validated["validated"]).read_text())["actions"][0]["kind"] == "factual"
 
 
 @pytest.mark.parametrize("state", [
@@ -1845,6 +1968,31 @@ def test_coordinator_comment_appends_dynamic_next_steps_footer(jira_store):
     assert "review: <agent" not in action_help
     assert "- /coord complete —" in action_help
     assert "- /review-bot verify —" in action_help.split("**GitHub · Review bot**", 1)[1]
+
+
+def test_resolver_step_settings_persist_per_control(jira_store):
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"]["comments"].append({
+        "id": "501", "author": {"account_id": "reviewer"},
+        "body": "/coord steps team console_access resolve answers confirm-all, resolve after-triage true, resolve comment-limit 12 50 6 3 70",
+    })
+    result = actions.step_settings({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+    assert result["resolve_settings"] == {
+        "resolve-answers": "confirm-all", "resolve-after-triage": "true",
+        "resolve-on-unblock": "true", "resolve-on-comments": "false",
+        "resolve-comment-limit": "12 50 6 3 70",
+    }
+    assert "Resolve comment limits" in writes[-1][1]["comment"]
+    from coordinator_agent_routes import effective_resolve_settings
+    assert effective_resolve_settings(control) == result["resolve_settings"]
+    control["fields"]["comment"]["comments"].append({
+        "id": "502", "author": {"account_id": "reviewer"},
+        "body": "/coord steps team console_access resolve comment-limit 12 51 6 3 70",
+    })
+    rejected = actions.step_settings({"control_key": control["key"], "request_comment_id": "502"}, CONFIG)
+    assert rejected["resolve_settings"] == result["resolve_settings"]
+    assert "Choose a valid resolve setting" in writes[-1][1]["comment"]
 
 
 def test_coord_steps_persists_multiple_settings_per_control_ticket(jira_store, monkeypatch):

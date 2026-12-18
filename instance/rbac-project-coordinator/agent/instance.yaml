@@ -12,12 +12,13 @@ env:
   BOT_INCLUDE_BACKLOG: 'true'
   BOT_CONFIG_PATH: instance/rbac-project-coordinator
   BOT_EXECUTION_ENGINE: coordinator
+  BOT_FULLSEND_JIRA_ACCOUNT_ID: &fullsend_jira_account "712020:217979e8-b2b2-4980-bfe4-94586001ec51"
 # Jira Team, project, labels, and agent routing come from the shared catalog.
 sandbox:
   env:
     AGENTS_CONFIG_PATH: &shared_agent_catalog https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml
     FABRIC_PLANNER_DOCS_BASE_URL: "${{ secret('fabric-access-rehor', 'BOT_PLANNER_DOCS_BASE_URL') }}"
-    FABRIC_FULLSEND_JIRA_ACCOUNT_ID: "712020:217979e8-b2b2-4980-bfe4-94586001ec51"
+    FABRIC_FULLSEND_JIRA_ACCOUNT_ID: *fullsend_jira_account
 preflights:
   - id: fabric-project-state
     with:
