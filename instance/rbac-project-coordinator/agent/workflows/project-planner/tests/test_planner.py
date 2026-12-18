@@ -156,6 +156,25 @@ def test_planner_reads_blocker_status_outside_the_epic(planner, jira, monkeypatc
     assert refreshed["parking_inputs"]["blockers"]["RHCLOUD-102"][0]["status"] == "Done"
 
 
+def test_planner_uses_parking_record_then_footer_fallback(planner, jira):
+    store, _ = jira
+    updates = importlib.import_module("coordinator_updates")
+    parking = importlib.import_module("coordinator_parking")
+    child = store["RHCLOUD-102"]
+    child["fields"]["labels"].append("dev-bot-unclarified")
+    update = updates.Update(1, "parked", "2026-12-18 10:00 CET", "Ticket parked")
+    description, _, _ = updates.append_updates("Scope", "Scope", [update])
+    footer_reasons = [{"type": "manual", "reason": "Waiting", "author": "Alice", "source_comment": "11"}]
+    child["fields"]["description"] = updates.with_parking_reasons(description, footer_reasons)
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert request["parked_tickets"]["RHCLOUD-102"] == footer_reasons
+    assert request["parking_inputs"]["manual"]["RHCLOUD-102"][0]["reason"] == "Waiting"
+    stored_reasons = [{"type": "question", "question_ids": ["Q-2"]}]
+    parking.save_parking(store["RHCLOUD-101"], "RHCLOUD-102", 1, stored_reasons, "12", "Bob")
+    request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
+    assert request["parked_tickets"]["RHCLOUD-102"] == stored_reasons
+
+
 def test_sandbox_build_requires_parent_even_with_stale_file(planner, jira, monkeypatch):
     store, tmp_path = jira
     monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")

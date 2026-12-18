@@ -19,7 +19,10 @@ sys.modules.setdefault("jira_mcp", jira_stub)
 
 import actions  # noqa: E402
 import coordinator_helpers as coordinator  # noqa: E402
-from coordinator_updates import Update, append_updates, strip_coordinator_updates  # noqa: E402
+from coordinator_parking import read_parking, save_parking  # noqa: E402
+from coordinator_updates import (  # noqa: E402
+    Update, append_updates, footer_parking_reasons, strip_coordinator_updates, with_parking_reasons,
+)
 from planner_memory_tools import persist_approved_snapshot, require_active_task  # noqa: E402
 
 TEAM_FIELD = "customfield_10001"
@@ -189,6 +192,40 @@ def test_parked_ticket_does_not_block_unrelated_ready_work():
     assert result["gaps"] == []
     assert [item["key"] for item in result["ready"]] == ["RHCLOUD-103"]
     assert result["blocked_tickets"] == [{"key": "RHCLOUD-102", "reasons": ["ticket is parked"]}]
+
+
+def test_parking_record_is_durable_idempotent_and_closable(bot_memory):
+    control = issue("RHCLOUD-101")
+    reasons = [{"type": "question", "question_ids": ["Q-1"]}]
+    assert read_parking(control, "RHCLOUD-102") is None
+    first = save_parking(control, "RHCLOUD-102", 2, reasons, "123", "Alice")
+    assert first["active"] is True
+    assert read_parking(control, "RHCLOUD-102")["revision"] == 1
+    assert save_parking(control, "RHCLOUD-102", 2, reasons, "123", "Alice") == first
+    assert read_parking(control, "RHCLOUD-102")["revision"] == 1
+    closed = save_parking(control, "RHCLOUD-102", 2, [], "124", "Alice", active=False)
+    assert closed["active"] is False
+    assert read_parking(control, "RHCLOUD-102")["revision"] == 2
+
+
+def test_footer_retains_lossless_parking_reasons_through_compaction():
+    reasons = [
+        {"type": "question", "question_ids": ["Q-1", "Q-2"]},
+        {"type": "external_dependency", "blocker": "RHCLOUD-900", "status": "In Progress", "in_epic": False},
+        {"type": "manual", "reason": "Needs a decision; café", "author": "Alice", "source_comment": "42"},
+    ]
+    update = Update(1, "parked", "2026-12-18 10:00 CET", "Ticket parked")
+    description, _, _ = append_updates("Human text", "Human text", [update])
+    description = with_parking_reasons(description, reasons)
+    assert "[park-reasons] question=Q-1,Q-2; external_dependency=RHCLOUD-900(In Progress)" in description
+    assert footer_parking_reasons(description) == reasons
+    for version in range(2, 9):
+        entry = Update(version, "refine", "2026-12-18 10:00 CET", "Scope updated")
+        description, _, _ = append_updates(description, description, [entry])
+    assert footer_parking_reasons(description) == reasons
+    assert strip_coordinator_updates(description) == "Human text"
+    description = with_parking_reasons(description, [])
+    assert footer_parking_reasons(description) is None
 
 
 def test_control_phase_stops_handoff_without_a_relation_link():

@@ -459,6 +459,7 @@ def build_context(
         "team": request["team"],
         "agent_routes": request["agent_routes"],
         **({"parking_inputs": request["parking_inputs"]} if "parking_inputs" in request else {}),
+        **({"parked_tickets": request["parked_tickets"]} if "parked_tickets" in request else {}),
         **({"placement_required": True} if request.get("placement_required") else {}),
         **({"placement_teams": request["placement_teams"]} if "placement_teams" in request else {}),
         **({"deferred_placement_keys": request["deferred_placement_keys"]} if "deferred_placement_keys" in request else {}),

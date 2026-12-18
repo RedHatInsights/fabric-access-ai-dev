@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -14,6 +16,8 @@ TITLE = "Coordinator updates (managed by the bot, do not edit)"
 MAX_DETAILS = 5
 BLOCK_TARGET = 4000
 JIRA_DESCRIPTION_LIMIT = 32_767
+PARK_REASONS = "[park-reasons] "
+PARK_DATA = "[park-data] "
 REF = r"plan-v([1-9]\d*)/([A-Za-z0-9_-]+)"
 REF_LINE = re.compile(rf"\[ref: ({REF})\]")
 SUMMARY_LINE = re.compile(r"\[Summary through (.+), plans .+\] \[refs: (.*)\]")
@@ -41,6 +45,53 @@ def split_updates(text: str) -> tuple[str, list[str], bool]:
 
 def strip_coordinator_updates(text: str) -> str:
     return split_updates(text)[0]
+
+
+def footer_parking_reasons(text: str) -> list[dict] | None:
+    """Read a lossless parking fallback from the managed footer."""
+    _, lines, _ = split_updates(text)
+    encoded = next((line[len(PARK_DATA):] for line in reversed(lines) if line.startswith(PARK_DATA)), None)
+    if encoded is None:
+        return None
+    try:
+        reasons = json.loads(base64.urlsafe_b64decode(encoded).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("Malformed parking reasons in Coordinator updates") from None
+    if not isinstance(reasons, list) or any(not isinstance(reason, dict) for reason in reasons):
+        raise ValueError("Malformed parking reasons in Coordinator updates")
+    return reasons
+
+
+def with_parking_reasons(text: str, reasons: list[dict]) -> str:
+    """Store readable and lossless reason markers in an existing managed block."""
+    base, lines, malformed = split_updates(text)
+    if malformed or not lines:
+        raise ValueError("Coordinator updates block must exist before storing parking reasons")
+    lines = [line for line in lines if not line.startswith((PARK_REASONS, PARK_DATA))]
+    if reasons:
+        parts = []
+        for reason in reasons:
+            kind = reason["type"]
+            if kind == "question":
+                detail = ",".join(reason["question_ids"])
+            elif kind == "external_dependency":
+                detail = f"{reason['blocker']}({reason['status']})"
+            elif kind == "dependent_of":
+                detail = ",".join(reason["ancestors"])
+            elif kind == "no_implementation_agent":
+                detail = f"{reason['repository']}({reason['team']})"
+            elif kind == "manual":
+                detail = one_line(reason.get("reason"))
+            else:
+                raise ValueError(f"Unknown parking reason {kind}")
+            parts.append(f"{kind}={detail}")
+        payload = json.dumps(reasons, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        encoded = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+        lines.extend([PARK_REASONS + "; ".join(parts), PARK_DATA + encoded])
+    result = "\n\n".join(part for part in (base, "\n".join([*lines, END])) if part)
+    if len(result.encode("utf-16-le")) // 2 > JIRA_DESCRIPTION_LIMIT:
+        raise ValueError("Parking reasons exceed Jira's description limit")
+    return result
 
 
 def one_line(value: object, width: int = 180) -> str:
@@ -233,11 +284,12 @@ def append_updates(description: str, existing: str, updates: list[Update], contr
     history.scope = history.scope[-8:]
     history.superseded = history.superseded[-12:]
     summary = render_summary(history, details)
-    block = "\n\n".join([f"{START}\n{TITLE}", *rendered, *([summary] if summary else []), END])
+    parking = [line for line in lines if line.startswith((PARK_REASONS, PARK_DATA))]
+    block = "\n\n".join([f"{START}\n{TITLE}", *rendered, *([summary] if summary else []), *parking, END])
     while len(block.encode()) > BLOCK_TARGET and history.scope:
         history.scope.pop(0)
         summary = render_summary(history, details)
-        block = "\n\n".join([f"{START}\n{TITLE}", *rendered, summary, END])
+        block = "\n\n".join([f"{START}\n{TITLE}", *rendered, summary, *parking, END])
     result = "\n\n".join(part for part in (base, block) if part)
     refs = history.refs | incoming.keys()
     if read_history(split_updates(result)[1]).refs != refs:

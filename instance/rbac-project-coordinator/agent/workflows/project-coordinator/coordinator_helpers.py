@@ -1001,7 +1001,9 @@ def current_planner_plan(
     from plan_contract import compatibility_assignments, excluded_from_execution
 
     excluded = {ticket["id"] for ticket in plan_tickets if excluded_from_execution(ticket)}
-    assignments = compatibility_assignments(plan, plan_ids)
+    parking = plan.get("parking", [])
+    parked = {entry["key"] for entry in parking if isinstance(entry, dict) and isinstance(entry.get("key"), str)}
+    assignments = compatibility_assignments(plan, plan_ids - parked)
     planned_by_id = {
         str(item.get("id") or ""): item for item in plan_tickets if isinstance(item, dict)
     }
@@ -1023,6 +1025,7 @@ def current_planner_plan(
         "question_resolutions": plan.get("question_resolutions", []),
         "assumptions": plan.get("assumptions", []),
         "tickets": plan_tickets,
+        **({"parking": parking} if "parking" in plan else {}),
     }
     for comment in associated:
         plan_comment_id = str(comment.get("id") or "")
@@ -1078,7 +1081,7 @@ def current_planner_plan(
         original_keys = set(original_by_key)
         live_snapshot = planner_ticket_snapshot(original_children, team_field_id)
         current_hash = ticket_plan_digest(live_snapshot)
-        expected_plan_ids = (original_keys | proposals | removed) - excluded
+        expected_plan_ids = (original_keys | proposals | removed) - excluded - parked
         finished_keys = {key_of(child) for child in children if is_complete(child)}
         valid = (
             isinstance(assignments, dict)
@@ -1105,7 +1108,7 @@ def current_planner_plan(
                 stable_fields = {"priority", "issue_type", "team_id", "assignee", "related", "acceptance_criteria"}
                 planned = planned_by_id.get(key, {})
                 allowed_text = {(source.get("summary"), source.get("description"))}
-                if applying and planned.get("action") in {"refine", "split"}:
+                if applying and key not in parked and planned.get("action") in {"refine", "split"}:
                     if applied:
                         allowed_text.clear()
                     approved_summary = str(planned.get("summary") or "").strip()
@@ -1118,7 +1121,7 @@ def current_planner_plan(
                 if live_text not in allowed_text or any(source.get(field) != live.get(field) for field in stable_fields):
                     valid = False
                 issue = original_by_key[key]
-                if key not in excluded and placement_required:
+                if key not in excluded and key not in parked and placement_required:
                     if HUMAN_ONLY_LABEL in labels(issue) and (assignment or {}).get("lane") != "human":
                         valid = False
                     if key in split_recommendations:
@@ -1176,6 +1179,9 @@ def current_planner_plan(
             "generated_tickets": generated,
             "proposal_assignments": {key: assignments[key] for key in proposals if key in assignments},
             "excluded_ticket_keys": sorted(excluded),
+            "parking": parking,
+            "parking_inputs": manifest.get("parking_inputs"),
+            "parked_ticket_keys": sorted(parked),
             "deferred_placement_keys": sorted(deferred),
             "split_recommendations": split_recommendations,
             "current": bool(valid),

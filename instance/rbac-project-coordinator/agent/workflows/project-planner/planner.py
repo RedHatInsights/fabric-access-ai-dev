@@ -56,6 +56,8 @@ from coordinator_helpers import (  # noqa: E402
     value,
 )
 from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
+from coordinator_parking import read_parking  # noqa: E402
+from coordinator_updates import footer_parking_reasons  # noqa: E402
 from plan_contract import excluded_from_execution, load_plan, render_approval_sections, validate_plan  # noqa: E402
 from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
@@ -583,6 +585,21 @@ def current_request(
         ]
         for issue in planning_children
     }
+    parked_tickets = {}
+    for issue in planning_children:
+        if "dev-bot-unclarified" not in labels(issue):
+            continue
+        ticket_key = key_of(issue)
+        saved = read_parking(control, ticket_key)
+        if saved is not None:
+            if not saved["data"]["active"]:
+                raise RuntimeError(f"{ticket_key} has a parked label but its Bot Memory record is closed")
+            reasons = saved["data"]["reasons"]
+        else:
+            reasons = footer_parking_reasons(plain_text(value(issue, "description")))
+            if not reasons:
+                raise RuntimeError(f"{ticket_key} has a parked label but no recoverable parking reasons")
+        parked_tickets[ticket_key] = reasons
     parking_inputs = {
         "blockers": blocker_snapshot,
         "routes": [
@@ -596,7 +613,11 @@ def current_request(
             ticket["key"]: {"team_id": ticket.get("team_id", ""), "assignee": ticket.get("assignee", "")}
             for ticket in implementation_tickets
         },
-        "manual": {},
+        "manual": {
+            key: [{field: value for field, value in reason.items() if field != "type"}
+                  for reason in reasons if reason.get("type") == "manual"]
+            for key, reasons in parked_tickets.items()
+        },
     }
     available_repositories = native_repositories | delegated.keys()
     available_repositories.update(placement_teams.keys() & repo_catalog.keys())
@@ -623,6 +644,7 @@ def current_request(
         "team": team,
         "agent_routes": agent_routes,
         "parking_inputs": parking_inputs,
+        "parked_tickets": parked_tickets,
         **({"delegated_implementations": delegated} if delegated else {}),
         "focus": focus,
         "prior_questions": prior_questions,
