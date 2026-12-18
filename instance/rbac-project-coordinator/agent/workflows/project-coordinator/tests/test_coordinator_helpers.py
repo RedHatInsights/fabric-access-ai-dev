@@ -516,6 +516,107 @@ def test_resolve_collect_uses_bounded_preflight_without_jira_history(jira_store,
     assert json.loads(Path(validated["validated"]).read_text())["actions"][0]["kind"] == "factual"
 
 
+@pytest.mark.parametrize("lose_acknowledgement", [False, True])
+def test_resolver_publication_verifies_the_receipt_and_retries_idempotently(
+        jira_store, bot_memory, monkeypatch, tmp_path, lose_acknowledgement):
+    from resolver_records import read_record
+
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"] = {"comments": [
+        {"id": "500", "body": "/coord resolve", "author": {"account_id": "human"}},
+    ]}
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / "data/resolver-context/run"
+    directory.mkdir(parents=True)
+    manifest_path = directory / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "request_comment_id": "500", "settings": {"answers": "confirm-all"},
+        "comments": [], "counts": [], "planner_plan": {},
+        "next_watermark": {"time": "2026-12-18T12:00:00Z", "last_ids": []},
+    }))
+    validated_path = directory / "validated-resolution.json"
+    validated_path.write_text(json.dumps({"status": "valid", "comments": [], "actions": []}))
+    monkeypatch.setattr(actions, "resolve_validate", lambda _request, _config: {
+        "status": "valid", "validated": str(validated_path),
+    })
+    if lose_acknowledgement:
+        write = actions.call_write
+
+        def write_without_acknowledgement(tool, arguments):
+            write(tool, arguments)
+            raise RuntimeError("Acknowledgement lost")
+
+        monkeypatch.setattr(actions, "call_write", write_without_acknowledgement)
+    request = {"control_key": control["key"], "manifest": str(manifest_path)}
+    result = actions.resolve_publish(request, CONFIG)
+    assert result["status"] == "published"
+    assert read_record(control, "500")["data"]["comment_id"] == result["comment_id"]
+    assert actions.resolve_publish(request, CONFIG)["comment_id"] == result["comment_id"]
+    assert len([entry for entry in writes if entry[0] == "jira_add_comment"]) == 1
+
+
+def test_resolver_publication_keeps_unverified_receipt_prepared(jira_store, bot_memory, monkeypatch, tmp_path):
+    from resolver_records import read_record
+
+    store, _ = jira_store
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"] = {"comments": [
+        {"id": "500", "body": "/coord resolve", "author": {"account_id": "human"}},
+    ]}
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / "data/resolver-context/run"
+    directory.mkdir(parents=True)
+    manifest_path = directory / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "request_comment_id": "500", "settings": {"answers": "confirm-all"},
+        "comments": [], "counts": [], "planner_plan": {},
+        "next_watermark": {"time": "2026-12-18T12:00:00Z", "last_ids": []},
+    }))
+    validated_path = directory / "validated-resolution.json"
+    validated_path.write_text(json.dumps({"status": "valid", "comments": [], "actions": []}))
+    monkeypatch.setattr(actions, "resolve_validate", lambda _request, _config: {
+        "status": "valid", "validated": str(validated_path),
+    })
+    monkeypatch.setattr(actions, "call_write", lambda *_args: {"id": "999"})
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        actions.resolve_publish({"control_key": control["key"], "manifest": str(manifest_path)}, CONFIG)
+    assert read_record(control, "500")["data"]["status"] == "prepared"
+
+
+@pytest.mark.parametrize("command,outcome", [
+    ("/coord accept R-1", "accepted"),
+    ("/coord accept all", "accepted"),
+    ("/coord reject R-1 Not enough evidence", "rejected"),
+])
+def test_resolver_decisions_require_a_verified_report_and_human_author(jira_store, bot_memory, command, outcome):
+    from resolver_records import prepare_record, publish_record, read_record, report_hash
+
+    store, _ = jira_store
+    control = store["RHCLOUD-101"]
+    report = {"body": "RESOLVER:\n[resolve-watermark: 2026-12-18T12:00:00Z · last-ids: ]",
+              "actions": [{"id": "A-1", "receipt_id": "R-1", "acceptance": "pending", "track": "direct"}]}
+    saved = prepare_record(control, "500", report)
+    body = report["body"] + "\nResolver request: 500\nResolver proposal: " + report_hash(saved["data"])
+    control["fields"]["comment"] = {"comments": [
+        {"id": "501", "body": body, "author": {"account_id": "jira-bot"}},
+        {"id": "502", "body": command, "author": {"account_id": "reviewer"}, "created": "2026-12-18T12:05:00Z"},
+    ]}
+    publish_record(control, "500", saved, "501")
+    request = {"control_key": control["key"], "request_comment_id": "502"}
+    result = actions.resolve_decide(request, CONFIG)
+    assert result["status"] == outcome
+    assert result["application_pending"] == (outcome == "accepted")
+    decision = read_record(control, "500")["data"]["decisions"]["R-1"]
+    assert decision["author"] == "reviewer"
+    assert decision["comment_id"] == "502"
+    assert decision["outcome"] == outcome
+    assert actions.resolve_decide(request, CONFIG)["revision"] == result["revision"]
+    control["fields"]["comment"]["comments"][1]["author"] = {"account_id": "jira-bot"}
+    with pytest.raises(ValueError, match="human Jira comment"):
+        actions.resolve_decide(request, CONFIG)
+
+
 @pytest.mark.parametrize("state", [
     {"status": "paused"},
     {"status": "archived"},

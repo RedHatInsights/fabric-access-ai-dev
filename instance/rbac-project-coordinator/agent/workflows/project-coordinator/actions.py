@@ -3302,6 +3302,144 @@ def resolve_validate(request: dict, config: tuple[str, str, str]) -> dict:
             "dropped": result["dropped"], "rejected_citations": result["rejected_citations"]}
 
 
+def resolve_publish(request: dict, config: tuple[str, str, str]) -> dict:
+    """Save, publish, and verify a validated resolver report idempotently."""
+    from resolver_intake import RESOLVE
+    from resolver_records import prepare_record, publish_record, read_record, report_hash
+    from resolver_report import prepare_report
+
+    control = checked_control(request["control_key"], config)
+    if is_complete(control):
+        raise ValueError("A closed Coordinator control cannot publish a resolver report")
+    manifest_path = Path(str(request.get("manifest") or "")).resolve()
+    root = Path("data/resolver-context").resolve()
+    if not manifest_path.is_relative_to(root) or manifest_path.name != "manifest.json":
+        raise ValueError("Resolver manifest must be in the collected context directory")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    request_id = str(manifest.get("request_comment_id") or "")
+    commands = [item for item in comments(control) if str(item.get("id") or "") == request_id]
+    request_lines = comment_body(commands[0]).strip().splitlines() if len(commands) == 1 else []
+    if (len(commands) != 1 or not is_coordination_feedback(commands[0])
+            or not request_lines or not RESOLVE.fullmatch(request_lines[0])):
+        raise ValueError("The human resolver request is no longer available")
+    saved = read_record(control, request_id)
+    if saved is None:
+        checked = resolve_validate(request, config)
+        if checked.get("status") != "valid":
+            return checked
+        validation = json.loads(Path(checked["validated"]).read_text(encoding="utf-8"))
+        saved = prepare_record(control, request_id, prepare_report(manifest, validation))
+    data = saved["data"]
+    marker = f"Resolver request: {request_id}"
+    digest_marker = f"Resolver proposal: {report_hash(data)}"
+    watermark_marker = data["report"]["body"].splitlines()[-1]
+
+    def receipt(issue: dict) -> dict | None:
+        matches = []
+        for item in comments(issue):
+            body = comment_body(item)
+            lines = body.strip().splitlines()
+            if not is_bot_authored(item) or not lines or lines[0].strip() != "RESOLVER:":
+                continue
+            if marker not in lines:
+                continue
+            if digest_marker not in lines or watermark_marker not in lines:
+                raise RuntimeError("Resolver request has a conflicting Jira receipt")
+            matches.append(item)
+        if len(matches) > 1:
+            raise RuntimeError("Resolver request has multiple Jira receipts")
+        return matches[0] if matches else None
+
+    existing = receipt(control)
+    if not existing:
+        if data["status"] == "published":
+            raise RuntimeError("Published resolver receipt is missing from Jira")
+        body = f"{data['report']['body']}\n{marker}\n{digest_marker}"
+        try:
+            call_write("jira_add_comment", {"issue_key": key_of(control), "comment": body})
+        except Exception:
+            # The server may have committed a comment before its reply was lost.
+            # A retry may publish only after checking for this exact receipt.
+            refreshed = checked_control(request["control_key"], config)
+            existing = receipt(refreshed)
+            if not existing:
+                raise
+        else:
+            existing = receipt(checked_control(request["control_key"], config))
+        if not existing:
+            raise RuntimeError("Jira did not confirm the resolver receipt")
+    comment_id = str(existing.get("id") or "")
+    if data["status"] == "published" and data.get("comment_id") != comment_id:
+        raise RuntimeError("Stored resolver receipt does not match Jira")
+    published = publish_record(control, request_id, saved, comment_id)
+    return {"status": "published", "control_key": key_of(control), "comment_id": comment_id,
+            "request_comment_id": request_id, "revision": published.get("revision")}
+
+
+def resolve_decide(request: dict, config: tuple[str, str, str]) -> dict:
+    """Record a human acceptance or rejection against a verified report."""
+    from resolver_records import read_record, record_decisions, report_hash
+
+    control = checked_control(request["control_key"], config)
+    history = comments(control)
+    request_id = str(request.get("request_comment_id") or "")
+    if not re.fullmatch(r"[1-9][0-9]*", request_id):
+        raise ValueError("Resolver decision requires a Jira comment ID")
+    indexes = [index for index, item in enumerate(history) if str(item.get("id") or "") == request_id]
+    if len(indexes) != 1 or not is_coordination_feedback(history[indexes[0]]):
+        raise ValueError("Resolver decision must be a human Jira comment")
+    source = history[indexes[0]]
+    lines = comment_body(source).strip().splitlines()
+    command = coordinator_request_line(lines[0]) if lines else ""
+    accept = re.fullmatch(r"/coord[ \t]+accept[ \t]+(all|R-[1-9][0-9]*(?:[ \t]*,[ \t]*R-[1-9][0-9]*)*)", command, re.IGNORECASE)
+    reject = re.fullmatch(r"/coord[ \t]+reject[ \t]+(R-[1-9][0-9]*)[ \t]+(.{1,500})", command, re.IGNORECASE)
+    if not accept and not reject:
+        raise ValueError("Use /coord accept R-1,R-2, /coord accept all, or /coord reject R-1 <reason>")
+    preceding = []
+    for item in history[:indexes[0]]:
+        report_lines = comment_body(item).strip().splitlines()
+        if is_bot_authored(item) and report_lines and report_lines[0].strip() == "RESOLVER:":
+            preceding.append((item, report_lines))
+    if not preceding:
+        raise ValueError("No published resolver report precedes this decision")
+    report_comment, report_lines = preceding[-1]
+    anchors = [re.fullmatch(r"Resolver request: ([1-9][0-9]*)", line.strip()) for line in report_lines]
+    anchors = [match.group(1) for match in anchors if match]
+    if len(anchors) != 1:
+        raise ValueError("Resolver report has no unique request marker")
+    resolve_request_id = anchors[0]
+    saved = read_record(control, resolve_request_id)
+    if (not saved or saved["data"].get("status") != "published"
+            or saved["data"].get("comment_id") != str(report_comment.get("id") or "")
+            or f"Resolver proposal: {report_hash(saved['data'])}" not in report_lines):
+        raise ValueError("Resolver report does not match its verified record")
+    options = {action["receipt_id"]: action for action in saved["data"]["report"]["actions"]
+               if isinstance(action, dict) and isinstance(action.get("receipt_id"), str)}
+    selected = (list(options) if accept and accept.group(1).lower() == "all" else
+                [part.strip().upper() for part in accept.group(1).split(",")] if accept else
+                [reject.group(1).upper()])
+    if not selected or len(selected) != len(set(selected)) or any(ident not in options for ident in selected):
+        raise ValueError("Resolver decision references an unknown or duplicate proposal")
+    outcome = "accepted" if accept else "rejected"
+    reason = "" if accept else reject.group(2).strip()
+    if reject and not reason:
+        raise ValueError("A rejected proposal needs a reason")
+    decisions = {}
+    existing = saved["data"].get("decisions", {})
+    for ident in selected:
+        prior = existing.get(ident)
+        if prior:
+            if prior.get("outcome") != outcome:
+                raise ValueError(f"Resolver proposal {ident} was already {prior.get('outcome')}")
+            continue
+        decisions[ident] = {"outcome": outcome, "reason": reason, "author": jira_author_id(source),
+                            "comment_id": request_id, "created": str(source.get("created") or "")}
+    recorded = record_decisions(control, resolve_request_id, saved, decisions)
+    return {"status": outcome, "control_key": key_of(control), "resolver_request_id": resolve_request_id,
+            "request_comment_id": request_id, "proposals": selected,
+            "application_pending": outcome == "accepted", "revision": recorded.get("revision")}
+
+
 def dispatch(request: dict) -> dict:
     control_key = request.get("control_key")
     if not isinstance(control_key, str) or not ISSUE_KEY_RE.fullmatch(control_key):
@@ -3320,6 +3458,10 @@ def dispatch(request: dict) -> dict:
         return resolve_collect(request, config)
     if action == "resolve-validate":
         return resolve_validate(request, config)
+    if action == "resolve-publish":
+        return resolve_publish(request, config)
+    if action == "resolve-decide":
+        return resolve_decide(request, config)
     if action == "placement":
         return placement.run(sys.modules[__name__], request, config)
     if action == "set-state":
