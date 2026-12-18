@@ -101,7 +101,7 @@ Post `/coord plan` as a separate comment to incorporate the answers.
 If a plan already considered an answer and left the question open, post a
 new answer comment for that question before requesting another plan.
 
-Once questions are resolved, approve all or selected proposed changes on the
+Once Epic-scoped questions are resolved, approve all or selected proposed changes on the
 control ticket:
 
 ```text
@@ -110,12 +110,19 @@ control ticket:
 ```
 
 Approvals accumulate against the latest plan version. The writer waits until
-each proposed change has approval, then applies the plan to Jira idempotently: it
+each proposed change for active work has approval, then applies the plan to Jira idempotently: it
 creates proposed tickets, refines or splits existing tickets, removes approved
 out-of-scope tickets from the Epic without deleting them, writes Definition
 of Done and verification, adds `blocks` links, and sets routing labels. New
 proposal IDs use `P-N`; their Jira tickets retain a `plan-ticket:P-N` label so
 applied proposal IDs can be matched to Jira tickets.
+
+Ticket-scoped questions park affected tickets and their dependents. The
+Coordinator adds `dev-bot-unclarified`, records the reasons in Bot Memory and
+the ticket's Coordinator updates, and leaves parked proposals uncreated.
+Independent work can proceed. Criteria covered only by parked tickets are
+marked `deferred`. The status command lists parked reasons and current blocker
+statuses. Project completion waits for parked work.
 
 `dev-bot-needs-info` marks Epic tickets named by blocking questions. The
 coordinator applies the label after publication and removes it once a revised

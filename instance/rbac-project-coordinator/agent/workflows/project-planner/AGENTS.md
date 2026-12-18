@@ -206,11 +206,11 @@ recursively into one-PR tickets.
    Put these results in the ticket's `readiness` mapping. Propose refinements
    for any failure instead of marking it ready. A provisional ticket may have
    failed checks only when it is human-routed and has a linked blocking
-   question; it remains non-executable until a revised plan resolves that
-   question.
+   question, or when it is parked with a verified reason. It remains
+   non-executable while parked.
 5. Write a separate `definition_of_done` checklist and `verification` steps
    for each ticket. Definition of Done says what must be true for the ticket
-   to be complete; verification says how the coordinator or reviewer proves
+  to be complete; verification says how the coordinator or reviewer proves
    those conditions. These are part of the ticket's Jira update after approval.
 6. Route a ticket to a human when it already has a person assigned, needs a
    design decision, or requires access the agent lacks. Route other ready work
@@ -244,6 +244,22 @@ do not make the human design the implementation.
 Set `ticket_ids` to the affected plan tickets. The published question links to
 the associated Jira tickets or to the Epic when the question applies to the
 whole project.
+Set `scope: tickets` only when the answer affects exactly the named tickets.
+Use `scope: epic` when it could change other scope, criteria, or tickets, and
+when unsure. A tickets-scoped question requires at least one `ticket_ids` entry.
+Older questions without scope retain Epic scope.
+
+Include a `parking` list derived from the manifest's `parking_inputs`. Each
+entry has `key` and `reasons`, sorted by key. Add one question reason with
+sorted `question_ids`, one `external_dependency` reason for each unfinished
+Jira blocker with `blocker`, `status`, and `in_epic`, and a
+`no_implementation_agent` reason with `repository` and `team` when agent work
+has no matching catalog route. Carry manual reasons from `parking_inputs`.
+Add `dependent_of` with sorted parked ancestor keys for every transitive
+dependent. Use `parking: []` when no reasons apply. The validator recomputes
+the list, so preserve the exact live blocker status and catalog route data.
+Criteria covered only by parked tickets use `status: deferred`; keep parked
+tickets in the inventory and coverage matrix.
 
 For example: "The parent is labeled `repo:A`, while this child is labeled
 `repo:B`; the ticket description and source code fit B. I recommend keeping
@@ -294,8 +310,9 @@ checks false, keep affected tickets human-routed, and link blocking questions.
 
 The published Jira message presents **Questions**, **Coverage matrix**, and
 **Proposed changes** in that order. The task document is the durable structured plan; the
-Jira comment is a readable summary with a request receipt only. A comment with
-unanswered questions is not executable. The coordinator applies
+Jira comment is a readable summary with a request receipt only. Epic-scoped
+questions block approval. Ticket-scoped questions park the named work and its
+dependents while independent work may proceed. The coordinator applies
 `dev-bot-needs-info` to tickets named by open questions and removes it after a
 revised plan resolves them.
 

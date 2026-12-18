@@ -357,6 +357,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         "epic_key": manifest["parent"]["key"],
         "input_snapshot_hash": manifest["ticket_snapshot_hash"],
         "project_goal": "Ship the routing change",
+        "parking": [],
         "technical_design": "Update the configuration rule in one PR",
         "criteria": [{"id": "AC-1", "text": "The route resolves", "origin": "explicit", "status": "covered"}],
         "tickets": [{
@@ -652,6 +653,7 @@ def test_build_recovers_posted_plan_after_input_changes(planner, coordinator, ji
             "schema_version": 1, "plan_version": 1, "epic_key": parent_key,
             "input_snapshot_hash": request["ticket_snapshot_hash"],
             "project_goal": "Clarify the rollout", "technical_design": "Confirm scope before planning execution",
+            "parking": [],
             "criteria": [], "tickets": [], "diff": [], "assumptions": [], "questions": [
                 {"id": "Q-1", "question": "What is the rollout scope?", "ticket_ids": []},
             ],
@@ -772,6 +774,7 @@ def test_planner_collects_and_validates_batched_answers(
         "epic_key": parent_key,
         "input_snapshot_hash": request["ticket_snapshot_hash"],
         "project_goal": "Clarify the rollout",
+        "parking": [],
         "technical_design": "Confirm scope before planning execution",
         "criteria": [], "tickets": [], "diff": [], "assumptions": [],
         "questions": [
@@ -849,6 +852,7 @@ def test_legacy_build_to_publish_context_gap(planner, coordinator, jira, monkeyp
         "epic_key": manifest["parent"]["key"],
         "input_snapshot_hash": manifest["ticket_snapshot_hash"],
         "project_goal": "Clarify the requested outcome before implementation.",
+        "parking": [],
         "technical_design": "No implementation design is proposed until scope and repository are known.",
         "criteria": [],
         "tickets": [],
@@ -1132,6 +1136,7 @@ def test_planner_validates_the_framework_route_for_the_existing_jira_team(planne
         "schema_version": 1, "plan_version": 1, "epic_key": "RHCLOUD-100",
         "input_snapshot_hash": request["ticket_snapshot_hash"],
         "project_goal": "Publish Chrome guidance", "technical_design": "Write a short document",
+        "parking": [],
         "criteria": [{"id": "AC-1", "text": "Publish the document", "origin": "explicit", "status": "covered"}],
         "tickets": [{
             "id": chrome["key"], "action": "keep", "summary": "Publish the document",
@@ -1251,6 +1256,7 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
         "schema_version": 1, "plan_version": 6, "epic_key": parent,
         "input_snapshot_hash": request["ticket_snapshot_hash"],
         "project_goal": "Agree the rollout", "technical_design": "Review the diagnostics scope",
+        "parking": [],
         "criteria": [criterion, retained_criterion], "tickets": [], "questions": [open_question],
         "diff": [], "assumptions": [], "question_resolutions": [resolution, retained_resolution],
     }

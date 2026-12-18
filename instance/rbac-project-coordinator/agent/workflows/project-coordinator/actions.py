@@ -22,7 +22,8 @@ sys.path.insert(0, str(Path.cwd() / "presets" / "shared" / "preflight"))
 
 from jira_mcp import jira_call, jira_cleanup  # noqa: E402
 from coordinator_updates import (  # noqa: E402
-    Update, append_updates, plan_updates, read_history, split_updates, strip_coordinator_updates,
+    Update, append_updates, footer_parking_reasons, plan_updates, prague_timestamp,
+    read_history, split_updates, strip_coordinator_updates, with_parking_reasons,
 )
 from coordinator_helpers import (  # noqa: E402
     AGENT_READY_LABEL,
@@ -102,6 +103,8 @@ from coordinator_tables import (  # noqa: E402
 )
 
 import placement  # noqa: E402
+from coordinator_parking import read_parking, save_parking  # noqa: E402
+from parking import expected_parking  # noqa: E402
 from planner_memory_tools import (  # noqa: E402
     InactiveCoordinatorTask,
     read_coordinator_task,
@@ -605,6 +608,40 @@ def append_ticket_updates(control: dict, issue: dict, entries: list[Update], not
     verify_managed_updates(get_issue(key_of(issue)), refs)
 
 
+def write_ticket_parking(control: dict, issue: dict, plan_version: int, reasons: list[dict],
+                         source: dict, notes: list[str], *, active: bool) -> None:
+    """Persist and verify a parked or unparked ticket, including retry state."""
+    ticket_key = key_of(issue)
+    comment_id = str(source.get("id") or "")
+    author = jira_author_id(source)
+    if not comment_id or not author:
+        raise ValueError("Parking needs an attributable Jira source comment")
+    save_parking(control, ticket_key, plan_version, reasons, comment_id, author, active=active)
+    action = f"{'parked' if active else 'unparked'}-{comment_id}"
+    update = Update(
+        plan_version, action, prague_timestamp(source.get("created")),
+        "Ticket parked" if active else "Ticket unparked",
+        impact="Parking reasons recorded below" if active else "Parking reasons resolved",
+        comment=comment_id, author=author,
+    )
+    description = managed_description(issue)
+    updated, refs, note = append_updates(description, description, [update], str(control.get("browse_url") or ""))
+    if note:
+        notes.append(f"{ticket_key} · {note}")
+    updated = with_parking_reasons(updated, reasons if active else [])
+    if updated != description:
+        call_write("jira_update_issue", {"issue_key": ticket_key, "fields": json.dumps({"description": updated})})
+    refreshed = get_issue(ticket_key)
+    verify_managed_updates(refreshed, refs)
+    actual = footer_parking_reasons(managed_description(refreshed))
+    if actual != (reasons if active else None):
+        raise RuntimeError(f"Parking reasons were not verified for {ticket_key}")
+    issue_labels = set(labels(refreshed))
+    updated_labels = issue_labels | {"dev-bot-unclarified"} if active else issue_labels - {"dev-bot-unclarified"}
+    if issue_labels != updated_labels:
+        set_labels(ticket_key, sorted(updated_labels))
+
+
 def update_planned_ticket(
     control: dict, ticket_key: str, ticket: dict, source: dict, control_label: str,
     *, entries: list[Update] | None = None, notes: list[str] | None = None,
@@ -754,6 +791,8 @@ def set_state(
         request_comment(control, comment_id, COMPLETE_RE, single_line=True)
         children, assessment = fresh_assessment(control, config)
         excluded = set(assessment["excluded_ticket_keys"])
+        if assessment["planner_plan"].get("parking"):
+            raise ValueError("Parked tickets must be resolved before project completion")
         if assessment["gaps"] or any(
             not is_complete(child) for child in children if key_of(child) not in excluded
         ):
@@ -819,7 +858,7 @@ def fresh_assessment(
     repositories = set(load_project_repos())
     planner_plan = current_planner_plan(control, children, team_field_id, repositories)
     excluded = set(planner_plan.get("excluded_ticket_keys", [])) if (
-        planner_plan.get("current") and planner_plan.get("application_started") and not planner_plan.get("questions")
+        planner_plan.get("current") and planner_plan.get("application_started") and not has_epic_questions(planner_plan)
     ) else set()
     work = [child for child in children if key_of(child) not in excluded]
     assessment = evaluate(
@@ -912,7 +951,10 @@ def plan_question_ticket_keys(plan: dict) -> set[str]:
         ticket_id for question in questions for ticket_id in question.get("ticket_ids", [])
         if isinstance(ticket_id, str)
     }
-    criteria = {question["criterion_id"] for question in questions if question.get("criterion_id")}
+    criteria = {
+        question["criterion_id"] for question in questions
+        if question.get("criterion_id") and question.get("scope", "epic") != "tickets"
+    }
     keys.update(
         str(ticket.get("id")) for ticket in plan.get("tickets", [])
         if isinstance(ticket, dict) and criteria.intersection(ticket.get("criterion_ids") or [])
@@ -1003,7 +1045,7 @@ def handoff(
         raise ValueError("A planner request is still pending; wait for its verified publication before handoff")
     if not planner_plan["current"]:
         raise ValueError("A current PLANNER plan is required before implementation handoff")
-    if planner_plan.get("questions"):
+    if has_epic_questions(planner_plan):
         raise ValueError("Blocking planner questions must be resolved before implementation handoff")
     if not approved_plan:
         if "dev-bot-coordinator:active" not in control_states or not planner_plan.get("application_started"):
@@ -1518,7 +1560,7 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
     triage_pending = bool(needs_info or questions)
     progress = []
     if continue_plan:
-        if plan_pending or questions or is_complete(control) or "dev-bot-coordinator:active" not in labels(control):
+        if plan_pending or has_epic_questions(planned) or is_complete(control) or "dev-bot-coordinator:active" not in labels(control):
             progress.append("Implementation requires an active, approved plan with confirmed placement and resolved questions.")
         elif assessment["gaps"]:
             progress.extend(assessment["gaps"])
@@ -1550,7 +1592,8 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
             for ticket in assessment["blocked_tickets"]:
                 progress.append(f"{ticket['key']} · " + ", ".join(ticket["reasons"]))
     release_pending = is_complete(control) or (
-        not plan_pending and bool(children) and all(is_complete(child) for child in work)
+        not plan_pending and not planned.get("parking") and bool(children)
+        and all(is_complete(child) for child in work)
     )
     release_done = is_complete(control) and status_name(control).strip().casefold() != "release pending"
     if placement_needed and not (drafting or planned["current"]):
@@ -1576,6 +1619,8 @@ def project_status(request: dict, config: tuple[str, str, str], *, continue_plan
         triage_pending=triage_pending, release_done=release_done,
         limit=TABLE_BODY_LIMIT if continue_plan else 9_000,
     )
+    if planned.get("parking"):
+        body += "\n\n**Parked tickets**\n\n" + parked_status_table(control, planned, children)
     if siblings is not None:
         epic_tickets = implementation_children(siblings, control, config[1], config[0], team_scoped=False)
         graph = dependency_graph(epic_tickets, limit=9_000)
@@ -1929,6 +1974,105 @@ def published_plan_revision(control: dict, approval_comment_id: str) -> dict | N
     return revision_proposal
 
 
+def has_epic_questions(plan: dict) -> bool:
+    return any(question.get("scope", "epic") != "tickets" for question in plan.get("questions", []))
+
+
+def parked_status_table(control: dict, plan: dict, children: list[dict]) -> str:
+    """Show recorded reasons and re-read blocker statuses for parked work."""
+    children_by_key = {key_of(child): child for child in children}
+    rows = ["| Ticket | Parking reasons |", "| --- | --- |"]
+    for entry in plan.get("parking", []):
+        key = entry["key"]
+        reasons = entry["reasons"]
+        if key in children_by_key and "dev-bot-unclarified" in labels(children_by_key[key]):
+            saved = read_parking(control, key)
+            if saved and saved["data"]["active"]:
+                reasons = saved["data"]["reasons"]
+            elif not saved:
+                reasons = footer_parking_reasons(managed_description(children_by_key[key])) or []
+        details = []
+        for reason in reasons:
+            kind = reason["type"]
+            if kind == "question":
+                details.append("Questions " + ", ".join(reason["question_ids"]))
+            elif kind == "external_dependency":
+                blocker = reason["blocker"]
+                try:
+                    current_status = status_name(get_issue(blocker)) or "status unavailable"
+                except RuntimeError:
+                    current_status = "status unavailable"
+                details.append(f"Blocked by {blocker} ({current_status})")
+            elif kind == "dependent_of":
+                details.append("Depends on parked " + ", ".join(reason["ancestors"]))
+            elif kind == "no_implementation_agent":
+                details.append(f"No implementation agent for {reason['repository']} and Team {reason['team']}")
+            elif kind == "manual":
+                details.append(str(reason.get("reason") or "Manually parked"))
+        rows.append(f"| {table_cell(key)} | {table_cell('; '.join(details) or 'Reasons unavailable')} |")
+    return bounded_table(rows, "parked tickets")
+
+
+def verify_live_parking(control: dict, plan: dict, children: list[dict], siblings: list[dict],
+                        team_field_id: str) -> None:
+    """Recompute the approved parking set from live Jira and catalog data."""
+    if plan.get("parking_inputs") is None:
+        if any(question.get("scope") == "tickets" for question in plan.get("questions", [])):
+            raise ValueError("Ticket-scoped questions require verified parking inputs")
+        return
+    by_key = {key_of(issue): issue for issue in children}
+    siblings_by_key = {key_of(issue): issue for issue in siblings}
+    planned = {
+        ticket["id"] for ticket in plan.get("tickets", [])
+        if isinstance(ticket, dict) and ticket.get("id") in by_key
+    }
+    blocker_keys = set().union(*(linked_issues(by_key[key])[0] for key in planned))
+    blockers_by_key = {key: siblings_by_key[key] for key in blocker_keys if key in siblings_by_key}
+    for key in sorted(blocker_keys - blockers_by_key.keys()):
+        blockers_by_key[key] = get_issue(key)
+    manual = {}
+    for key in planned:
+        issue = by_key[key]
+        if "dev-bot-unclarified" not in labels(issue):
+            continue
+        saved = read_parking(control, key)
+        if saved:
+            if not saved["data"]["active"]:
+                raise ValueError(f"{key} has a parked label but its parking record is closed")
+            reasons = saved["data"]["reasons"]
+        else:
+            reasons = footer_parking_reasons(managed_description(issue))
+            if not reasons:
+                raise ValueError(f"{key} has no recoverable parking reasons")
+        manual[key] = [{field: value for field, value in reason.items() if field != "type"}
+                       for reason in reasons if reason.get("type") == "manual"]
+    implementation = implementation_bot()
+    native_repos = set(load_project_repos()) & coordinator_repositories() & {
+        repo["name"] for repo in implementation["repositories"]
+    }
+    control_team = bot_team_config("rbac-project-coordinator")["jira_team_id"]
+    delegations = delegated_implementations()
+    routes = {(control_team, repo) for repo in native_repos}
+    routes.update((route["team_id"], repo) for repo, route in delegations.items())
+    inputs = {
+        "blockers": {
+            key: [{"key": blocker, "status": status_name(blockers_by_key[blocker]),
+                   "in_epic": blocker in siblings_by_key}
+                  for blocker in sorted(linked_issues(by_key[key])[0])]
+            for key in planned
+        },
+        "tickets": {
+            key: {"team_id": team_id(by_key[key], team_field_id),
+                  "assignee": is_assigned(value(by_key[key], "assignee"))}
+            for key in planned
+        },
+        "manual": manual,
+        "routes": [{"team": owner, "repository": repo} for owner, repo in sorted(routes)],
+    }
+    if expected_parking(plan, inputs) != plan.get("parking", []):
+        raise ValueError("Parking reasons changed since the plan was published; refresh the plan before approval")
+
+
 def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     """Apply the approved setup and hand off eligible tickets in its first phase."""
     from planner_memory_tools import persist_approved_snapshot
@@ -1967,9 +2111,16 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         raise ValueError("This plan has already been applied to the active project")
     if placement.enabled() and not planner_plan.get("placement_required"):
         raise ValueError("Start /coord plan to confirm child placement before applying this plan")
-    if planner_plan.get("questions"):
+    if has_epic_questions(planner_plan):
         raise ValueError("Blocking planner questions must be answered and incorporated in a new plan before approval")
+    parked = set(planner_plan.get("parked_ticket_keys", []))
+    verify_live_parking(control, planner_plan, children, siblings, team_field_id)
     approved_diff_ids, remaining_diff_ids = approved_diff_selection(control, comment_id, planner_plan)
+    parked_diff_ids = {
+        entry["id"] for entry in planner_plan.get("diff", [])
+        if entry.get("ticket_id") in parked
+    }
+    remaining_diff_ids -= parked_diff_ids
     if remaining_diff_ids:
         return {
             "control_key": key_of(control),
@@ -1983,7 +2134,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         raise ValueError("Setup approval cannot change a complete project plan")
     child_keys = {key_of(child) for child in children}
     for planned in planner_plan.get("tickets", []):
-        if isinstance(planned, dict) and planned.get("id") in child_keys:
+        if isinstance(planned, dict) and planned.get("id") in child_keys - parked:
             action = planned.get("action")
             if action in COMPLETED_TICKET_EDIT_ACTIONS:
                 child = checked_child(control, planned["id"], control_label)
@@ -1994,7 +2145,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     proposed_teams = {
         planned["id"]: proposal_team(control, {**planned, **planned["routing"]}, team_field_id)
         for planned in planner_plan["tickets"]
-        if placement.enabled() and planned.get("action") == "create"
+        if placement.enabled() and planned.get("action") == "create" and planned["id"] not in parked
     }
     for proposal_id, selected_team in proposed_teams.items():
         assignment = planner_plan["proposal_assignments"][proposal_id]
@@ -2043,6 +2194,14 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             "comment": f"{APPLYING_HEADING}\n\n"
             + agent_selection_marker(planner_plan["plan_digest"], choices) + "\n" + marker,
         })
+    if parked:
+        source = next((item for item in comments(control) if str(item.get("id") or "") == comment_id), None)
+        if source is None:
+            raise ValueError("Parking approval source comment is missing")
+        parking_by_key = {entry["key"]: entry["reasons"] for entry in planner_plan["parking"]}
+        for key in sorted(parked & child_keys):
+            child = checked_child(control, key, control_label)
+            write_ticket_parking(control, child, planner_plan["plan_version"], parking_by_key[key], source, [], active=True)
     created_tickets = []
     previous_dod = {}
     for child in children:
@@ -2063,6 +2222,8 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             if not isinstance(planned, dict):
                 continue
             proposal_id = str(planned.get("id") or "")
+            if proposal_id in parked:
+                continue
             action = planned.get("action")
             if re.fullmatch(r"P-[1-9][0-9]*", proposal_id):
                 if action != "create":
@@ -2119,7 +2280,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         planner_plan = current_planner_plan(control, children, team_field_id, repo_names)
         if not planner_plan["current"]:
             raise ValueError("The planner plan no longer matches Jira after its approved ticket creation")
-        if any(question for question in planner_plan.get("questions", [])):
+        if has_epic_questions(planner_plan):
             raise ValueError("Blocking planner questions remain after ticket creation")
         phase_by_ticket = {
             key: assignment["phase"] for key, assignment in planner_plan["assignments"].items()
@@ -2162,7 +2323,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
         raise ValueError("Tickets changed after the coordinator label proposal; refresh it before approval")
     if not planner_plan["current"]:
         raise ValueError("No current PLANNER technical plan covers every direct Epic child implementation ticket")
-    if planner_plan.get("questions"):
+    if has_epic_questions(planner_plan):
         raise ValueError("Blocking planner questions must be answered and incorporated in a new plan before approval")
     if (proposal.get("planner_comment_id") != planner_plan["comment_id"]
             or proposal.get("planner_input_snapshot_hash") != planner_plan["input_snapshot_hash"]):
@@ -2173,7 +2334,7 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
     execution_keys = {
         key_of(item) for item in children
         if is_planning_ticket(item) or key_of(item) in planner_plan["assignments"]
-    } - excluded - set(planner_plan.get("deferred_placement_keys", []))
+    } - excluded - parked - set(planner_plan.get("deferred_placement_keys", []))
     if execution_keys and (not phase_by_ticket or "phase:01" not in assignments):
         raise ValueError("Setup proposal must assign at least one phase:01 ticket")
     if set(phase_by_ticket) != execution_keys:
@@ -2324,12 +2485,12 @@ def approve_setup(request: dict, config: tuple[str, str, str]) -> dict:
             continue
         plan_id = str(planned_ticket.get("id") or "")
         ticket_key = plan_ticket_to_issue.get(plan_id, plan_id)
-        if ticket_key in current_keys - excluded and is_planning_ticket(fresh_children[ticket_key]):
+        if ticket_key in current_keys - excluded - parked and is_planning_ticket(fresh_children[ticket_key]):
             if write_definition_of_done(ticket_key, planner_plan.get("plan_version"), planned_ticket, plan_ref=plan_ref):
                 definitions_written.append(ticket_key)
     for plan_id, entries in updates.items():
         ticket_key = plan_ticket_to_issue.get(plan_id, plan_id)
-        if entries and ticket_key in current_keys and ticket_key not in updates_processed:
+        if entries and ticket_key in current_keys - parked and ticket_key not in updates_processed:
             append_ticket_updates(control, get_issue(ticket_key), entries, update_notes)
     refreshed_control = get_issue(key_of(control))
     assessed_children, assessment = fresh_assessment(refreshed_control, config)
@@ -2833,7 +2994,7 @@ def report_events(request: dict, config: tuple[str, str, str]) -> dict:
         "dev-bot-coordinator:active" not in control_labels
         or "dev-bot-coordinator:needs-plan" in control_labels
         or not current_plan["current"]
-        or current_plan.get("questions")
+        or has_epic_questions(current_plan)
         or not plan_was_applied(current_plan, comments(control))
     ):
         return {

@@ -164,6 +164,11 @@ def validate_plan(
         for ticket_id in (question.get("ticket_ids") if isinstance(question.get("ticket_ids"), list) else [])
         if isinstance(ticket_id, str)
     }
+    claimed_parking = {
+        item.get("key"): item.get("reasons", [])
+        for item in (plan.get("parking") or [])
+        if isinstance(item, dict) and isinstance(item.get("key"), str)
+    } if isinstance(plan.get("parking", []), list) else {}
     tickets = plan.get("tickets")
     if not isinstance(tickets, list):
         errors.append("tickets must be a list")
@@ -243,6 +248,12 @@ def validate_plan(
         question_blocked_human = (
             ticket_id in question_ticket_ids and routing.get("lane") == "human"
         )
+        parked_ticket = ticket_id in claimed_parking
+        claimed_reasons = claimed_parking.get(ticket_id)
+        missing_agent = any(
+            isinstance(reason, dict) and reason.get("type") == "no_implementation_agent"
+            for reason in (claimed_reasons if isinstance(claimed_reasons, list) else [])
+        )
         if split_recommended and (
             (action != "split" and not (action == "keep" and question_blocked_human))
             or routing.get("lane") != "human" or routing.get("repository") is not None
@@ -257,10 +268,10 @@ def validate_plan(
             for check in readiness_checks
             if not (ticket.get("action") == "split" and check == "one_pr_scope")
             and not (exempt and check in {"one_pr_scope", "touched_modules_known"})
-        ) and not question_blocked_human:
+        ) and not (question_blocked_human or parked_ticket):
             errors.append(f"{ticket_id} fails Definition of Ready; refine it or split it before publication")
         resources_by_ticket[ticket_id] = touched_resources(
-            ticket, errors, allow_unknown=question_blocked_human or exempt,
+            ticket, errors, allow_unknown=question_blocked_human or exempt or parked_ticket,
         )
         if action == "split" and routing.get("lane") != "human":
             errors.append(f"{ticket_id} is a split parent and must remain human-owned until its child work is complete")
@@ -292,13 +303,13 @@ def validate_plan(
         )
         if delegation and ticket_team_id != delegation["team_id"]:
             delegation = None
-        if routing.get("lane") == "agent" and (delegation or routing.get("agent")):
+        if routing.get("lane") == "agent" and (delegation or routing.get("agent")) and not missing_agent:
             if (
                 not delegation or not (existing_ticket or placed_proposal)
                 or routing.get("agent") != delegation["agent"]
             ):
                 errors.append(f"{ticket_id} requires its Jira Team's configured delegation for {repository}")
-        elif (placed_proposal or (existing_ticket and "team_id" in existing_ticket)) and routing.get("lane") == "agent":
+        elif (placed_proposal or (existing_ticket and "team_id" in existing_ticket)) and routing.get("lane") == "agent" and not missing_agent:
             team = manifest.get("team") if isinstance(manifest.get("team"), dict) else {}
             control_team_id = str(
                 manifest.get("control_team_id")
@@ -417,6 +428,8 @@ def validate_plan(
     # global question gate. A ticket-scoped question is valid only in a plan
     # that supplies the independently verifiable parking snapshot.
     parking = plan.get("parking")
+    if "parking_inputs" in manifest and not isinstance(parking, list):
+        errors.append("plan must include a parking list for the verified parking inputs")
     if parking is not None or any(question.get("scope") == "tickets" for question in questions if isinstance(question, dict)):
         try:
             expected = expected_parking(plan, manifest.get("parking_inputs", {}))
@@ -538,7 +551,7 @@ def validate_plan(
     reachable = _reachability(set(tickets_by_id), dependents)
     module_owners: dict[tuple[str, str], set[str]] = defaultdict(set)
     path_owners: dict[str, list[tuple[str, dict]]] = defaultdict(list)
-    for ticket_id in retained_ids:
+    for ticket_id in retained_ids - parked_ids:
         ticket = tickets_by_id[ticket_id]
         repository = str((ticket.get("routing") or {}).get("repository") or "")
         modules, paths = resources_by_ticket.get(ticket_id, ([], []))

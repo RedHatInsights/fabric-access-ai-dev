@@ -357,6 +357,25 @@ def jira_store(monkeypatch, tmp_path):
     return store, writes
 
 
+def test_parking_writer_is_verified_and_retryable(jira_store, bot_memory):
+    store, writes = jira_store
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    source = {"id": "501", "author": {"account_id": "human"}, "created": "2026-12-18T10:00:00+00:00"}
+    reasons = [{"type": "question", "question_ids": ["Q-1"]}]
+    actions.write_ticket_parking(control, child, 1, reasons, source, [], active=True)
+    assert "dev-bot-unclarified" in child["fields"]["labels"]
+    assert footer_parking_reasons(child["fields"]["description"]) == reasons
+    assert read_parking(control, child["key"])["data"]["reasons"] == reasons
+    count = len(writes)
+    actions.write_ticket_parking(control, child, 1, reasons, source, [], active=True)
+    assert len(writes) == count
+    source = {**source, "id": "502"}
+    actions.write_ticket_parking(control, child, 1, [], source, [], active=False)
+    assert "dev-bot-unclarified" not in child["fields"]["labels"]
+    assert footer_parking_reasons(child["fields"]["description"]) is None
+    assert read_parking(control, child["key"])["data"]["active"] is False
+
+
 @pytest.mark.parametrize("state", [
     {"status": "paused"},
     {"status": "archived"},
@@ -675,6 +694,61 @@ def test_handoff_recognizes_unassigned_placeholder_without_sprint(jira_store):
     assert result["ticket_key"] == "RHCLOUD-102"
     assert child["fields"]["assignee"] == {"displayName": "Unassigned"}
     assert any(name == "jira_update_issue" for name, _ in writes)
+
+
+def test_ticket_question_parks_only_affected_work_on_approval(jira_store, bot_memory, monkeypatch):
+    store, writes = jira_store
+    control, parked = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    active = store["RHCLOUD-103"] = issue("RHCLOUD-103")
+    control["fields"]["labels"] = [CONFIG[0], "dev-bot-coordinator:needs-plan", "repo:rbac-config"]
+    control["fields"]["comment"]["comments"] = []
+    add_planner_comment(control, [parked, active], {
+        parked["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+        active["key"]: {"phase": "phase:01", "repository": "rbac-config"},
+    })
+    state = PLANNER_STATES[control["key"]]
+    state["validation_manifest"] = {"parking_inputs": {}}
+    state["plan"]["questions"] = [{
+        "id": "Q-1", "question": "Which behavior?", "scope": "tickets", "ticket_ids": [parked["key"], "P-1"],
+    }]
+    state["plan"]["tickets"].append({
+        "id": "P-1", "action": "create", "summary": "Parked proposal", "description": "Waiting for Q-1",
+        "dependencies": [], "routing": {"lane": "agent", "repository": "rbac-config", "team_id": TEAM_ID},
+    })
+    state["plan"]["diff"] = [{"id": "D1", "ticket_id": "P-1", "operation": "create", "summary": "Create work"}]
+    reason = [{"type": "question", "question_ids": ["Q-1"]}]
+    state["plan"]["parking"] = [{"key": "P-1", "reasons": reason}, {"key": parked["key"], "reasons": reason}]
+    control["fields"]["comment"]["comments"].append({
+        "id": "501", "author": {"account_id": "reviewer"}, "body": "/coord plan approve all",
+    })
+    implementation = actions.implementation_bot()
+    monkeypatch.setattr(actions, "implementation_bot", lambda: {
+        **implementation, "repositories": [{"name": "rbac-config", "jira": [{"labels": ["repo:rbac-config"]}]}],
+    })
+    monkeypatch.setattr(actions, "coordinator_repositories", lambda: {"rbac-config"})
+    monkeypatch.setattr(actions, "delegated_implementations", lambda: {})
+    state["plan"]["questions"][0]["scope"] = "epic"
+    with pytest.raises(ValueError, match="Blocking planner questions"):
+        actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+    assert writes == []
+    state["plan"]["questions"][0]["scope"] = "tickets"
+    result = actions.approve_setup({"control_key": control["key"], "request_comment_id": "501"}, CONFIG)
+    assert "dev-bot-unclarified" in parked["fields"]["labels"]
+    assert footer_parking_reasons(parked["fields"]["description"]) == reason
+    assert read_parking(control, parked["key"])["data"]["active"] is True
+    assert result["handed_off"] == [active["key"]]
+    assert result["tickets"] == []
+    assert all(not (name == "jira_create_issue") for name, _ in writes)
+
+
+def test_ticket_scoped_question_needs_info_only_on_its_named_tickets():
+    plan = {
+        "questions": [{"id": "Q-1", "scope": "tickets", "ticket_ids": ["RHCLOUD-102"], "criterion_id": "AC-1"}],
+        "tickets": [{"id": "RHCLOUD-103", "criterion_ids": ["AC-1"]}],
+    }
+    assert actions.plan_question_ticket_keys(plan) == {"RHCLOUD-102"}
+    plan["questions"][0]["scope"] = "epic"
+    assert actions.plan_question_ticket_keys(plan) == {"RHCLOUD-102", "RHCLOUD-103"}
 
 
 @pytest.mark.parametrize("finished_status", [None, "Closed", "Release Pending"])
