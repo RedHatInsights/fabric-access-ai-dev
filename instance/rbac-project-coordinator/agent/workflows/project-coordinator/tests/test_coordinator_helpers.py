@@ -56,6 +56,23 @@ def test_sandbox_coordinator_identity_comes_from_dispatcher_input(tmp_path, monk
     assert coordinator.coordinator_bot_id() == "jira-account-123"
 
 
+def test_parking_and_triage_label_snapshot_parity(monkeypatch):
+    fixture = json.loads((Path(__file__).parent / "parking-parity.json").read_text())
+    monkeypatch.setattr(coordinator, "delegated_implementations", lambda: {})
+    for entry in fixture["cases"]:
+        snapshot = coordinator.ticket_plan_snapshot(entry["issues"], fixture["team_field_id"],
+                                                    fixture["implementation_label"])
+        assert snapshot == entry["snapshot"]
+        assert coordinator.ticket_plan_digest(snapshot) == entry["digest"]
+    with_triage, parked, unparked = fixture["cases"]
+    assert with_triage["digest"] == parked["digest"] != unparked["digest"]
+    old = json.loads(json.dumps(parked["snapshot"]))
+    old["RHCLOUD-7"]["planning_labels"] += ["triaged", "dev-bot-triaged"]
+    assert coordinator.ticket_plan_changes(old, parked["snapshot"], fixture["implementation_label"])["changed"] == []
+    assert coordinator.ticket_plan_changes(parked["snapshot"], unparked["snapshot"],
+                                           fixture["implementation_label"])["changed"]
+
+
 def test_resolver_uses_verified_bounded_epic_comments(tmp_path, monkeypatch):
     snapshot = {
         "ticket": "RHCLOUD-100", "started_at": "2026-12-18T12:00:00Z", "total": 90,

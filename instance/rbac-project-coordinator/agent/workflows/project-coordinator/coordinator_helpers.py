@@ -820,7 +820,8 @@ def ticket_plan_snapshot(
                 if not PHASE_RE.fullmatch(label)
                 and not label.startswith("repo:")
                 and not label.startswith("dev-bot-coordinator:")
-                and label not in {implementation_label, delegated_label, AGENT_READY_LABEL, HUMAN_READY_LABEL, NEEDS_INFO_LABEL}
+                and label not in {implementation_label, delegated_label, AGENT_READY_LABEL, HUMAN_READY_LABEL,
+                                  NEEDS_INFO_LABEL, "triaged", "dev-bot-triaged"}
             ),
             "blockers": sorted(blockers),
             "related": sorted(related),
@@ -881,11 +882,11 @@ def ticket_plan_changes(
         if isinstance(old_planning_labels, list) and isinstance(new_planning_labels, list):
             old_user_labels = sorted(
                 label for label in old_planning_labels
-                if label != implementation_label
+                if label not in {implementation_label, "triaged", "dev-bot-triaged"}
             )
             new_user_labels = sorted(
                 label for label in new_planning_labels
-                if label != implementation_label
+                if label not in {implementation_label, "triaged", "dev-bot-triaged"}
             )
             if old_user_labels == new_user_labels:
                 fields_changed.pop("planning_labels", None)
