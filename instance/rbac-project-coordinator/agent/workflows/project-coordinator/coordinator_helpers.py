@@ -26,6 +26,29 @@ def load_bot_catalog() -> dict:
         raise ValueError(f"Bot catalog is unavailable or invalid: {error}") from error
 
 
+def fullsend_triage_settings() -> dict:
+    """Read optional completion settings from the shared triage agent."""
+    catalog = load_bot_catalog() if os.environ.get("AGENTS_CONFIG_PATH", "").strip() else {}
+    agents = catalog.get("agents") or {}
+    if not isinstance(agents, dict):
+        raise ValueError("Shared catalog contains invalid Fullsend completion settings")
+    agent = agents.get("fullsend-triage")
+    agent = {} if agent is None else agent
+    if not isinstance(agent, dict):
+        raise ValueError("Shared catalog contains invalid Fullsend completion settings")
+    completion = agent.get("completion_label", "triaged")
+    outputs = agent.get("output_labels", [])
+    timeout = agent.get("timeout_hours", 24)
+    label_pattern = r"[A-Za-z0-9:_-]+"
+    if (not isinstance(completion, str) or not re.fullmatch(label_pattern, completion)
+            or not isinstance(outputs, list) or any(not isinstance(item, str) or not re.fullmatch(label_pattern, item) for item in outputs)
+            or completion == "dev-bot-unclarified" or "dev-bot-unclarified" in outputs
+            or type(timeout) not in {int, float} or not 0 < timeout < float("inf")):
+        raise ValueError("Shared catalog contains invalid Fullsend completion settings")
+    return {"completion_label": completion, "output_labels": {"triaged", "dev-bot-triaged", completion, *outputs},
+            "timeout_hours": timeout}
+
+
 def load_project_repos() -> dict:
     """Load repository definitions from the shared agent catalog."""
     repositories = load_bot_catalog().get("repositories")
@@ -794,6 +817,7 @@ def ticket_plan_snapshot(
 ) -> dict[str, dict]:
     """Capture direct-child ticket fields that can change the approved plan."""
     routes = delegated_implementations()
+    triage_labels = fullsend_triage_settings()["output_labels"]
     snapshot = {}
     deferred = set((planner_plan or {}).get("deferred_placement_keys", []))
     for issue in sorted(children, key=key_of):
@@ -821,7 +845,7 @@ def ticket_plan_snapshot(
                 and not label.startswith("repo:")
                 and not label.startswith("dev-bot-coordinator:")
                 and label not in {implementation_label, delegated_label, AGENT_READY_LABEL, HUMAN_READY_LABEL,
-                                  NEEDS_INFO_LABEL, "triaged", "dev-bot-triaged"}
+                                  NEEDS_INFO_LABEL, *triage_labels}
             ),
             "blockers": sorted(blockers),
             "related": sorted(related),
@@ -846,6 +870,7 @@ def ticket_plan_changes(
             "removed": [],
             "changed": [],
         }
+    triage_labels = fullsend_triage_settings()["output_labels"]
     old_keys, new_keys = set(previous), set(current)
     added = [{"key": key, "ticket": current[key]} for key in sorted(new_keys - old_keys)]
     removed = [{"key": key, "ticket": previous[key]} for key in sorted(old_keys - new_keys)]
@@ -882,11 +907,11 @@ def ticket_plan_changes(
         if isinstance(old_planning_labels, list) and isinstance(new_planning_labels, list):
             old_user_labels = sorted(
                 label for label in old_planning_labels
-                if label not in {implementation_label, "triaged", "dev-bot-triaged"}
+                if label != implementation_label and label not in triage_labels
             )
             new_user_labels = sorted(
                 label for label in new_planning_labels
-                if label not in {implementation_label, "triaged", "dev-bot-triaged"}
+                if label != implementation_label and label not in triage_labels
             )
             if old_user_labels == new_user_labels:
                 fields_changed.pop("planning_labels", None)

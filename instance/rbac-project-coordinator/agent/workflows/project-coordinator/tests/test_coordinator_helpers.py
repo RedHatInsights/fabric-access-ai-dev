@@ -60,17 +60,32 @@ def test_parking_and_triage_label_snapshot_parity(monkeypatch):
     fixture = json.loads((Path(__file__).parent / "parking-parity.json").read_text())
     monkeypatch.setattr(coordinator, "delegated_implementations", lambda: {})
     for entry in fixture["cases"]:
-        snapshot = coordinator.ticket_plan_snapshot(entry["issues"], fixture["team_field_id"],
-                                                    fixture["implementation_label"])
+        with monkeypatch.context() as temporary:
+            if entry.get("triage_labels"):
+                temporary.setenv("AGENTS_CONFIG_PATH", "catalog-fixture")
+                temporary.setattr(coordinator, "load_bot_catalog", lambda: {"agents": {"fullsend-triage": {
+                    "completion_label": "my-triage-done", "output_labels": ["my-triage-note"], "timeout_hours": 12,
+                }}})
+            snapshot = coordinator.ticket_plan_snapshot(entry["issues"], fixture["team_field_id"],
+                                                        fixture["implementation_label"])
         assert snapshot == entry["snapshot"]
         assert coordinator.ticket_plan_digest(snapshot) == entry["digest"]
-    with_triage, parked, unparked = fixture["cases"]
+    with_triage, parked, unparked = fixture["cases"][:3]
     assert with_triage["digest"] == parked["digest"] != unparked["digest"]
     old = json.loads(json.dumps(parked["snapshot"]))
     old["RHCLOUD-7"]["planning_labels"] += ["triaged", "dev-bot-triaged"]
     assert coordinator.ticket_plan_changes(old, parked["snapshot"], fixture["implementation_label"])["changed"] == []
     assert coordinator.ticket_plan_changes(parked["snapshot"], unparked["snapshot"],
                                            fixture["implementation_label"])["changed"]
+
+
+def test_shared_triage_settings_cannot_hide_parking(monkeypatch):
+    monkeypatch.setenv("AGENTS_CONFIG_PATH", "catalog-fixture")
+    monkeypatch.setattr(coordinator, "load_bot_catalog", lambda: {"agents": {"fullsend-triage": {
+        "completion_label": "dev-bot-unclarified",
+    }}})
+    with pytest.raises(ValueError, match="invalid Fullsend"):
+        coordinator.fullsend_triage_settings()
 
 
 def test_resolver_uses_verified_bounded_epic_comments(tmp_path, monkeypatch):
