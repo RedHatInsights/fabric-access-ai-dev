@@ -3228,7 +3228,7 @@ def resolve_validate(request: dict, config: tuple[str, str, str]) -> dict:
     epic_key = str(manifest.get("epic_key") or "")
     trusted = resolver_context_from_preflight(request["control_key"], epic_key, request_id)
     for key in ("comments", "watermark", "next_watermark", "started_at", "planner_plan", "epic", "children",
-                "external_statuses", "settings", "counts", "unprocessed_tickets"):
+                "external_statuses", "settings", "counts", "unprocessed_tickets", "fullsend_batches"):
         if manifest.get(key) != trusted.get(key):
             raise ValueError(f"Resolver manifest {key} differs from the verified preflight")
     for checkout in manifest.get("repo_checkouts", []):

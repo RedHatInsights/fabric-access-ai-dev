@@ -130,6 +130,26 @@ def resolver_context_from_preflight(control_key: str, epic_key: str, request_id:
         if any(not isinstance(item, dict) or not isinstance(item.get("processed"), int)
                or item["processed"] < 0 for item in counts) or sum(item["processed"] for item in counts) != len(items):
             raise ValueError("resolver comment counts do not match the manifest")
+        batches = intake.get("fullsend_batches", [])
+        if not isinstance(batches, list):
+            raise ValueError("invalid Fullsend batch progress")
+        for batch in batches:
+            if (not isinstance(batch, dict) or not re.fullmatch(r"[1-9][0-9]*", str(batch.get("request_comment_id") or ""))
+                    or not re.fullmatch(r"[0-9a-f]{16}", str(batch.get("batch_id") or ""))
+                    or type(batch.get("complete")) is not bool or not isinstance(batch.get("tickets"), list)):
+                raise ValueError("invalid Fullsend batch progress")
+            seen_tickets = set()
+            for ticket in batch["tickets"]:
+                if (not isinstance(ticket, dict)
+                        or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", str(ticket.get("key") or ""))
+                        or ticket.get("status") not in {"done", "in_progress", "timed_out", "not_queued"}
+                        or (ticket.get("status") == "not_queued" and ticket.get("queued_at") is not None)
+                        or (ticket.get("status") != "not_queued" and not _timestamp(ticket.get("queued_at")))
+                        or ticket["key"] in seen_tickets):
+                    raise ValueError("invalid Fullsend batch ticket")
+                seen_tickets.add(ticket["key"])
+            if batch["complete"] != all(ticket["status"] in {"done", "timed_out"} for ticket in batch["tickets"]):
+                raise ValueError("inconsistent Fullsend batch completion")
         details = intake.get("plan_details", {})
         if not isinstance(details, dict) or any(key not in {"criteria", "parking", "question_resolutions"}
                                                or not isinstance(value, list) for key, value in details.items()):

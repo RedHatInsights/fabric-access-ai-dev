@@ -114,6 +114,15 @@ def test_resolver_uses_verified_bounded_epic_comments(tmp_path, monkeypatch):
     input_file.write_text(json.dumps(envelope))
     with pytest.raises(RuntimeError, match="invalid resolver intake"):
         resolver_context_from_preflight("RHCLOUD-101", "RHCLOUD-100", "500")
+    intake["comments"] = intake["comments"][:1]
+    intake["counts"] = [{"processed": 1}]
+    intake["fullsend_batches"] = [{"request_comment_id": "45", "batch_id": "0123456789abcdef", "complete": True,
+                                  "tickets": [{"key": "RHCLOUD-102", "status": "in_progress",
+                                               "queued_at": "2026-12-18T11:00:00Z"}]}]
+    envelope["prompt"] = json.dumps(payload)
+    input_file.write_text(json.dumps(envelope))
+    with pytest.raises(RuntimeError, match="inconsistent Fullsend batch completion"):
+        resolver_context_from_preflight("RHCLOUD-101", "RHCLOUD-100", "500")
     with pytest.raises(RuntimeError, match="Epic does not match"):
         epic_comments_from_preflight("RHCLOUD-101", "RHCLOUD-999", "500")
     with pytest.raises(RuntimeError, match="request is absent"):

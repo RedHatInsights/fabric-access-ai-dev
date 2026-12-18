@@ -111,6 +111,13 @@ def prepare_report(manifest: dict, validation: dict) -> dict:
         for entry in parked:
             reason_names = ", ".join(_line(reason.get("type"), 50) for reason in entry.get("reasons", []) if isinstance(reason, dict))
             lines.append(f"- {_line(entry.get('key'), 40)}: {reason_names or 'reasons unavailable'}")
+    if manifest.get("fullsend_batches"):
+        lines.extend(["", "Fullsend triage progress:"])
+        for batch in manifest["fullsend_batches"]:
+            counts = Counter(ticket.get("status") for ticket in batch.get("tickets", []))
+            lines.append(f"- Request {_line(batch.get('request_comment_id'), 30)}: "
+                         + ", ".join(f"{kind} {counts.get(kind, 0)}" for kind in
+                                     ("done", "in_progress", "timed_out", "not_queued")))
     if direct or planner:
         lines.extend(["", "Use /coord accept R-1 or /coord reject R-1 <reason> to review a proposal."])
     marker = manifest["next_watermark"]
