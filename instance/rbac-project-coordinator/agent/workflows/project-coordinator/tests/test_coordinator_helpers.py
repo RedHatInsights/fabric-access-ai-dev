@@ -617,6 +617,116 @@ def test_resolver_decisions_require_a_verified_report_and_human_author(jira_stor
         actions.resolve_decide(request, CONFIG)
 
 
+def test_resolver_unpark_checks_the_live_blocker_status(jira_store, monkeypatch, tmp_path):
+    import resolver_intake
+
+    store, _ = jira_store
+    child = store["RHCLOUD-102"]
+    child["fields"]["labels"].append("dev-bot-unclarified")
+    blocker = issue("RHCLOUD-900", parent=None, status="In Progress")
+    store["RHCLOUD-900"] = blocker
+    monkeypatch.setattr(actions, "jira_call", lambda _tool, args: store.get(args["issue_key"]))
+    monkeypatch.setattr(actions, "read_parking", lambda _control, _key: {"data": {
+        "active": True, "reasons": [{"type": "external_dependency", "blocker": "RHCLOUD-900",
+                                     "status": "In Progress", "in_epic": False}],
+    }})
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / "data/resolver-context/run"
+    directory.mkdir(parents=True)
+    manifest = {"control_key": "RHCLOUD-101", "epic_key": "RHCLOUD-100", "request_comment_id": "500",
+                "comments": [{"ticket": "RHCLOUD-102", "comment_id": "11", "body": "The work is ready.",
+                              "author": "Pat", "author_class": "human"}],
+                "planner_plan": {"questions": [], "question_resolutions": []}}
+    manifest_path = directory / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(resolver_intake, "resolver_context_from_preflight", lambda *_args: manifest)
+    proposal = {"comments": [{"comment_id": "11", "ticket": "RHCLOUD-102", "classification": "actionable",
+                              "actions": ["A-1"]}],
+                "actions": [{"id": "A-1", "type": "unpark", "ticket": "RHCLOUD-102", "kind": "factual",
+                             "confidence": "high", "proposal": "Unpark the work.", "citations": [
+                                 {"type": "comment", "ticket": "RHCLOUD-102", "comment_id": "11",
+                                  "quote": "The work is ready."}]}]}
+    resolution_path = directory / "resolution.yaml"
+    resolution_path.write_text(json.dumps(proposal))
+    request = {"control_key": "RHCLOUD-101", "manifest": str(manifest_path), "resolution": str(resolution_path)}
+    result = actions.resolve_validate(request, CONFIG)
+    assert result["dropped"][0]["reason"] == "A Jira blocker is not complete"
+    blocker["fields"]["status"]["name"] = "Done"
+    result = actions.resolve_validate(request, CONFIG)
+    assert result["action_count"] == 1
+    assert json.loads(Path(result["validated"]).read_text())["actions"][0]["track"] == "direct"
+
+
+def test_resolver_fallback_requires_one_classification_retry(jira_store, monkeypatch, tmp_path):
+    import resolver_intake
+
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / "data/resolver-context/run"
+    directory.mkdir(parents=True)
+    manifest = {"control_key": "RHCLOUD-101", "epic_key": "RHCLOUD-100", "request_comment_id": "500",
+                "comments": [{"ticket": "RHCLOUD-102", "comment_id": "11", "body": "Needs review.",
+                              "author": "Pat", "author_class": "human"}],
+                "planner_plan": {"questions": []}}
+    manifest_path = directory / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(resolver_intake, "resolver_context_from_preflight", lambda *_args: manifest)
+    resolution_path = directory / "resolution.yaml"
+    resolution_path.write_text(json.dumps({"comments": [], "actions": []}))
+    request = {"control_key": "RHCLOUD-101", "manifest": str(manifest_path), "resolution": str(resolution_path)}
+    with pytest.raises(ValueError, match="Retry the resolver"):
+        actions.resolve_validate({**request, "fallback_unclassified": True}, CONFIG)
+    assert actions.resolve_validate(request, CONFIG)["unclassified"] == ["11"]
+    with pytest.raises(ValueError, match="Retry the resolver"):
+        actions.resolve_validate({**request, "fallback_unclassified": True}, CONFIG)
+    assert actions.resolve_validate(request, CONFIG)["unclassified"] == ["11"]
+    result = actions.resolve_validate({**request, "fallback_unclassified": True}, CONFIG)
+    assert result["status"] == "valid"
+    assert result["unclassified"] == ["11"]
+
+
+def test_resolver_answers_require_verified_receipts_and_preserve_human_decisions(jira_store, bot_memory):
+    from resolver_records import prepare_record, publish_record, report_hash, verified_answers
+    from resolver_report import prepare_report
+
+    store, _ = jira_store
+    control = store["RHCLOUD-101"]
+    manifest = {"settings": {"answers": "auto-factual"}, "counts": [],
+                "planner_plan": {"plan_version": 3},
+                "comments": [{"ticket": "RHCLOUD-102", "comment_id": "42", "author": "Pat",
+                              "author_class": "human", "body": "The endpoint is ready."}],
+                "next_watermark": {"time": "2026-12-18T12:00:00Z", "last_ids": []}}
+    citation = {"type": "comment", "ticket": "RHCLOUD-102", "comment_id": "42", "quote": "The endpoint is ready."}
+    action = {"id": "A-1", "type": "answer", "ticket": "RHCLOUD-102", "question": "Q-1",
+              "proposal": "The endpoint is ready.", "kind": "factual", "track": "direct",
+              "source_comment_ids": ["42"], "citations": [citation]}
+    validation = {"status": "valid", "comments": [], "actions": [action]}
+    report = prepare_report(manifest, validation)
+    saved = prepare_record(control, "500", report)
+    body = report["body"] + "\nResolver request: 500\nResolver proposal: " + report_hash(saved["data"])
+    receipt = {"id": "501", "body": body, "author": {"account_id": "jira-bot"}}
+    assert verified_answers(control, [receipt], 3, {"Q-1"}) == []
+    publish_record(control, "500", saved, "501")
+    results = verified_answers(control, [receipt], 3, {"Q-1"})
+    assert results[0]["answer"]["comment_id"] == "42"
+    assert results[0]["answer"]["source"] == "human_comment"
+    assert verified_answers(control, [receipt], 4, {"Q-1"}) == []
+    assert verified_answers(control, [{**receipt, "body": body.replace("Resolver proposal:", "Bad marker:")}], 3, {"Q-1"}) == []
+
+    decision_action = {**action, "id": "A-2", "kind": "decision"}
+    report = prepare_report(manifest, {"status": "valid", "comments": [], "actions": [decision_action]})
+    saved = prepare_record(control, "510", report)
+    body = report["body"] + "\nResolver request: 510\nResolver proposal: " + report_hash(saved["data"])
+    receipt = {"id": "511", "body": body, "author": {"account_id": "jira-bot"}}
+    publish_record(control, "510", saved, "511")
+    human = {"id": "512", "body": "/coord accept R-1", "author": {"account_id": "reviewer"}}
+    control["fields"]["comment"] = {"comments": [receipt, human]}
+    actions.resolve_decide({"control_key": control["key"], "request_comment_id": "512"}, CONFIG)
+    results = verified_answers(control, [receipt, human], 3, {"Q-1"})
+    assert results[0]["answer"]["comment_id"] == "512"
+    assert results[0]["answer"]["source_author"] == "reviewer"
+    assert verified_answers(control, [receipt, {**human, "author": {"account_id": "other"}}], 3, {"Q-1"}) == []
+
+
 @pytest.mark.parametrize("state", [
     {"status": "paused"},
     {"status": "archived"},

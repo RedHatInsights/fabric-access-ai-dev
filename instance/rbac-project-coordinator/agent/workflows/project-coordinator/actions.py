@@ -3236,14 +3236,35 @@ def resolve_validate(request: dict, config: tuple[str, str, str]) -> dict:
         if not path.is_relative_to(manifest_path.parent / "repos"):
             raise ValueError("Resolver repository snapshot is outside its context directory")
     resolution = yaml.safe_load(resolution_path.read_text(encoding="utf-8"))
+    fallback = request.get("fallback_unclassified", False)
+    if not isinstance(fallback, bool):
+        raise ValueError("fallback_unclassified must be a boolean")
+    attempts_path = manifest_path.parent / "classification-attempts.json"
+    identity = hashlib.sha256(json.dumps({"request": request_id, "comments": manifest["comments"]},
+                                         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if attempts_path.exists():
+        attempts = json.loads(attempts_path.read_text(encoding="utf-8"))
+        if (not isinstance(attempts, dict) or attempts.get("identity") != identity
+                or type(attempts.get("failed_classifications")) is not int
+                or attempts["failed_classifications"] < 0):
+            raise ValueError("Invalid resolver classification attempt record")
+    else:
+        attempts = {"identity": identity, "failed_classifications": 0}
+    if fallback and attempts["failed_classifications"] < 2:
+        raise ValueError("Retry the resolver classification once before using the unclassified fallback")
     repositories = load_project_repos()
     jira_cache = {}
     pr_cache = {}
 
     def jira_issue(key: str) -> dict | None:
+        if not ISSUE_KEY_RE.fullmatch(key):
+            return None
         if key not in jira_cache:
             try:
-                result = jira_call("jira_get_issue", {"issue_key": key, "fields": "summary,parent,issuelinks", "comment_limit": 0})
+                result = jira_call("jira_get_issue", {
+                    "issue_key": key,
+                    "fields": f"summary,parent,issuelinks,status,labels,description,{config[1]}", "comment_limit": 0,
+                })
             except Exception:
                 result = None
             jira_cache[key] = result if (isinstance(result, dict) and not result.get("isError")
@@ -3288,18 +3309,83 @@ def resolve_validate(request: dict, config: tuple[str, str, str]) -> dict:
                 return True
         return False
 
+    def unpark_verified(action: dict) -> tuple[bool, str]:
+        """Re-read every saved reason; a model's claim cannot clear a blocker."""
+        key = action.get("ticket")
+        if not isinstance(key, str) or not ISSUE_KEY_RE.fullmatch(key):
+            return False, "Unpark requires an existing Jira ticket"
+        issue, control = jira_issue(key), jira_issue(request["control_key"])
+        if not issue or not control or parent_key(issue) != epic_key or "dev-bot-unclarified" not in labels(issue):
+            return False, "Ticket is not an active parked child of this Epic"
+        checked_control(request["control_key"], config, require_team=False, allow_pending_reset=True, issue=control)
+        saved = read_parking(control, key)
+        if saved:
+            if not saved["data"]["active"]:
+                return False, "The saved parking record is closed"
+            reasons = saved["data"]["reasons"]
+        else:
+            reasons = footer_parking_reasons(managed_description(issue))
+        if not isinstance(reasons, list) or not reasons:
+            return False, "The ticket has no recoverable parking reasons"
+        plan = manifest.get("planner_plan", {})
+        resolved = {item.get("question_id") for item in plan.get("question_resolutions", []) if isinstance(item, dict)}
+        open_questions = {item.get("id") for item in plan.get("questions", []) if isinstance(item, dict)}
+        for reason in reasons:
+            kind = reason.get("type") if isinstance(reason, dict) else None
+            if kind == "question":
+                ids = reason.get("question_ids")
+                if (not isinstance(ids, list) or not ids
+                        or any(ident not in resolved or ident in open_questions for ident in ids)):
+                    return False, "A question parking reason is still unresolved"
+            elif kind == "external_dependency":
+                blocker = jira_issue(str(reason.get("blocker") or ""))
+                if not blocker or not is_complete(blocker):
+                    return False, "A Jira blocker is not complete"
+            elif kind == "no_implementation_agent":
+                repository, team = reason.get("repository"), reason.get("team")
+                current_repos = {label[5:] for label in labels(issue) if is_plan_repo_label(label)}
+                if team_id(issue, config[1]) != team or current_repos != {repository}:
+                    return False, "The ticket's Team or repository changed since parking"
+                implementation = implementation_bot()
+                native = set(repositories) & coordinator_repositories() & {
+                    repo["name"] for repo in implementation["repositories"]
+                }
+                native_team = bot_team_config("rbac-project-coordinator")["jira_team_id"]
+                delegated = delegated_implementations().get(repository) or {}
+                if not ((team == native_team and repository in native) or delegated.get("team_id") == team):
+                    return False, "No verified implementation route exists for the parked ticket"
+            elif kind == "dependent_of":
+                ancestors = reason.get("ancestors")
+                if not isinstance(ancestors, list) or not ancestors:
+                    return False, "Parked ancestor information is unavailable"
+                for ancestor in ancestors:
+                    other = jira_issue(str(ancestor))
+                    if not other or "dev-bot-unclarified" in labels(other):
+                        return False, "A parked ancestor has not yet been unparked"
+            elif kind != "manual":
+                return False, "An unknown parking reason needs human review"
+        # A manual reason is cleared only after a human accepts the proposal;
+        # the application step must recheck all reasons before any Jira write.
+        return True, ""
+
     result = validate_resolution(
         manifest, resolution, jira_exists=lambda key: jira_issue(key) is not None,
         pr_exists=lambda repo, number: pull_request(repo, number) is not None,
-        direct_close_verified=direct_close_verified,
+        direct_close_verified=direct_close_verified, unpark_verified=unpark_verified,
+        allow_unclassified=fallback,
     )
     if result["status"] == "invalid":
+        if result.get("unclassified"):
+            attempts["failed_classifications"] += 1
+            attempts_path.write_text(json.dumps(attempts, sort_keys=True), encoding="utf-8")
+            attempts_path.chmod(0o600)
         return result
     output = manifest_path.parent / "validated-resolution.json"
     output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     output.chmod(0o600)
     return {"status": "valid", "validated": str(output), "action_count": len(result["actions"]),
-            "dropped": result["dropped"], "rejected_citations": result["rejected_citations"]}
+            "dropped": result["dropped"], "rejected_citations": result["rejected_citations"],
+            "unclassified": result["unclassified"]}
 
 
 def resolve_publish(request: dict, config: tuple[str, str, str]) -> dict:

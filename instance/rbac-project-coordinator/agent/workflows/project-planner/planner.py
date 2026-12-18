@@ -435,6 +435,20 @@ def current_request(
             for answer in parsed:
                 if answer["question_id"] in question_ids:
                     answers[answer["question_id"]] = {**answer, "comment_id": answer_id}
+        if previous_plan:
+            from resolver_records import verified_answers
+
+            window = items[previous_plan_index + 1:command_index]
+            order = {str(item.get("id") or ""): index for index, item in enumerate(window)}
+            answer_order = {key: order.get(str(item.get("comment_id") or ""), -1)
+                            for key, item in answers.items()}
+            for result in verified_answers(control, window, saved_state["plan_version"], prior_question_ids):
+                answer = result["answer"]
+                question_id = answer["question_id"]
+                event_order = order.get(result["event_comment_id"], -1)
+                if question_id not in answers or event_order > answer_order[question_id]:
+                    answers[question_id] = answer
+                    answer_order[question_id] = event_order
     carried_resolutions = [
         record for record in carried_resolutions if record["resolution"]["question_id"] not in answers
     ]

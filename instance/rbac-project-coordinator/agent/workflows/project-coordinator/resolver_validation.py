@@ -45,6 +45,8 @@ def validate_resolution(
     jira_exists: Callable[[str], bool],
     pr_exists: Callable[[str, int], bool],
     direct_close_verified: Callable[[dict], bool] | None = None,
+    unpark_verified: Callable[[dict], tuple[bool, str]] | None = None,
+    allow_unclassified: bool = False,
 ) -> dict:
     """Return validated classifications and actions, with rejected citations reported."""
     errors = []
@@ -75,7 +77,13 @@ def validate_resolution(
         classified[ident] = item
     missing = sorted(set(comments) - set(classified), key=int)
     if missing:
-        errors.append("Comments not classified: " + ", ".join(missing))
+        if allow_unclassified:
+            for ident in missing:
+                classified[ident] = {"comment_id": ident, "ticket": comments[ident]["ticket"],
+                                     "classification": "informational", "actions": [],
+                                     "note": "Needs human review: comment was not classified"}
+        else:
+            errors.append("Comments not classified: " + ", ".join(missing))
 
     by_action = {}
     for action in actions:
@@ -153,6 +161,11 @@ def validate_resolution(
             dropped.append({"action": ident, "reason": "No citation could be verified"})
             continue
         action["citations"] = valid_citations
+        if action["type"] == "unpark":
+            verified, reason = unpark_verified(action) if unpark_verified else (False, "Parking reasons were not verified")
+            if not verified:
+                dropped.append({"action": ident, "reason": reason or "Parking reasons are not resolved"})
+                continue
         if action["type"] == "answer":
             question = questions.get(str(action.get("question") or ""))
             if not question:
@@ -175,5 +188,6 @@ def validate_resolution(
         verified_actions.append(action)
     return {"status": "valid", "comments": list(classified.values()), "actions": verified_actions,
             "dropped": dropped, "rejected_citations": rejected_citations,
+            "unclassified": missing,
             "unanswered_questions": resolution.get("unanswered_questions", []),
             "parked": resolution.get("parked", []), "triage_verdicts": resolution.get("triage_verdicts", [])}

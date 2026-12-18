@@ -1451,3 +1451,34 @@ def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira
     with pytest.raises(ValueError, match="publish the placement confirmation"):
         planner.current_request(control["key"], "504", "RHCLOUD-100")
     assert len(replies) == 1
+
+
+def test_newer_human_answer_overrides_verified_resolver_answer(planner, jira, coordinator, monkeypatch):
+    import resolver_records
+
+    store, _ = jira
+    control = store["RHCLOUD-101"]
+    receipt = {"id": "510", "author": {"account_id": "jira-bot"},
+               "body": f"{coordinator.PLANNER_HEADING} for RHCLOUD-100\n\n{coordinator.PLANNER_RECEIPT} 504"}
+    resolver = {"id": "511", "author": {"account_id": "jira-bot"}, "body": "RESOLVER: recorded"}
+    later_resolver = {"id": "512", "author": {"account_id": "jira-bot"}, "body": "RESOLVER: recorded again"}
+    human = {"id": "513", "author": {"account_id": "human"}, "body": "answer Q-1: Use the new endpoint."}
+    request = {"id": "514", "author": {"account_id": "human"}, "body": "/coord plan"}
+    control["fields"]["comment"]["comments"].extend([receipt, resolver, later_resolver, human, request])
+    monkeypatch.setattr(planner, "read_state", lambda *_args: {"data": {
+        "status": "published", "plan_version": 1, "request_comment_id": "504",
+        "published_comment_id": "510", "repository_review": None,
+        "plan": {"questions": [{"id": "Q-1", "question": "Which endpoint?"}]},
+        "validation_manifest": {"prior_questions": [], "answers": []},
+    }})
+    monkeypatch.setattr(resolver_records, "verified_answers", lambda *_args: [
+        {"event_comment_id": "512", "answer": {"question_id": "Q-1", "answer": "Use the old endpoint.",
+                                                 "comment_id": "42", "source": "bot"}},
+        {"event_comment_id": "511", "answer": {"question_id": "Q-1", "answer": "Use the older endpoint.",
+                                                 "comment_id": "41", "source": "bot"}},
+    ])
+    revised = planner.current_request("RHCLOUD-101", "514", "RHCLOUD-100")
+    assert revised["answers"][0]["answer"] == "Use the new endpoint."
+    control["fields"]["comment"]["comments"].remove(human)
+    revised = planner.current_request("RHCLOUD-101", "514", "RHCLOUD-100")
+    assert revised["answers"][0]["answer"] == "Use the old endpoint."

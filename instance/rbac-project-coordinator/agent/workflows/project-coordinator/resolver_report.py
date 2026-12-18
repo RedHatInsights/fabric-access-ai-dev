@@ -49,10 +49,11 @@ def prepare_report(manifest: dict, validation: dict) -> dict:
             action["acceptance"] = "automatic"
             comment_citations = [citation for citation in action.get("citations", []) if citation.get("type") == "comment"]
             source = comments.get(str(comment_citations[0].get("comment_id"))) if comment_citations else None
+            source_id = str(source["comment_id"]) if source else str((action.get("source_comment_ids") or [""])[0])
             action["answer_record"] = {
                 "question_id": action.get("question"), "answer": action["proposal"],
                 "source": "human_comment" if source and source.get("author_class") == "human" else "bot",
-                "source_comment_id": str(source["comment_id"]) if source else "",
+                "source_comment_id": source_id,
                 "source_author": source.get("author", "") if source else "",
                 "plan_version": manifest.get("planner_plan", {}).get("plan_version"),
             }
@@ -98,6 +99,12 @@ def prepare_report(manifest: dict, validation: dict) -> dict:
         lines.extend(["", "Needs human review:"])
         for item in validation["dropped"]:
             lines.append(f"- {_line(item.get('action'), 30)}: {_line(item.get('reason'))}")
+    if validation.get("unclassified"):
+        lines.extend(["", "Unclassified comments needing human review:"])
+        for ident in validation["unclassified"]:
+            item = comments.get(str(ident))
+            if item:
+                lines.append(f"- {_line(item['ticket'], 40)} comment {_line(ident, 30)} by {_line(item.get('author'), 100) or 'unknown'}")
     parked = manifest.get("planner_plan", {}).get("parking") or []
     if parked:
         lines.extend(["", "Parked tickets:"])
@@ -109,4 +116,5 @@ def prepare_report(manifest: dict, validation: dict) -> dict:
     marker = manifest["next_watermark"]
     lines.extend(["", f"[resolve-watermark: {marker['time']} · last-ids: {','.join(marker['last_ids'])}]"])
     return {"body": "\n".join(lines), "actions": records,
+            "plan_version": manifest.get("planner_plan", {}).get("plan_version"),
             "comments": deepcopy(validation["comments"]), "watermark": deepcopy(marker)}

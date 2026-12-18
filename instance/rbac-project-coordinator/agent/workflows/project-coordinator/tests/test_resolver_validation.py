@@ -58,6 +58,19 @@ def test_missing_or_duplicate_classification_fails():
     assert any("duplicate" in error for error in validate(manifest, result)["errors"])
 
 
+def test_unclassified_fallback_keeps_comments_for_human_review():
+    manifest, result = fixture()
+    result["comments"].pop()
+    result["actions"].pop()
+    checked = validate_resolution(manifest, result, jira_exists=lambda _key: True,
+                                  pr_exists=lambda _repo, _number: False, allow_unclassified=True)
+    assert checked["status"] == "valid"
+    assert checked["unclassified"] == ["12"]
+    assert checked["comments"][-1]["classification"] == "informational"
+    assert "human review" in checked["comments"][-1]["note"]
+    assert [action["id"] for action in checked["actions"]] == ["A-1"]
+
+
 def test_fabricated_or_empty_quote_drops_the_action():
     manifest, result = fixture()
     result["actions"][0]["citations"][0]["quote"] = "fabricated"
@@ -87,3 +100,17 @@ def test_path_citations_stay_inside_the_selected_checkout(tmp_path):
     assert validate(manifest, result)["actions"][0]["id"] == "A-1"
     result["actions"][0]["citations"][0]["path"] = "../outside"
     assert validate(manifest, result)["dropped"][0]["action"] == "A-1"
+
+
+def test_unpark_is_dropped_unless_all_live_reasons_are_verified():
+    manifest, result = fixture()
+    result["actions"][0]["type"] = "unpark"
+    assert validate(manifest, result)["dropped"][0]["reason"] == "Parking reasons were not verified"
+    checked = validate_resolution(manifest, result, jira_exists=lambda _key: True,
+                                  pr_exists=lambda _repo, _number: False,
+                                  unpark_verified=lambda _action: (False, "Blocker remains open"))
+    assert checked["dropped"][0]["reason"] == "Blocker remains open"
+    checked = validate_resolution(manifest, result, jira_exists=lambda _key: True,
+                                  pr_exists=lambda _repo, _number: False,
+                                  unpark_verified=lambda _action: (True, ""))
+    assert checked["actions"][0]["track"] == "direct"
