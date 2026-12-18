@@ -736,6 +736,48 @@ def test_resolver_answers_require_verified_receipts_and_preserve_human_decisions
     assert verified_answers(control, [receipt, {**human, "author": {"account_id": "other"}}], 3, {"Q-1"}) == []
 
 
+def test_resolver_proposal_published_accepted_and_carried_to_planner(jira_store, bot_memory, monkeypatch, tmp_path):
+    import resolver_intake
+    from resolver_records import verified_answers
+
+    store, _ = jira_store
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"] = {"comments": [
+        {"id": "500", "body": "/coord resolve", "author": {"account_id": "human"}},
+    ]}
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / "data/resolver-context/run"
+    directory.mkdir(parents=True)
+    manifest = {"control_key": "RHCLOUD-101", "epic_key": "RHCLOUD-100", "request_comment_id": "500",
+                "comments": [{"ticket": "RHCLOUD-102", "comment_id": "42", "body": "Use the new endpoint.",
+                              "author": "Pat", "author_class": "human"}],
+                "counts": [], "settings": {"answers": "confirm-all"},
+                "planner_plan": {"plan_version": 3, "questions": [{"id": "Q-1", "scope": "tickets"}]},
+                "next_watermark": {"time": "2026-12-18T12:00:00Z", "last_ids": []}}
+    manifest_path = directory / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(resolver_intake, "resolver_context_from_preflight", lambda *_args: manifest)
+    resolution_path = directory / "resolution.yaml"
+    resolution_path.write_text(json.dumps({
+        "comments": [{"comment_id": "42", "ticket": "RHCLOUD-102", "classification": "actionable", "actions": ["A-1"]}],
+        "actions": [{"id": "A-1", "type": "answer", "ticket": "RHCLOUD-102", "question": "Q-1",
+                     "kind": "decision", "confidence": "high", "proposal": "Use the new endpoint.",
+                     "citations": [{"type": "comment", "ticket": "RHCLOUD-102", "comment_id": "42",
+                                    "quote": "Use the new endpoint."}]}],
+    }))
+    result = actions.resolve_publish({"control_key": control["key"], "manifest": str(manifest_path),
+                                      "resolution": str(resolution_path)}, CONFIG)
+    assert result["status"] == "published"
+    history = control["fields"]["comment"]["comments"]
+    assert verified_answers(control, history, 3, {"Q-1"}) == []
+    history.append({"id": "1100", "body": "/coord accept R-1", "author": {"account_id": "reviewer"}})
+    decision = actions.resolve_decide({"control_key": control["key"], "request_comment_id": "1100"}, CONFIG)
+    assert decision["application_pending"] is True
+    answer = verified_answers(control, history, 3, {"Q-1"})[0]["answer"]
+    assert answer["answer"] == "Use the new endpoint."
+    assert answer["comment_id"] == "1100"
+
+
 @pytest.mark.parametrize("state", [
     {"status": "paused"},
     {"status": "archived"},

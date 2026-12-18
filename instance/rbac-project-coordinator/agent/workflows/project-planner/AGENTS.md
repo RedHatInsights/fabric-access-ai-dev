@@ -283,7 +283,7 @@ touched modules or paths, dependencies, readiness checks, and routing
 lane/repository. Existing plans with only `touched_modules` remain valid. The
 `readiness` mapping uses the boolean keys `clear_goal`, `verifiable_done`,
 `one_pr_scope`, `touched_modules_known`, and `dependencies_known`. Criterion
-status is `covered`, `partially_covered`, `gap`, or `dropped`; diff operations
+status is `covered`, `partially_covered`, `gap`, `dropped`, or `deferred`; diff operations
 are `create`, `refine`, `split`, `remove_from_epic`, `link`, or `route`.
 New questions have stable IDs such as `Q-1`; carry unresolved IDs forward. For
 a human answer, use the answer record in the manifest and add a
