@@ -222,10 +222,13 @@ def checked_control(
     return control
 
 
-def checked_child(control: dict, ticket_key: str, control_label: str, *, team_field: str | None = None) -> dict:
+def checked_child(control: dict, ticket_key: str, control_label: str, *, team_field: str | None = None,
+                  issue: dict | None = None) -> dict:
     if not ISSUE_KEY_RE.fullmatch(ticket_key):
         raise ValueError("Invalid child issue key")
-    child = get_issue(ticket_key)
+    child = issue if issue is not None else get_issue(ticket_key)
+    if key_of(child) != ticket_key:
+        raise ValueError("Child ticket response does not match the requested key")
     if parent_key(child) != parent_key(control):
         raise ValueError("Ticket is not a direct child of the control ticket's parent")
     if ticket_key == key_of(control) or is_control_ticket(child, control_label):
@@ -2938,6 +2941,7 @@ def comment_control(
     body = str(request.get("body") or "").strip()
     next_steps = request.get("next_steps")
     include_agent_catalog = request.get("include_agent_catalog", False)
+    triage_verdicts = request.get("triage_verdicts")
     if not isinstance(include_agent_catalog, bool):
         raise ValueError("include_agent_catalog must be a boolean")
     if not action_id or not (body or include_agent_catalog):
@@ -2949,6 +2953,8 @@ def comment_control(
         raise ValueError("Use /coord steps to change step settings")
     if any(line.strip().startswith(RESET_RECEIPT) for line in body_lines):
         raise ValueError("Use /coord reset to reset Coordinator state")
+    if any(line.strip().startswith("[triage-verdict]") for line in body_lines):
+        raise ValueError("Use structured triage_verdicts for triage receipts")
     while body_lines:
         heading = body_lines[0].strip().lstrip("#").strip().casefold()
         if heading.startswith("coordinator:"):
@@ -2989,6 +2995,36 @@ def comment_control(
             }
     if any(is_own_comment(item) and marker in comment_body(item).splitlines() for item in existing_comments):
         return {"control_key": key_of(control), "commented": False, "action_id": action_id}
+    if triage_verdicts is not None:
+        if (comment_type.casefold() != "triage" or not re.fullmatch(r"(?:triage-[1-9][0-9]*|auto-triage-[A-Za-z0-9-]+)", action_id)
+                or not isinstance(triage_verdicts, list) or not triage_verdicts):
+            raise ValueError("Structured triage verdicts require a triage receipt")
+        verdict_lines = []
+        seen = set()
+        for entry in triage_verdicts:
+            if not isinstance(entry, dict):
+                raise ValueError("Each triage verdict must be an object")
+            key, verdict = entry.get("key"), entry.get("verdict")
+            reason, evidence = entry.get("reason"), entry.get("evidence")
+            if (not isinstance(key, str) or not ISSUE_KEY_RE.fullmatch(key) or key in seen
+                    or not isinstance(verdict, str) or verdict not in {"ready", "clarify", "split", "close"}
+                    or any(not isinstance(text, str) or not text.strip() or len(text) > 300
+                           or any(char in text for char in "\r\n·") for text in (reason, evidence))):
+                raise ValueError("Invalid or duplicate structured triage verdict")
+            close_reason = entry.get("close_reason")
+            if verdict == "close":
+                if not isinstance(close_reason, str) or close_reason not in {"already_done", "duplicate", "obsolete"}:
+                    raise ValueError("Close triage verdict needs a supported reason")
+                reason = f"{close_reason}: {reason.strip()}"
+            elif close_reason is not None:
+                raise ValueError("Only a close verdict can include close_reason")
+            child = jira_call("jira_get_issue", {"issue_key": key, "fields": f"parent,labels,{config[1]}", "comment_limit": 0})
+            if not isinstance(child, dict) or child.get("isError") or child.get("success") is False:
+                raise RuntimeError(f"Could not verify triage ticket {key}")
+            checked_child(control, key, config[0], team_field=config[1], issue=child)
+            seen.add(key)
+            verdict_lines.append(f"[triage-verdict] {key}: {verdict} · {reason.strip()} · {evidence.strip()}")
+        body += "\n\n" + "\n".join(verdict_lines)
     if include_agent_catalog:
         body = "\n\n".join(filter(None, (body, render_agent_catalog(bot_registry()))))
     update_number = sum(1 for item in existing_comments if is_own_comment(item)) + 1
@@ -3228,7 +3264,8 @@ def resolve_validate(request: dict, config: tuple[str, str, str]) -> dict:
     epic_key = str(manifest.get("epic_key") or "")
     trusted = resolver_context_from_preflight(request["control_key"], epic_key, request_id)
     for key in ("comments", "watermark", "next_watermark", "started_at", "planner_plan", "epic", "children",
-                "external_statuses", "settings", "counts", "unprocessed_tickets", "fullsend_batches"):
+                "external_statuses", "settings", "counts", "unprocessed_tickets", "fullsend_batches",
+                "builtin_triage_verdicts", "fullsend_account_id"):
         if manifest.get(key) != trusted.get(key):
             raise ValueError(f"Resolver manifest {key} differs from the verified preflight")
     for checkout in manifest.get("repo_checkouts", []):

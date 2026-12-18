@@ -114,3 +114,42 @@ def test_unpark_is_dropped_unless_all_live_reasons_are_verified():
                                   pr_exists=lambda _repo, _number: False,
                                   unpark_verified=lambda _action: (True, ""))
     assert checked["actions"][0]["track"] == "direct"
+
+
+def test_action_can_cite_verified_builtin_triage_without_classifying_own_comment():
+    line = "[triage-verdict] RHCLOUD-123: ready · Clear scope · Ticket text"
+    citation = {"type": "comment", "ticket": "RHCLOUD-100", "comment_id": "77", "quote": line}
+    manifest = {"comments": [], "planner_plan": {"questions": [{"id": "Q-1", "scope": "tickets"}]},
+                "builtin_triage_verdicts": [{"key": "RHCLOUD-123", "verdict": "ready", "reason": "Clear scope",
+                                             "evidence": "Ticket text", "receipt_body": line, "citation": citation}]}
+    resolution = {"comments": [], "actions": [{"id": "A-1", "type": "answer", "ticket": "RHCLOUD-123",
+                   "question": "Q-1", "kind": "factual", "confidence": "high", "proposal": "Scope is clear.",
+                   "citations": [citation]}]}
+    checked = validate(manifest, resolution)
+    assert checked["status"] == "valid"
+    assert checked["actions"][0]["citations"][0]["author"] == "Coordinator"
+    resolution["actions"][0]["citations"][0]["quote"] = "Invented evidence"
+    assert validate(manifest, resolution)["dropped"][0]["action"] == "A-1"
+
+
+def test_fullsend_verdict_requires_the_configured_author_and_verbatim_quote():
+    manifest, result = fixture()
+    manifest["fullsend_account_id"] = "fullsend"
+    manifest["comments"].append({"comment_id": "13", "ticket": "RHCLOUD-125", "author": "Fullsend",
+                                 "author_id": "fullsend", "author_class": "triage", "body": "Scope is ready for implementation."})
+    result["comments"].append({"comment_id": "13", "ticket": "RHCLOUD-125", "classification": "informational",
+                               "actions": [], "note": "Triage result"})
+    verdict = {"key": "RHCLOUD-125", "verdict": "ready", "reason": "Scope is clear", "source": "fullsend",
+               "citation": {"type": "comment", "ticket": "RHCLOUD-125", "comment_id": "13", "quote": "Scope is ready"}}
+    result["triage_verdicts"] = [verdict]
+    checked = validate(manifest, result)
+    assert checked["triage_verdicts"][0]["extracted"] is True
+    assert checked["triage_verdicts"][0]["citation"]["author"] == "Fullsend"
+    verdict["citation"]["quote"] = "Invented text"
+    checked = validate(manifest, result)
+    assert checked["triage_verdicts"] == []
+    assert checked["fullsend_without_verdict"] == ["13"]
+    assert checked["triage_rejected"]
+    verdict["citation"]["quote"] = "Scope is ready"
+    manifest["comments"][-1]["author_id"] = "another-bot"
+    assert validate(manifest, result)["triage_rejected"]

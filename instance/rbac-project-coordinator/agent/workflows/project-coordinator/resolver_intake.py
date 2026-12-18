@@ -130,7 +130,31 @@ def resolver_context_from_preflight(control_key: str, epic_key: str, request_id:
         if any(not isinstance(item, dict) or not isinstance(item.get("processed"), int)
                or item["processed"] < 0 for item in counts) or sum(item["processed"] for item in counts) != len(items):
             raise ValueError("resolver comment counts do not match the manifest")
+        verdicts = intake.get("builtin_triage_verdicts", [])
+        if not isinstance(verdicts, list):
+            raise ValueError("invalid built-in triage verdicts")
+        child_keys = {child.get("key") for child in children if isinstance(child, dict)}
+        verdict_keys = set()
+        for verdict in verdicts:
+            citation = verdict.get("citation") if isinstance(verdict, dict) else None
+            if (not isinstance(verdict, dict) or verdict.get("source") != "builtin"
+                    or not isinstance(verdict.get("key"), str) or verdict["key"] not in child_keys
+                    or not isinstance(verdict.get("verdict"), str) or verdict["verdict"] not in {"ready", "clarify", "split", "close"}
+                    or not isinstance(verdict.get("reason"), str) or not verdict["reason"].strip()
+                    or not isinstance(verdict.get("evidence"), str) or not verdict["evidence"].strip()
+                    or not isinstance(verdict.get("receipt_body"), str) or not isinstance(citation, dict)
+                    or verdict.get("receipt_author") != "Coordinator" or verdict["key"] in verdict_keys
+                    or verdict["receipt_body"] != f"[triage-verdict] {verdict['key']}: {verdict['verdict']} · {verdict['reason']} · {verdict['evidence']}"
+                    or citation.get("type") != "comment" or citation.get("ticket") != control_key
+                    or not re.fullmatch(r"[1-9][0-9]*", str(citation.get("comment_id") or ""))
+                    or not isinstance(citation.get("quote"), str) or not citation["quote"]
+                    or len(citation["quote"]) > 200 or citation["quote"] not in verdict["receipt_body"]):
+                raise ValueError("invalid built-in triage verdict")
+            verdict_keys.add(verdict["key"])
         batches = intake.get("fullsend_batches", [])
+        account = intake.get("fullsend_account_id")
+        if account is not None and (not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", account)):
+            raise ValueError("invalid Fullsend account identity")
         if not isinstance(batches, list):
             raise ValueError("invalid Fullsend batch progress")
         for batch in batches:

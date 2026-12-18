@@ -49,7 +49,8 @@ def prepare_report(manifest: dict, validation: dict) -> dict:
             action["acceptance"] = "automatic"
             comment_citations = [citation for citation in action.get("citations", []) if citation.get("type") == "comment"]
             source = comments.get(str(comment_citations[0].get("comment_id"))) if comment_citations else None
-            source_id = str(source["comment_id"]) if source else str((action.get("source_comment_ids") or [""])[0])
+            source_id = (str(source["comment_id"]) if source else str(comment_citations[0].get("comment_id") or "")
+                         if comment_citations else str((action.get("source_comment_ids") or [""])[0]))
             action["answer_record"] = {
                 "question_id": action.get("question"), "answer": action["proposal"],
                 "source": "human_comment" if source and source.get("author_class") == "human" else "bot",
@@ -77,7 +78,7 @@ def prepare_report(manifest: dict, validation: dict) -> dict:
         for citation in action.get("citations", []):
             kind = citation.get("type")
             if kind == "comment":
-                citations.append(f"{_line(citation.get('ticket'), 40)} comment {_line(citation.get('comment_id'), 30)}: “{_line(citation.get('quote'), 200)}”")
+                citations.append(f"{_line(citation.get('ticket'), 40)} comment {_line(citation.get('comment_id'), 30)} by {_line(citation.get('author'), 100) or 'unknown'}: “{_line(citation.get('quote'), 200)}”")
             elif kind == "path":
                 citations.append(f"{_line(citation.get('repository'), 100)}/{_line(citation.get('path'), 200)}")
             elif kind == "jira":
@@ -105,6 +106,28 @@ def prepare_report(manifest: dict, validation: dict) -> dict:
             item = comments.get(str(ident))
             if item:
                 lines.append(f"- {_line(item['ticket'], 40)} comment {_line(ident, 30)} by {_line(item.get('author'), 100) or 'unknown'}")
+    if manifest.get("builtin_triage_verdicts"):
+        lines.extend(["", "Built-in triage verdicts:"])
+        for verdict in manifest["builtin_triage_verdicts"]:
+            citation = verdict["citation"]
+            lines.append(f"- {_line(verdict['key'], 40)} · {_line(verdict['verdict'], 30)}: "
+                         f"{_line(verdict['reason'], 300)} · {_line(verdict['evidence'], 300)} "
+                         f"(Coordinator comment {_line(citation['comment_id'], 30)})")
+    fullsend_verdicts = [entry for entry in validation.get("triage_verdicts", []) if entry.get("source") == "fullsend"]
+    if fullsend_verdicts:
+        lines.extend(["", "Fullsend triage verdicts:"])
+        for verdict in fullsend_verdicts:
+            citation = verdict["citation"]
+            lines.append(f"- {_line(verdict['key'], 40)} · {_line(verdict['verdict'], 30)}: {_line(verdict['reason'], 300)} "
+                         f"(comment {_line(citation.get('comment_id'), 30)} by {_line(citation.get('author'), 100) or 'unknown'})")
+    if validation.get("fullsend_without_verdict") or validation.get("triage_rejected"):
+        lines.extend(["", "Triage input needing review:"])
+        for ident in validation.get("fullsend_without_verdict", []):
+            item = comments.get(str(ident))
+            if item:
+                lines.append(f"- {_line(item['ticket'], 40)} comment {_line(ident, 30)}: no verified verdict extracted")
+        for item in validation.get("triage_rejected", []):
+            lines.append(f"- {_line(item.get('key'), 40) or 'Triage verdict'}: {_line(item.get('reason'), 300)}")
     parked = manifest.get("planner_plan", {}).get("parking") or []
     if parked:
         lines.extend(["", "Parked tickets:"])
@@ -118,6 +141,9 @@ def prepare_report(manifest: dict, validation: dict) -> dict:
             lines.append(f"- Request {_line(batch.get('request_comment_id'), 30)}: "
                          + ", ".join(f"{kind} {counts.get(kind, 0)}" for kind in
                                      ("done", "in_progress", "timed_out", "not_queued")))
+            for ticket in batch.get("tickets", []):
+                if ticket.get("status") != "done":
+                    lines.append(f"  - {_line(ticket.get('key'), 40)}: {_line(ticket.get('status'), 30)}")
     if direct or planner:
         lines.extend(["", "Use /coord accept R-1 or /coord reject R-1 <reason> to review a proposal."])
     marker = manifest["next_watermark"]

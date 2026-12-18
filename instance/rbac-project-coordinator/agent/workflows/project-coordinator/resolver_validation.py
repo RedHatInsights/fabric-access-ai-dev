@@ -51,10 +51,27 @@ def validate_resolution(
     """Return validated classifications and actions, with rejected citations reported."""
     errors = []
     comments = {str(item["comment_id"]): item for item in manifest.get("comments", [])}
+    evidence_comments = dict(comments)
+    builtin_ids = set()
+    for verdict in manifest.get("builtin_triage_verdicts", []):
+        citation = verdict.get("citation") or {}
+        ident = str(citation.get("comment_id") or "")
+        if not ident or ident in comments:
+            continue
+        builtin_ids.add(ident)
+        previous = evidence_comments.get(ident)
+        body = verdict.get("receipt_body") or ""
+        if previous:
+            previous["body"] += "\n" + body
+        else:
+            evidence_comments[ident] = {"ticket": citation.get("ticket"), "comment_id": ident,
+                                        "author": "Coordinator", "author_class": "triage", "body": body}
     classifications = resolution.get("comments") if isinstance(resolution, dict) else None
     actions = resolution.get("actions") if isinstance(resolution, dict) else None
     if not isinstance(classifications, list) or not isinstance(actions, list):
         return {"status": "invalid", "errors": ["Resolution requires comments and actions lists"]}
+    if not isinstance(resolution.get("triage_verdicts", []), list):
+        return {"status": "invalid", "errors": ["Triage verdicts must be a list"]}
     classified = {}
     for item in classifications:
         if not isinstance(item, dict):
@@ -115,7 +132,11 @@ def validate_resolution(
         if isinstance(action_id, str)
     }
     for ident in by_action.keys() - referenced:
-        errors.append(f"Resolver action {ident} is not linked to a classified comment")
+        citations = by_action[ident].get("citations")
+        if not any(isinstance(citation, dict) and citation.get("type") == "comment"
+                   and str(citation.get("comment_id") or "") in builtin_ids
+                   for citation in (citations if isinstance(citations, list) else [])):
+            errors.append(f"Resolver action {ident} is not linked to a classified comment or built-in triage receipt")
     if errors:
         return {"status": "invalid", "errors": errors, "unclassified": missing}
 
@@ -136,7 +157,7 @@ def validate_resolution(
             kind = citation.get("type")
             valid = False
             if kind == "comment":
-                comment = comments.get(str(citation.get("comment_id") or ""))
+                comment = evidence_comments.get(str(citation.get("comment_id") or ""))
                 quote = citation.get("quote")
                 original_body = comment["body"].removesuffix("\n[Comment truncated]") if comment else ""
                 valid = bool(comment and citation.get("ticket") == comment["ticket"]
@@ -154,7 +175,7 @@ def validate_resolution(
             elif kind == "doc":
                 valid = isinstance(citation.get("ref"), str) and citation["ref"] in docs
             if valid:
-                valid_citations.append(citation)
+                valid_citations.append({**citation, **({"author": comment.get("author", "")} if kind == "comment" else {})})
             else:
                 rejected_citations.append({"action": ident, "type": str(kind or "unknown"), "reason": "Citation could not be verified"})
         if not valid_citations:
@@ -186,8 +207,56 @@ def validate_resolution(
                 and direct_close_verified is not None and direct_close_verified(action)):
             action["track"] = "direct"
         verified_actions.append(action)
+    builtin = {item.get("key"): item for item in manifest.get("builtin_triage_verdicts", []) if isinstance(item, dict)}
+    triage_verdicts = []
+    triage_rejected = []
+    seen_verdicts = set()
+    for item in resolution.get("triage_verdicts", []):
+        if not isinstance(item, dict):
+            triage_rejected.append({"reason": "Triage verdict is not an object"})
+            continue
+        key, verdict, source, citation = item.get("key"), item.get("verdict"), item.get("source"), item.get("citation")
+        valid = (isinstance(key, str) and isinstance(verdict, str)
+                 and verdict in {"ready", "clarify", "split", "close"}
+                 and isinstance(source, str) and source in {"builtin", "fullsend"}
+                 and isinstance(item.get("reason"), str) and bool(item["reason"].strip())
+                 and isinstance(citation, dict) and citation.get("type") == "comment")
+        comment = evidence_comments.get(str(citation.get("comment_id") or "")) if isinstance(citation, dict) else None
+        quote = citation.get("quote") if isinstance(citation, dict) else None
+        valid = bool(valid and comment and citation.get("ticket") == comment["ticket"]
+                     and isinstance(quote, str) and 0 < len(quote) <= 200 and _text(quote)
+                     and _text(quote) in _text(comment["body"]))
+        if valid and source == "fullsend":
+            valid = (comment.get("author_class") == "triage" and comment["ticket"] == key
+                     and str(citation["comment_id"]) in comments and bool(manifest.get("fullsend_account_id"))
+                     and comment.get("author_id") == manifest.get("fullsend_account_id"))
+        elif valid:
+            trusted = builtin.get(key) or {}
+            valid = trusted.get("verdict") == verdict and str((trusted.get("citation") or {}).get("comment_id")) == str(citation["comment_id"])
+        if valid and verdict == "close":
+            valid = isinstance(item.get("close_reason"), str) and item["close_reason"] in {"already_done", "duplicate", "obsolete"}
+            if valid and source == "builtin":
+                valid = str((builtin.get(key) or {}).get("reason") or "").startswith(item["close_reason"] + ": ")
+        if not valid or (key, source) in seen_verdicts:
+            triage_rejected.append({"key": str(key or ""), "reason": "Triage verdict or its citation could not be verified"})
+            continue
+        seen_verdicts.add((key, source))
+        triage_verdicts.append({**item, "extracted": source == "fullsend",
+                                "citation": {**citation, "author": comment.get("author", "")}})
+    for key, item in builtin.items():
+        if (key, "builtin") not in seen_verdicts:
+            fallback = {"key": key, "verdict": item["verdict"], "reason": item["reason"],
+                        "source": "builtin", "extracted": False, "citation": item["citation"]}
+            if item["verdict"] == "close":
+                fallback["close_reason"] = item["reason"].split(":", 1)[0]
+            triage_verdicts.append(fallback)
+    fullsend_without_verdict = [ident for ident, comment in comments.items()
+                               if comment.get("author_class") == "triage"
+                               and not any(str(item["citation"].get("comment_id") or "") == ident
+                                           for item in triage_verdicts if item.get("source") == "fullsend")]
     return {"status": "valid", "comments": list(classified.values()), "actions": verified_actions,
             "dropped": dropped, "rejected_citations": rejected_citations,
             "unclassified": missing,
             "unanswered_questions": resolution.get("unanswered_questions", []),
-            "parked": resolution.get("parked", []), "triage_verdicts": resolution.get("triage_verdicts", [])}
+            "parked": resolution.get("parked", []), "triage_verdicts": triage_verdicts,
+            "triage_rejected": triage_rejected, "fullsend_without_verdict": fullsend_without_verdict}

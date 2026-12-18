@@ -468,6 +468,31 @@ def test_parking_writer_is_verified_and_retryable(jira_store, bot_memory):
     assert read_parking(control, child["key"])["data"]["active"] is False
 
 
+def test_builtin_triage_receipt_writes_structured_verdicts_for_scoped_children(jira_store, monkeypatch):
+    store, writes = jira_store
+    original = actions.jira_call
+
+    def jira_call(tool, arguments):
+        if tool == "jira_get_issue":
+            assert arguments["comment_limit"] == 0
+            return store[arguments["issue_key"]]
+        return original(tool, arguments)
+
+    monkeypatch.setattr(actions, "jira_call", jira_call)
+    request = {"control_key": "RHCLOUD-101", "action_id": "triage-500", "comment_type": "Triage",
+               "body": "The work is already implemented.", "next_steps": ["Review the evidence."],
+               "triage_verdicts": [{"key": "RHCLOUD-102", "verdict": "close", "close_reason": "already_done",
+                                     "reason": "Work is complete", "evidence": "Merged PR 42"}]}
+    assert actions.comment_control(request, CONFIG)["commented"] is True
+    posted = [args["comment"] for tool, args in writes if tool == "jira_add_comment"]
+    assert "[triage-verdict] RHCLOUD-102: close · already_done: Work is complete · Merged PR 42" in posted[0]
+    assert actions.comment_control(request, CONFIG)["commented"] is False
+    assert len([args for tool, args in writes if tool == "jira_add_comment"]) == 1
+    with pytest.raises(ValueError, match="structured triage_verdicts"):
+        actions.comment_control({**request, "action_id": "triage-501",
+                                 "body": "[triage-verdict] RHCLOUD-102: ready · invented · evidence"}, CONFIG)
+
+
 @pytest.fixture
 def isolate_resolver_planner_import():
     # resolve_collect imports planner while jira_store has patched its state
