@@ -751,6 +751,27 @@ def test_ticket_scoped_question_needs_info_only_on_its_named_tickets():
     assert actions.plan_question_ticket_keys(plan) == {"RHCLOUD-102", "RHCLOUD-103"}
 
 
+def test_approval_rechecks_external_blocker_status(jira_store, monkeypatch):
+    store, writes = jira_store
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    child["fields"]["issuelinks"] = [blocked_by("RHCLOUD-900")]
+    store["RHCLOUD-900"] = issue("RHCLOUD-900", parent="RHCLOUD-999", status="Done")
+    plan = {
+        "parking_inputs": {}, "questions": [],
+        "tickets": [{"id": child["key"], "routing": {"lane": "agent", "repository": "rbac-config"}, "dependencies": []}],
+        "parking": [{"key": child["key"], "reasons": [{
+            "type": "external_dependency", "blocker": "RHCLOUD-900", "status": "In Progress", "in_epic": False,
+        }]}],
+    }
+    implementation = actions.implementation_bot()
+    monkeypatch.setattr(actions, "implementation_bot", lambda: {**implementation, "repositories": [{"name": "rbac-config"}]})
+    monkeypatch.setattr(actions, "coordinator_repositories", lambda: {"rbac-config"})
+    monkeypatch.setattr(actions, "delegated_implementations", lambda: {})
+    with pytest.raises(ValueError, match="Parking reasons changed"):
+        actions.verify_live_parking(control, plan, [child], [control, child], TEAM_FIELD)
+    assert writes == []
+
+
 @pytest.mark.parametrize("finished_status", [None, "Closed", "Release Pending"])
 def test_approved_plan_adds_block_from_prerequisite_to_dependent(jira_store, finished_status):
     store, writes = jira_store
