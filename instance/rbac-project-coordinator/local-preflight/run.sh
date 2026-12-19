@@ -223,14 +223,65 @@ export REHOR_LOCAL_CATALOG_FILE="$catalog_dir/shared-agents.yaml"
 catalog_loader="$runner_dir/../agent/workflows/project-coordinator"
 PYTHONPATH="$catalog_loader" python3 -B - "$AGENTS_CONFIG_PATH" "$REHOR_LOCAL_CATALOG_FILE" <<'PYTHON'
 import sys
+import os
+import subprocess
 from pathlib import Path
 
-from fabric_agent_catalog import CatalogError, MAX_CATALOG_BYTES, fetch_gitlab_catalog_over_ssh
+from fabric_agent_catalog import (
+    CatalogError,
+    MAX_CATALOG_BYTES,
+    fetch_gitlab_catalog_over_ssh,
+    gitlab_location,
+)
+
+def fetch_gitlab_catalog_with_token(source: str) -> bytes:
+    token = os.environ.get("GITLAB_TOKEN", "").strip()
+    if not token:
+        raise CatalogError("GITLAB_TOKEN is unavailable for HTTPS fallback")
+    gitlab_location(source)
+    raw_source = source.replace("/-/blob/", "/-/raw/", 1)
+    escaped_token = token.replace("\\", "\\\\").replace('"', '\\"')
+    config = f'url = "{raw_source}"\nheader = "PRIVATE-TOKEN: {escaped_token}"\n'
+    try:
+        result = subprocess.run(
+            [
+                "curl",
+                "--location",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "20",
+                "--max-filesize",
+                str(MAX_CATALOG_BYTES),
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--config",
+                "-",
+            ],
+            input=config.encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=25,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CatalogError("Cannot fetch the GitLab catalog over HTTPS") from error
+    if result.returncode:
+        raise CatalogError("Cannot fetch the GitLab catalog over HTTPS")
+    if len(result.stdout) > MAX_CATALOG_BYTES:
+        raise CatalogError("GitLab catalog exceeds the size limit")
+    return result.stdout
 
 source = sys.argv[1]
 try:
     if "://" in source:
-        content = fetch_gitlab_catalog_over_ssh(source)
+        try:
+            content = fetch_gitlab_catalog_over_ssh(source)
+        except CatalogError:
+            content = fetch_gitlab_catalog_with_token(source)
     else:
         with Path(source).open("rb") as stream:
             content = stream.read(MAX_CATALOG_BYTES + 1)
