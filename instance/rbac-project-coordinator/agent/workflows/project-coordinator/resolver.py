@@ -20,6 +20,13 @@ REJECT_COMMAND_RE = re.compile(r"/coord[ \t]+reject[ \t]+(R-[1-9][0-9]*)[ \t]+(.
 DEFAULT_LIMITS = {"control": 30, "epic": 20, "child": 10, "external": 5, "total": 100}
 MAX_COMMENTS_PER_ISSUE = 50
 MAX_COMMENT_BODY = 4000
+RESOLVER_REQUEST_ID_RE = re.compile(
+    r"(?:[1-9][0-9]*|auto-(?:unblock|comments|triage)-[0-9a-f]{20})\Z"
+)
+
+
+def valid_request_id(value: object) -> bool:
+    return isinstance(value, str) and RESOLVER_REQUEST_ID_RE.fullmatch(value) is not None
 
 
 def comment_time(comment: dict) -> datetime | None:
@@ -72,7 +79,9 @@ def parse_watermark(comments: list[dict], *, is_bot_authored, comment_body) -> t
 def watermark_line(boundary: datetime, ids: list[str]) -> str:
     if boundary.tzinfo is None:
         raise ValueError("Resolve watermark must be timezone-aware")
-    stamp = boundary.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    # Preserve Jira's milliseconds so comments created during a scan remain
+    # newer than the published watermark.
+    stamp = boundary.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     values = sorted({item for item in ids if isinstance(item, str) and item.isdigit()}, key=int)
     return f"[resolve-watermark: {stamp} · last-ids: {','.join(values)}]"
 
@@ -111,6 +120,20 @@ def author_class(comment: dict, catalog: dict) -> str:
     if account_type in {"app", "bot", "addon"} or "bot" in identity:
         return "other_bot"
     return "human"
+
+
+def comment_author_identity(comment: dict) -> str:
+    """Return Jira author fields used to verify configured bot hints."""
+    author = comment.get("author") if isinstance(comment, dict) else None
+    author = author if isinstance(author, dict) else {}
+    values = [
+        comment.get("authorName"), comment.get("author_name"),
+        comment.get("authorId"), comment.get("author_id"),
+        author.get("accountId"), author.get("account_id"), author.get("displayName"),
+        author.get("display_name"), author.get("name"), author.get("key"),
+        author.get("emailAddress"),
+    ] if isinstance(comment, dict) else []
+    return " ".join(str(value) for value in values if isinstance(value, str)).casefold()
 
 
 def is_resolver_input(comment: dict, *, is_own_comment, comment_body) -> bool:
@@ -168,7 +191,7 @@ def collect_manifest_comments(
                 "author": str(author.get("displayName") or author.get("display_name") or author.get("accountId") or "unknown"),
                 "author_id": str(author.get("accountId") or author.get("account_id") or ""),
                 "author_class": author_class(comment, catalog),
-                "created": created.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "created": created.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                 "body": truncate_body(body),
                 "question_ids": sorted({value.upper() for value in QUESTION_RE.findall(body)}),
                 "jira_keys": sorted(set(JIRA_KEY_RE.findall(body))),
@@ -194,8 +217,8 @@ def collect_manifest_comments(
         "total_selected": len(selected),
         "total_skipped": len(rows) - len(selected),
         "total_cap_hit": len(rows) > caps["total"],
-        "watermark": watermark.isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "run_started": run_started.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "watermark": watermark.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "run_started": run_started.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "boundary_ids": sorted(boundary_ids, key=int),
         "selected_ids": sorted(selected_ids, key=int),
     }

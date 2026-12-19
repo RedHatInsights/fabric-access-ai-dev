@@ -31,6 +31,14 @@ def test_resolver_intake_excludes_every_coord_command_but_keeps_discussion():
     )
 
 
+def test_resolver_request_ids_support_command_and_automatic_triggers():
+    assert resolver.valid_request_id("456")
+    for trigger in ("unblock", "comments", "triage"):
+        assert resolver.valid_request_id(f"auto-{trigger}-" + "a" * 20)
+    assert not resolver.valid_request_id("auto-unblock-" + "a" * 19)
+    assert not resolver.valid_request_id("auto-unknown-" + "a" * 20)
+
+
 def test_resolver_classifies_human_triage_review_and_other_bots():
     catalog = {"agents": {
         "fullsend-triage": {"role": "triage"},
@@ -40,6 +48,12 @@ def test_resolver_classifies_human_triage_review_and_other_bots():
     assert resolver.author_class({"author": {"displayName": "Fullsend worker"}}, catalog) == "triage"
     assert resolver.author_class({"author": {"displayName": "review-bot"}}, catalog) == "review"
     assert resolver.author_class({"author": {"accountType": "app"}}, catalog) == "other_bot"
+
+
+def test_resolver_author_identity_reads_nested_jira_author_fields():
+    assert resolver.comment_author_identity({
+        "author": {"accountId": "fullsend-service", "displayName": "RH Platform Services"},
+    }) == "fullsend-service rh platform services"
 
 
 def test_resolver_keeps_latest_ten_child_comments_after_the_watermark():
@@ -150,6 +164,38 @@ def test_resolver_total_cap_prioritizes_control_comments_before_newer_children()
     assert result["ticket_stats"]["RHCLOUD-101"]["skipped"] == 1
 
 
+def test_resolver_preserves_comment_milliseconds_for_total_cap_watermark():
+    start = datetime(2026, 12, 17, 11, 0, tzinfo=timezone.utc)
+    comments = [
+        {
+            "id": "21",
+            "created": (start + timedelta(milliseconds=123)).isoformat(),
+            "body": "First update",
+            "author": {"accountId": "human"},
+        },
+        {
+            "id": "22",
+            "created": (start + timedelta(milliseconds=987)).isoformat(),
+            "body": "Later update",
+            "author": {"accountId": "human"},
+        },
+    ]
+
+    result = resolver.collect_manifest_comments(
+        [{"ticket": "RHCLOUD-123", "role": "child", "comments": comments}],
+        watermark=start,
+        boundary_ids=set(),
+        run_started=start + timedelta(seconds=1),
+        limits={"total": 1},
+        is_own_comment=lambda _comment: False,
+        comment_body=lambda comment: comment["body"],
+        catalog={"agents": {}},
+    )
+
+    assert result["comments"][0]["comment_id"] == "22"
+    assert result["comments"][0]["created"] == "2026-12-17T11:00:00.987Z"
+
+
 def test_resolver_applies_role_limits_and_ticket_all_override():
     start = datetime(2026, 12, 17, tzinfo=timezone.utc)
 
@@ -183,14 +229,14 @@ def test_resolver_applies_role_limits_and_ticket_all_override():
 
 def test_resolver_watermark_round_trips_boundary_ids():
     line = resolver.watermark_line(
-        datetime(2026, 12, 17, 11, 0, tzinfo=timezone.utc), ["17", "2", "17"],
+        datetime(2026, 12, 17, 11, 0, 0, 456000, tzinfo=timezone.utc), ["17", "2", "17"],
     )
-    assert line == "[resolve-watermark: 2026-12-17T11:00:00Z · last-ids: 2,17]"
+    assert line == "[resolve-watermark: 2026-12-17T11:00:00.456Z · last-ids: 2,17]"
     comment = {"body": f"RESOLVER: intake\n{line}"}
     boundary, ids = resolver.parse_watermark(
         [comment], is_bot_authored=lambda _item: True, comment_body=lambda item: item["body"],
     )
-    assert boundary == datetime(2026, 12, 17, 11, 0, tzinfo=timezone.utc)
+    assert boundary == datetime(2026, 12, 17, 11, 0, 0, 456000, tzinfo=timezone.utc)
     assert ids == {"2", "17"}
 
 

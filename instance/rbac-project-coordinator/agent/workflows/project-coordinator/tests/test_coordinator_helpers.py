@@ -220,6 +220,46 @@ def test_parked_ticket_is_retained_but_excluded_from_readiness():
     assert {item["key"] for item in result["ready"]} == {"RHCLOUD-103"}
 
 
+def test_parked_and_external_blocker_assessment_matches_shared_parity_fixture():
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "parked-external-blocker.json").read_text())
+    team = fixture["team_id"]
+    control = issue(
+        fixture["control_key"], parent=None, team=team,
+        labels=["dev-bot-coordinator", "repo:demo"],
+    )
+
+    def work_ticket(raw):
+        return issue(
+            raw["key"], parent=fixture["parent_key"], team=team, labels=raw["labels"],
+            links=[{
+                "type": {"name": "Blocks", "inward": "is blocked by"},
+                "inwardIssue": {"key": raw["blocker_key"]},
+            }],
+        )
+
+    parked = work_ticket(fixture["parked_ticket"])
+    active = work_ticket(fixture["active_ticket"])
+    blocker = issue(
+        fixture["external_blocker"]["key"], parent=None, team=team,
+        status=fixture["external_blocker"]["status"],
+    )
+    blocked = coordinator.evaluate(
+        control, [parked, active], {"demo"}, "implementation-bot", TEAM_FIELD,
+        placement_team_id=team, prerequisite_children=(blocker,),
+    )
+    assert blocked["parked"] == fixture["expected"]["parked"]
+    assert blocked["waiting"] == fixture["expected"]["waiting_while_blocked"]
+    assert blocked["ready"] == []
+
+    blocker["fields"]["status"] = {"name": "Done"}
+    ready = coordinator.evaluate(
+        control, [parked, active], {"demo"}, "implementation-bot", TEAM_FIELD,
+        placement_team_id=team, prerequisite_children=(blocker,),
+    )
+    assert ready["parked"] == fixture["expected"]["parked"]
+    assert [item["key"] for item in ready["ready"]] == fixture["expected"]["ready_after_blocker_completes"]
+
+
 def test_approved_parking_writes_and_verifies_label_footer_and_memory_record(jira_store, monkeypatch):
     store, _writes = jira_store
     child = store["RHCLOUD-102"]

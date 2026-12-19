@@ -107,9 +107,11 @@ from resolver import (  # noqa: E402
     REJECT_COMMAND_RE,
     WATERMARK_RE as RESOLVE_WATERMARK_RE,
     collect_manifest_comments,
+    comment_author_identity as resolver_comment_author_identity,
     comment_time as resolve_comment_time,
     issue_comments as resolve_issue_comments,
     parse_watermark as parse_resolve_watermark,
+    valid_request_id as is_resolver_request_id,
     validate_classifications as validate_resolver_classifications,
     watermark_line as resolver_watermark_line,
 )
@@ -525,8 +527,7 @@ def _resolver_manifest_from_preflight(request: dict, control: dict, config: tupl
                     has_fullsend = any(
                         isinstance(comment, dict)
                         and datetime.fromisoformat(str(comment.get("created") or "").replace("Z", "+00:00")) >= queued_time
-                        and any(hint in (str(comment.get("authorName") or "") + " " + str(comment.get("authorId") or "")).casefold()
-                                for hint in hints)
+                        and any(hint in resolver_comment_author_identity(comment) for hint in hints)
                         for comment in (source or {}).get("comments", [])
                     )
                     if not has_fullsend:
@@ -3132,7 +3133,7 @@ def resolve_publish(request: dict, config: tuple[str, str, str]) -> dict:
     if run.get("status") == "prepared":
         watermark_range = run.get("watermark_range")
         request_comment_id = str(run.get("request_comment_id") or "")
-        if isinstance(watermark_range, dict) and re.fullmatch(r"[1-9][0-9]*", request_comment_id):
+        if isinstance(watermark_range, dict) and is_resolver_request_id(request_comment_id):
             try:
                 boundary = datetime.fromisoformat(str(watermark_range.get("to") or "").replace("Z", "+00:00"))
                 boundary_ids = [
@@ -3246,7 +3247,7 @@ def resolve_publish(request: dict, config: tuple[str, str, str]) -> dict:
         "created_at": start.isoformat(timespec="seconds").replace("+00:00", "Z"),
         "watermark_range": {
             "from": str(manifest.get("watermark") or ""),
-            "to": boundary.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "to": boundary.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "boundary_comment_ids": sorted(boundary_ids, key=int),
         },
     }

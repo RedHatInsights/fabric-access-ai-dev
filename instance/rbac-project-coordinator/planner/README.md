@@ -137,8 +137,9 @@ tickets are marked `deferred`. A ticket can be unparked only after every reason
 is resolved; its dependents are recalculated from the DAG.
 
 `/coord resolve` reads the latest 50 Jira comments per issue and applies the
-configured per-ticket and run limits. It can run after new comments, a cleared
-external blocker, or a completed Fullsend batch when those settings are enabled.
+configured per-ticket and run limits. Rehor starts the same resolve workflow
+after new comments, a cleared external blocker, or a completed Fullsend batch
+when those settings are enabled; a manual command is not needed for those scans.
 Resolver context includes read-only snapshots of routed repositories, declared
 project and review documents, and open PRs for planned tickets. Actions can cite
 only paths, documents, PRs, Jira issues, and comments verified in that context.
