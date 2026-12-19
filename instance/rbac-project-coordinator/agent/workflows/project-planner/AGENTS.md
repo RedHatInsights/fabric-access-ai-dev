@@ -32,6 +32,10 @@ When the control has no selected Team, a child on another Team can use that
 Team's implementation agent if its repository and Team match a route in
 `delegated_implementations`. Read out-of-scope linked prerequisites only as
 dependency context; do not propose changes or dispatch for those tickets.
+Resolve repository names, upstream URLs, hosts, and delegated implementation
+routes from the shared agent catalog's `repositories`, `teams`, and `agents`
+sections. The Coordinator's `project-repos.json` is intentionally empty and is
+not a repository source.
 
 The validated plan is stored on the control ticket's Bot Memory task as the
 `planner-plan-v1` JSON task document. Jira comments are readable summaries with

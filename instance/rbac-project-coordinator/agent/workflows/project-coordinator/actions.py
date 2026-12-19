@@ -1097,7 +1097,7 @@ def pr_followup_label_for(repo_name: str) -> str | None:
 
 
 def github_repo(repo_config: dict) -> str:
-    """Resolve the upstream GitHub repository from project-repos.json."""
+    """Resolve a GitHub upstream from the shared agent catalog entry."""
     url = repo_config.get("upstream") or repo_config.get("url")
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?", str(url or ""))
     if not match:

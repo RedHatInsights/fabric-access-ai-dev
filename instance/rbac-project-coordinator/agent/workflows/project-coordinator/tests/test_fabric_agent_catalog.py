@@ -32,11 +32,31 @@ def git_catalog(tmp_path, monkeypatch):
     path = repo / "dev-bots" / "shared-agents.yaml"
     path.parent.mkdir()
     content = {
-        "teams": {"access": {"name": "Access", "jira_team_id": "team-1",
-                               "jira_team_field_id": "customfield_10001", "jira-project": "RHCLOUD",
-                               "jira_labels": [], "repositories": [{"name": "insights-rbac"}]}},
-        "agents": {"rbac-project-coordinator": {"teams": ["access"]},
-                   "rbac-config-review": {"teams": ["access"]}},
+        "repositories": {
+            "insights-rbac": {"upstream": "https://github.com/example/insights-rbac"},
+            "insights-chrome": {"upstream": "https://github.com/example/insights-chrome"},
+            "internal-service": {
+                "upstream": "https://gitlab.cee.redhat.com/access-management/internal-service",
+                "host": "gitlab",
+            },
+        },
+        "teams": {
+            "access": {"name": "Access", "jira_team_id": "team-1",
+                       "jira_team_field_id": "customfield_10001", "jira-project": "RHCLOUD",
+                       "jira_labels": [], "repositories": [{"name": "insights-rbac"}]},
+            "framework": {"name": "Framework", "jira_team_id": "team-2",
+                           "jira_team_field_id": "customfield_10001", "jira-project": "RHCLOUD",
+                           "jira_labels": [], "repositories": [{"name": "insights-chrome"}]},
+        },
+        "agents": {
+            "rbac-project-coordinator": {"teams": ["access"]},
+            "rbac-config-review": {"teams": ["access"]},
+            "framework-config": {
+                "role": "implementation", "teams": ["framework"],
+                "trigger": {"jira": {"labels": ["framework-impl"]}, "use_repository_label": True},
+                "repositories": [{"name": "insights-chrome", "jira": [{"labels": ["repo:insights-chrome"]}]}],
+            },
+        },
     }
     path.write_text(json.dumps(content), encoding="utf-8")
     git(repo, "add", "dev-bots/shared-agents.yaml")
@@ -67,8 +87,16 @@ def test_gitlab_catalog_is_used_by_coordinator_registry_and_review(git_catalog):
     import review_config
 
     content, fetches = git_catalog
+    import coordinator_helpers
+
     assert coordinator_helpers.bot_team_config("rbac-project-coordinator")["jira_team_id"] == "team-1"
     assert actions.bot_registry() == content
+    repositories = coordinator_helpers.load_project_repos()
+    assert repositories["insights-rbac"]["upstream"] == "https://github.com/example/insights-rbac"
+    assert repositories["internal-service"]["host"] == "gitlab"
+    assert coordinator_helpers.delegated_implementations()["insights-chrome"] == {
+        "agent": "framework-config", "team_id": "team-2", "label": "framework-impl",
+    }
     assert review_config.repository_team_config("project-kessel/insights-rbac")["jira_team_id"] == "team-1"
     assert len(fetches) == 1
     assert fetches[0][-2] == "https://example.invalid/example/project.git"

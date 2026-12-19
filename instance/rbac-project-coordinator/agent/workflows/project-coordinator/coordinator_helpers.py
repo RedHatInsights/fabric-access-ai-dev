@@ -15,7 +15,12 @@ from urllib.parse import urlsplit, urlunsplit
 
 from coordinator_updates import strip_coordinator_updates
 from jira_mcp import jira_call
-from fabric_agent_catalog import CatalogError, load_catalog
+from fabric_agent_catalog import CatalogError, gitlab_location, load_catalog
+
+DEFAULT_IMPLEMENTATION_AGENT = "rbac-config"
+REPOSITORY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
+REPOSITORY_PATH_RE = re.compile(r"/(?:[A-Za-z0-9_][\w.-]*/)+[A-Za-z0-9_][\w.-]*\Z")
+CATALOG_LABEL_RE = re.compile(r"[A-Za-z0-9:_-]+\Z")
 
 
 def load_bot_catalog() -> dict:
@@ -27,14 +32,110 @@ def load_bot_catalog() -> dict:
 
 
 def load_project_repos() -> dict:
-    """Load the coordinator's configured repository allowlist."""
-    path = Path(__file__).resolve().parents[2] / "project-repos.json"
-    try:
-        repositories = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError(f"Repository allowlist is unavailable or invalid: {path}") from error
-    if not isinstance(repositories, dict):
-        raise ValueError(f"Repository allowlist must be a mapping: {path}")
+    """Build the repo map and delegated routes from the shared agent catalog."""
+    catalog = load_bot_catalog()
+    definitions = catalog.get("repositories")
+    if not isinstance(definitions, dict) or not definitions:
+        raise ValueError("Shared agent catalog must define its repository URLs")
+
+    configured_catalog = os.environ.get("AGENTS_CONFIG_PATH", "").strip()
+    catalog_host = ""
+    if "://" in configured_catalog:
+        try:
+            catalog_host = urlsplit(gitlab_location(configured_catalog)[0]).hostname or ""
+        except CatalogError as error:
+            raise ValueError("Shared agent catalog URL is invalid") from error
+
+    repositories: dict[str, dict] = {}
+    for name, raw_entry in definitions.items():
+        entry = raw_entry if isinstance(raw_entry, dict) else {}
+        upstream = entry.get("upstream")
+        try:
+            url = urlsplit(upstream) if isinstance(upstream, str) else None
+            hostname = url.hostname if url else None
+        except ValueError:
+            url, hostname = None, None
+        gitlab = bool(
+            url
+            and (entry.get("host") == "gitlab" or hostname in {"gitlab.com", catalog_host})
+        )
+        if (
+            not isinstance(name, str)
+            or not REPOSITORY_NAME_RE.fullmatch(name)
+            or not url
+            or url.scheme != "https"
+            or not hostname
+            or url.netloc != hostname
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or not REPOSITORY_PATH_RE.fullmatch(url.path)
+            or (not gitlab and hostname != "github.com")
+        ):
+            raise ValueError("Shared agent catalog contains an invalid repository name or upstream")
+        repositories[name] = {
+            "url": upstream,
+            "upstream": upstream,
+            "host": "gitlab" if gitlab else "github",
+        }
+
+    teams = catalog.get("teams") if isinstance(catalog.get("teams"), dict) else {}
+    candidates: dict[str, list[dict]] = {}
+    agents = catalog.get("agents") if isinstance(catalog.get("agents"), dict) else {}
+    for agent_name, raw_agent in agents.items():
+        agent = raw_agent if isinstance(raw_agent, dict) else {}
+        if agent_name == DEFAULT_IMPLEMENTATION_AGENT or agent.get("role") != "implementation":
+            continue
+        trigger = agent.get("trigger") if isinstance(agent.get("trigger"), dict) else {}
+        jira = trigger.get("jira") if isinstance(trigger.get("jira"), dict) else None
+        labels = jira.get("labels") if isinstance(jira, dict) else None
+        if (
+            trigger.get("use_repository_label") is not True
+            or not isinstance(jira, dict)
+            or "comment" in jira
+            or not isinstance(labels, list)
+            or len(labels) != 1
+            or not isinstance(labels[0], str)
+            or not CATALOG_LABEL_RE.fullmatch(labels[0])
+        ):
+            continue
+        agent_repositories = agent.get("repositories")
+        for team_ref in (agent.get("teams") if isinstance(agent.get("teams"), list) else []):
+            team = teams.get(team_ref) if isinstance(team_ref, str) else None
+            if not isinstance(team, dict):
+                continue
+            team_id = team.get("jira_team_id")
+            if not isinstance(team_id, str) or not CATALOG_LABEL_RE.fullmatch(team_id):
+                continue
+            team_repositories = {
+                item.get("name") for item in team.get("repositories", [])
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            }
+            for item in (agent_repositories if isinstance(agent_repositories, list) else []):
+                repository = item.get("name") if isinstance(item, dict) else None
+                repo_jira = item.get("jira") if isinstance(item, dict) else None
+                if (
+                    not isinstance(repository, str)
+                    or repository not in repositories
+                    or repository not in team_repositories
+                    or not isinstance(repo_jira, list)
+                    or not any(
+                        isinstance(config, dict)
+                        and isinstance(config.get("labels"), list)
+                        and f"repo:{repository}" in config["labels"]
+                        for config in repo_jira
+                    )
+                ):
+                    continue
+                route = {"agent": agent_name, "team_id": team_id, "label": labels[0]}
+                routes = candidates.setdefault(repository, [])
+                if route not in routes:
+                    routes.append(route)
+
+    for repository, routes in candidates.items():
+        if len(routes) == 1:
+            repositories[repository]["delegated_implementation"] = routes[0]
     return repositories
 
 
@@ -325,7 +426,7 @@ def is_plan_repo_label(label: str) -> bool:
 
 
 def delegated_implementations() -> dict[str, dict]:
-    """Read the repositories explicitly delegated to another team's agent."""
+    """Read repository delegations derived from the shared agent catalog."""
     routes = {}
     for repository, entry in load_project_repos().items():
         route = entry.get("delegated_implementation") if isinstance(entry, dict) else None

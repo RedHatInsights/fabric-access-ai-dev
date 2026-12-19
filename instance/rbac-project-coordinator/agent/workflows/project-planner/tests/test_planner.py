@@ -1209,7 +1209,7 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
 
     builder = importlib.import_module("build_planner_context")
     monkeypatch.setattr(builder, "read_project_docs", lambda *_args: ([], []))
-    monkeypatch.setattr(builder, "review_sources", lambda *_args: ([], [], []))
+    monkeypatch.setattr(builder, "review_sources", lambda *_args, **_kwargs: ([], [], []))
     request = planner.current_request(control, "602", parent)
     built = builder.build_context(request, tmp_path, load_jira_document=lambda _key: {})
     manifest = planner.planner_validation_manifest(json.loads(Path(built["manifest"]).read_text()))

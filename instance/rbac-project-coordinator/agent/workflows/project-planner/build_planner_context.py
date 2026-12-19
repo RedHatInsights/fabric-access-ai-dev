@@ -318,9 +318,12 @@ def review_sources(
         return [], [], []
     try:
         config = load_config(REVIEW_AGENT / "review-context.yaml")["repositories"]
-        allowlist = project_repos if project_repos is not None else json.loads(
-            (REVIEW_AGENT / "project-repos.json").read_text(),
-        )
+        if project_repos is None:
+            from coordinator_helpers import load_project_repos
+
+            allowlist = load_project_repos()
+        else:
+            allowlist = project_repos
     except SAFE_ERRORS as exc:
         return [], [], [f"Could not load review context configuration: {exc}."]
 
@@ -331,7 +334,7 @@ def review_sources(
         key = label.removeprefix("repo:")
         entry = allowlist.get(key)
         if not entry or not entry.get("upstream"):
-            warnings.append(f"Repository label `{label}` is absent from the review repository allowlist.")
+            warnings.append(f"Repository label `{label}` is absent from the shared agent catalog.")
             continue
         profile = config.get(key, {})
         entries = [
@@ -403,12 +406,11 @@ def build_context(
     directory = Path(tempfile.mkdtemp(prefix=request["control_key"] + "-", dir=root)).resolve()
     project_docs, project_warnings = read_project_docs(request, directory, load_jira_document)
     repo_labels = repository_label_hints(request)
-    if request.get("placement_required"):
-        from coordinator_helpers import load_project_repos
+    from coordinator_helpers import load_project_repos
 
-        repos, review_docs, repo_warnings = review_sources(repo_labels, directory, project_repos=load_project_repos())
-    else:
-        repos, review_docs, repo_warnings = review_sources(repo_labels, directory)
+    repos, review_docs, repo_warnings = review_sources(
+        repo_labels, directory, project_repos=load_project_repos(),
+    )
     warnings = [*request["warnings"], *project_warnings, *repo_warnings]
     parent = request.get("parent") or {}
     tickets = request.get("implementation_tickets") or []

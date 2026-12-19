@@ -820,7 +820,7 @@ def current_request(
         ticket_snapshot_hash = ticket_plan_digest(ticket_snapshot)
     if previous_review and previous_review.get("ticket_snapshot_hash") != ticket_snapshot_hash:
         previous_review = None
-    repo_catalog = json.loads((REVIEW_AGENT / "project-repos.json").read_text(encoding="utf-8"))
+    repo_catalog = load_project_repos()
     context = yaml.safe_load((REVIEW_AGENT / "review-context.yaml").read_text(encoding="utf-8"))
     profiles = context.get("repositories") if isinstance(context, dict) else None
     if not isinstance(profiles, dict):
@@ -1119,7 +1119,7 @@ def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
         stage_repository_review(manifest, record)
         return {"status": "needs_input" if unresolved else "ready", "unresolved": unresolved, "comment_id": record["comment_id"]}
     body = f"PLANNER: Planner update - Repository mapping for {request['parent']['key']}\n\n"
-    body += render_review({"tickets": effective["tickets"]})
+    body += render_review({"tickets": effective["tickets"]}, manifest)
     team_suggestions = render_team_suggestions(manifest)
     if team_suggestions:
         body += "\n\n" + team_suggestions
