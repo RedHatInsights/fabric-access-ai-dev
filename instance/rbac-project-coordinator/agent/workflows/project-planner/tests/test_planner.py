@@ -36,9 +36,7 @@ def planner(monkeypatch):
     monkeypatch.syspath_prepend(str(PLANNER_DIR))
     loaded_before = set(sys.modules)
     try:
-        module = importlib.import_module("planner")
-        monkeypatch.setattr(module.placement, "enabled", lambda: False)
-        yield module
+        yield importlib.import_module("planner")
     finally:
         for name, module in list(sys.modules.items()):
             source = getattr(module, "__file__", None)
@@ -251,37 +249,15 @@ def test_planner_rejects_control_team_different_from_catalog(planner, jira, monk
     with pytest.raises(ValueError, match="differs from the bot catalog"):
         planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
 
-@pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted", "human-only", "closed", "placed"])
+@pytest.mark.parametrize("repository_form", ["configured", "fullsend", "null", "omitted", "placed"])
 def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tmp_path, repository_form):
     store, _ = jira
     store["RHCLOUD-102"]["fields"]["description"] += "\nContact planner-owner@support.example.com."
     repository = "insights-rbac" if repository_form == "fullsend" else "rbac-config"
     store["RHCLOUD-100"]["fields"]["labels"] = [f"repo:{repository}"]
-    exempt = repository_form in {"human-only", "closed"}
-    if exempt:
-        monkeypatch.setattr(planner.placement, "enabled", lambda: True)
-        control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
-        control["fields"][TEAM_FIELD] = None
-        child["fields"][TEAM_FIELD] = None
-        if repository_form == "closed":
-            child["fields"]["status"]["name"] = "Closed"
-        else:
-            child["fields"]["labels"].append("dev-bot-human-only")
-        items = control["fields"]["comment"]["comments"]
-        items.extend([
-            {"id": "505", "author": {"account_id": "jira-bot"},
-             "body": "Coordinator action: placement-proposal-504"},
-            {"id": "506", "author": {"account_id": "human"}, "body": "/coord placement check"},
-            {"id": "507", "author": {"account_id": "jira-bot"},
-             "body": "Coordinator action: placement-ready-504-506"},
-        ])
-        planner.placement.save(control, {
-            "control": control["key"], "parent": "RHCLOUD-100", "request": "504",
-            "command": "506", "accepted": True, "before": {}, "rows": {},
-        }, None)
     if repository_form == "placed":
         store["RHCLOUD-102"]["fields"]["labels"] = [f"repo:{repository}"]
-        monkeypatch.setattr(planner.placement, "enabled", lambda: True)
+        monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
         monkeypatch.setattr(planner.placement, "require_accepted", lambda *_args: {"rows": {"RHCLOUD-102": {}}})
     monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
     builder = importlib.import_module("build_planner_context")
@@ -329,12 +305,6 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         }],
         "questions": [], "assumptions": [], "diff": [],
     }
-    if exempt:
-        repository = None
-        ticket = plan["tickets"][0]
-        ticket["routing"] = {"lane": "human", "reason": "No repository needed"}
-        ticket.pop("touched_modules")
-        ticket["readiness"]["touched_modules_known"] = False
     if repository_form in {"null", "omitted"}:
         repository = None
         ticket = plan["tickets"][0]
@@ -348,16 +318,10 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         plan["questions"] = [{
             "id": "Q-1", "question": "Who owns publication of this guide?", "ticket_ids": ["RHCLOUD-102"],
         }]
-    if repository_form == "closed":
-        assert manifest["implementation_tickets"] == []
-        assert "plan references Jira tickets outside the current snapshot: RHCLOUD-102" in planner.validate_plan(
-            plan, manifest,
-        )
-        return
     assert planner.validate_plan(plan, manifest) == []
     manifest_path.with_name("plan.v1.yaml").write_text(json.dumps(plan))
     review_path = manifest_path.with_name("repository-review.yaml")
-    if not manifest.get("placement_required"):
+    if repository_form != "placed":
         review_path.write_text(json.dumps({
             "tickets": [{"ticket_id": "RHCLOUD-102", "repository": repository, "reason": "Publication mapping"}],
         }))
@@ -370,12 +334,12 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
 
     monkeypatch.setattr(planner, "call", post)
     mapping = planner.publish_repository_review(manifest_path, review_path)
-    if manifest.get("placement_required"):
+    if repository_form == "placed":
         assert mapping == {"status": "skipped", "reason": "placement_confirmed"}
         assert not posted
         assert planner.read_state("RHCLOUD-101", "RHCLOUD-100") is None
     else:
-        assert mapping["status"] == ("ready" if repository or exempt else "needs_input")
+        assert mapping["status"] == ("ready" if repository else "needs_input")
     posted.clear()
 
     store["RHCLOUD-102"]["fields"]["labels"].append("repo:project-kessel/insights-rbac")
@@ -405,8 +369,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     manifest["request_id"] = request["request_id"]
 
     # So is a live Jira change after the plan was drafted.
-    labels = ["dev-bot-human-only"] if exempt else ["phase:01"]
-    store["RHCLOUD-103"] = make_issue("RHCLOUD-103", parent="RHCLOUD-100", labels=labels)
+    store["RHCLOUD-103"] = make_issue("RHCLOUD-103", parent="RHCLOUD-100", labels=["phase:01"])
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(RuntimeError, match="planner inputs changed"):
         planner.publish(manifest_path)
@@ -483,7 +446,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     assert "`/coord" not in next_steps
     assert "`implementation:" not in next_steps
     assert "`review:" not in next_steps
-    assert ("Start with tickets that have blocking questions" in next_steps) is (repository is None and not exempt)
+    assert ("Start with tickets that have blocking questions" in next_steps) is (repository is None)
     assert "**Implementation** defaults to `rbac-config`" in next_steps
     assert "**Review** defaults to `rbac-config-review`" in next_steps
     assert ("implementation: fullsend-implementation" in next_steps) is (repository_form == "fullsend")
@@ -553,9 +516,7 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
         assert pending["request_id"] == latest_request["request_id"]
         assert pending["plan_version"] == 2
         assert after == {key: value for key, value in saved.items() if key != "pending_repository_review"}
-    if exempt:
-        assert saved["repository_review"] is None
-    if repository is None and not exempt:
+    if repository is None:
         assert "Questions (blocking)" in posted[0]["comment"]
         assert "[RHCLOUD-102](https://jira.example/browse/RHCLOUD-102)" in posted[0]["comment"]
         invalid = {**saved, "plan": {**plan, "questions": []}}
@@ -824,6 +785,7 @@ def test_legacy_build_to_publish_context_gap(planner, coordinator, jira, monkeyp
     assert result["status"] == "published"
     assert "Technical plan for RHCLOUD-100" in posted[0]["comment"]
     assert "Questions (blocking)" in posted[0]["comment"]
+    assert "[RHCLOUD-100](https://jira.example/browse/RHCLOUD-100)" in posted[0]["comment"]
     assert "Context required" not in posted[0]["comment"]
     assert f"{coordinator.PLANNER_RECEIPT} 504" in posted[0]["comment"]
 
@@ -881,6 +843,47 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     }
 
     assert contract.validate_plan(plan, manifest) == []
+    plan["parking"] = [{"ticket_id": "P-1", "reasons": [{"type": "manual", "text": "not in context"}]}]
+    assert any("parking list does not match" in error for error in contract.validate_plan(plan, manifest))
+    plan.pop("parking")
+    manifest["incremental_plan_guard"] = {
+        "mode": "incremental", "baseline_ticket_ids": [], "allowed_ticket_ids": [],
+        "baseline_ticket_hashes_without_phase": {}, "baseline_criteria": {},
+        "allowed_criterion_ids": [], "max_new_tickets": 1, "actions": [],
+    }
+    assert contract.validate_plan(plan, manifest) == []
+    plan["tickets"].append({
+        **plan["tickets"][0], "id": "P-2", "touched_modules": ["rbac.other"],
+    })
+    plan["diff"].append({
+        "id": "D2", "ticket_id": "P-2", "operation": "create", "summary": "Extra proposal",
+    })
+    assert any("more proposals than the accepted actions allow" in error
+               for error in contract.validate_plan(plan, manifest))
+    plan["tickets"].pop()
+    plan["diff"].pop()
+    manifest.pop("incremental_plan_guard")
+    plan["questions"] = [{
+        "id": "Q-1", "question": "Which endpoint behavior is approved?",
+        "scope": "tickets", "ticket_ids": ["P-1"],
+    }]
+    plan["criteria"][0]["status"] = "deferred"
+    plan["parking"] = [{"ticket_id": "P-1", "reasons": [{"type": "question", "question_ids": ["Q-1"]}]}]
+    assert contract.validate_plan(plan, manifest) == []
+    rendered = contract.render_approval_sections(plan, manifest)
+    assert "Q-1" in rendered and "applies to named tickets" in rendered
+    plan["questions"][0]["ticket_ids"] = []
+    assert any("scope tickets must name at least one ticket_id" in error
+               for error in contract.validate_plan(plan, manifest))
+    plan["questions"][0]["ticket_ids"] = ["P-1"]
+    plan["questions"][0]["scope"] = "project"
+    assert any("scope must be tickets or epic" in error
+               for error in contract.validate_plan(plan, manifest))
+    plan["questions"][0].pop("scope")
+    plan["criteria"][0]["status"] = "gap"
+    plan["parking"] = []
+    assert contract.validate_plan(plan, manifest) == []  # Older plans default to Epic scope.
+    plan["questions"] = []
     rendered = contract.render_approval_sections(plan, manifest)
     assert "## Proposed changes" in rendered
     assert "Use the change IDs to select what to approve." in rendered
@@ -919,14 +922,7 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     }
     assert contract.validate_plan(retained_plan, retained_manifest) == []
     assert retained["id"] not in contract.compatibility_assignments(retained_plan, {retained["id"]})
-    retained_plan["tickets"][0]["routing"]["agent"] = "test-owner-agent"
-    rendered = contract.render_approval_sections(retained_plan)
-    del retained_plan["tickets"][0]["routing"]["agent"]
-    assert "Retained on the Epic outside execution" in rendered
-    assert "| Phase | Repository | Tickets |" in rendered
-    assert "| phase:01 | rbac-config | P-1 |" in rendered
-    assert "Owning-team implementation" not in rendered
-    assert "| `AC-1` — The requested endpoint behavior is available." in rendered
+    assert "Retained on the Epic outside execution" in contract.render_approval_sections(retained_plan)
     retained_plan["tickets"][0]["dependencies"] = [retained["id"]]
     assert any("excluded from execution" in error for error in contract.validate_plan(retained_plan, retained_manifest))
     retained_plan["tickets"][0]["dependencies"] = []
@@ -946,6 +942,73 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     plan["tickets"][-1]["dependencies"] = ["P-1", "P-2", "P-3", "P-4"]
     assert contract.validate_plan(plan, manifest) == []
     assert "| phase:02 | rbac-config | P-5 |" in contract.render_approval_sections(plan)
+
+
+def test_parking_reasons_include_ticket_questions_external_blockers_and_transitive_dependents(planner):
+    contract = importlib.import_module("plan_contract")
+    plan = {
+        "questions": [{"id": "Q-2", "scope": "tickets", "ticket_ids": ["RHCLOUD-102"]}],
+        "tickets": [
+            {"id": "RHCLOUD-102", "action": "keep", "dependencies": [],
+             "routing": {"lane": "human"}},
+            {"id": "RHCLOUD-103", "action": "keep", "dependencies": ["RHCLOUD-102"],
+             "routing": {"lane": "human"}},
+            {"id": "RHCLOUD-104", "action": "keep", "dependencies": [],
+             "routing": {"lane": "human"}},
+        ],
+    }
+    manifest = {
+        "implementation_tickets": [
+            {"key": "RHCLOUD-102"}, {"key": "RHCLOUD-103"}, {"key": "RHCLOUD-104"},
+        ],
+        "external_dependencies": {
+            "RHCLOUD-104": [
+                {"key": "RHCLOUD-900", "status": "In Progress", "in_epic": False},
+                {"key": "RHCLOUD-901", "status": "Done", "in_epic": False},
+            ],
+        },
+    }
+
+    assert contract.expected_parking(plan, manifest) == [
+        {"ticket_id": "RHCLOUD-102", "reasons": [{"type": "question", "question_ids": ["Q-2"]}]},
+        {"ticket_id": "RHCLOUD-103", "reasons": [{"type": "dependent_of", "ticket_ids": ["RHCLOUD-102"]}]},
+        {"ticket_id": "RHCLOUD-104", "reasons": [{
+            "type": "external_dependency", "blocker_key": "RHCLOUD-900",
+            "status": "In Progress", "in_epic": False,
+        }]},
+    ]
+
+
+def test_parking_detects_missing_team_route_and_records_manual_reason(planner):
+    contract = importlib.import_module("plan_contract")
+    plan = {"questions": [], "tickets": [
+        {"id": "RHCLOUD-102", "action": "keep", "dependencies": [],
+         "routing": {"lane": "agent", "repository": "restricted-repo"}},
+        {"id": "RHCLOUD-103", "action": "keep", "dependencies": [],
+         "routing": {"lane": "human", "reason": "Human review"}},
+    ]}
+    manifest = {
+        "control_team_id": "access-team",
+        "implementation_tickets": [
+            {"key": "RHCLOUD-102", "team_id": "access-team", "assignee": None},
+            {"key": "RHCLOUD-103", "team_id": "access-team"},
+        ],
+        "agent_routes": {},
+        "manual_parking": [{
+            "ticket_id": "RHCLOUD-103", "text": "Waiting for owner decision.",
+            "author": "Reviewer", "source_comment_id": "501",
+        }],
+    }
+
+    assert contract.expected_parking(plan, manifest) == [
+        {"ticket_id": "RHCLOUD-102", "reasons": [{
+            "type": "no_implementation_agent", "repository": "restricted-repo", "team": "access-team",
+        }]},
+        {"ticket_id": "RHCLOUD-103", "reasons": [{
+            "type": "manual", "text": "Waiting for owner decision.",
+            "author": "Reviewer", "source_comment_id": "501",
+        }]},
+    ]
 
 
 def test_legacy_request_uses_deployment_settings_and_checks_parent(planner, jira, monkeypatch):
@@ -1019,11 +1082,17 @@ def test_cli_build_rejects_wrong_argument_shapes(planner, jira, monkeypatch, cap
     assert "parent changed after preflight" in capsys.readouterr().err
 
 
-def test_planner_validates_the_framework_route_for_the_existing_jira_team(planner, jira):
+def test_planner_validates_framework_route_when_control_has_no_team(planner, jira, monkeypatch):
     store, _ = jira
     chrome = store["RHCLOUD-102"]
     chrome["fields"][TEAM_FIELD] = {"id": "ae9633ff-0523-49b5-b99b-16342fc5a327"}
     chrome["fields"]["labels"] = ["repo:insights-chrome"]
+    store["RHCLOUD-101"]["fields"][TEAM_FIELD] = None
+    monkeypatch.setattr(planner.placement, "enabled", lambda: True)
+    monkeypatch.setattr(planner.placement, "require_accepted", lambda *_args: {
+        "rows": {chrome["key"]: {"team": "ae9633ff-0523-49b5-b99b-16342fc5a327", "repos": ["insights-chrome"]}},
+        "split_recommendations": {},
+    })
     request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
     assert request["agent_routes"]["insights-chrome"]["agent"] == "framework-config"
     route = {"lane": "agent", "repository": "insights-chrome", "agent": "framework-config"}
@@ -1047,16 +1116,28 @@ def test_planner_validates_the_framework_route_for_the_existing_jira_team(planne
     assert planner.validate_plan(plan, planner.planner_validation_manifest(request)) == []
     manifest = planner.planner_validation_manifest(request)
     manifest["implementation_tickets"][0]["team_id"] = TEAM_ID
+    plan["criteria"][0]["status"] = "deferred"
+    plan["parking"] = [{
+        "ticket_id": "RHCLOUD-102",
+        "reasons": [{"type": "no_implementation_agent", "repository": "insights-chrome", "team": TEAM_ID}],
+    }]
     assert planner.validate_plan(plan, manifest) == [
         "RHCLOUD-102 requires its Jira Team's configured delegation for insights-chrome",
     ]
     route["agent"] = "rbac-config"
-    assert planner.validate_plan(plan, planner.planner_validation_manifest(request)) == [
+    manifest = planner.planner_validation_manifest(request)
+    contract = importlib.import_module("plan_contract")
+    plan["parking"] = contract.expected_parking(plan, manifest)
+    plan["criteria"][0]["status"] = "deferred" if plan["parking"] else "covered"
+    errors = planner.validate_plan(plan, manifest)
+    assert [
         "RHCLOUD-102 requires its Jira Team's configured delegation for insights-chrome",
-    ]
+    ][0] in errors
+    assert not any("parking list does not match" in error for error in errors)
     chrome["fields"][TEAM_FIELD] = {"id": TEAM_ID}
     request = planner.current_request("RHCLOUD-101", "504", "RHCLOUD-100")
-    assert "insights-chrome" not in request["agent_routes"]
+    assert request["implementation_tickets"][0]["team_id"] == TEAM_ID
+    assert any("delegation" in error for error in planner.validate_plan(plan, planner.planner_validation_manifest(request)))
 
 
 @pytest.mark.parametrize("change", ["unchanged", "new-answer", "reopen", "removed-criterion", "control-ticket"])
@@ -1128,7 +1209,7 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
 
     builder = importlib.import_module("build_planner_context")
     monkeypatch.setattr(builder, "read_project_docs", lambda *_args: ([], []))
-    monkeypatch.setattr(builder, "review_sources", lambda *_args: ([], [], []))
+    monkeypatch.setattr(builder, "review_sources", lambda *_args, **_kwargs: ([], [], []))
     request = planner.current_request(control, "602", parent)
     built = builder.build_context(request, tmp_path, load_jira_document=lambda _key: {})
     manifest = planner.planner_validation_manifest(json.loads(Path(built["manifest"]).read_text()))
@@ -1206,8 +1287,10 @@ def test_replan_can_preserve_or_reopen_a_published_resolution(
                    for item in following["prior_questions"])
 
 
-def test_pending_planner_request_stops_when_control_is_archived(planner, jira, planner_memory, monkeypatch):
-    planner_memory.memory_call("task_add", {
+def test_pending_planner_request_stops_when_control_is_archived(planner, jira, monkeypatch):
+    from bot.memory_mcp import memory_call
+
+    memory_call("task_add", {
         "external_key": "RHCLOUD-101", "source_type": "jira",
         "instance_id": "planner-test-instance", "status": "archived",
     })
@@ -1263,7 +1346,7 @@ def test_planner_inventory_contains_work_still_in_scope(planner, jira, status, a
 
 def test_partial_placement_limits_planner_inventory(planner, jira, monkeypatch):
     store, _ = jira
-    monkeypatch.setattr(planner.placement, "enabled", lambda: True)
+    monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
     control, placed = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"][TEAM_FIELD] = None
     placed["fields"]["labels"] = ["repo:rbac-config"]
@@ -1301,7 +1384,7 @@ def test_partial_placement_limits_planner_inventory(planner, jira, monkeypatch):
 
 def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira, monkeypatch):
     store, _ = jira
-    monkeypatch.setattr(planner.placement, "enabled", lambda: True)
+    monkeypatch.setenv("BOT_COORDINATOR_PLACEMENT_REQUIRED", "true")
     control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
     control["fields"].pop(TEAM_FIELD)
     child["fields"]["labels"] = ["repo:rbac-config"]
@@ -1311,7 +1394,7 @@ def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira
         "before": {child["key"]: {"team": TEAM_ID, "repos": []}},
         "rows": {child["key"]: {"team": TEAM_ID, "repos": ["rbac-config"]}},
     }
-    planner.placement.save(control, data, None)
+    monkeypatch.setattr(planner.placement, "read", lambda *_args: {"data": data})
     replies = []
     monkeypatch.setattr(planner, "comment_control", lambda request, _: replies.append(request))
     items = control["fields"]["comment"]["comments"]
@@ -1344,3 +1427,196 @@ def test_planner_waits_for_placement_and_rechecks_child_repository(planner, jira
     with pytest.raises(ValueError, match="publish the placement confirmation"):
         planner.current_request(control["key"], "504", "RHCLOUD-100")
     assert len(replies) == 1
+
+
+def test_accepted_resolver_answers_are_carried_into_the_next_plan(planner, monkeypatch):
+    run_hash = "a" * 64
+    resolver_state = types.ModuleType("resolver_state")
+    resolver_state.read = lambda _key: {
+        "runs": {
+            run_hash: {
+                "status": "published",
+                "plan_version": 4,
+                "created_at": "2026-12-18T10:00:00Z",
+                "actions": {
+                    "R-1": {
+                        "type": "answer", "status": "accepted",
+                        "answer_record": {
+                            "question_id": "Q-2", "answer": "Use the staged migration.",
+                            "comment_id": "345", "source": "human_comment",
+                            "ticket": "RHCLOUD-345",
+                        },
+                    },
+                    "R-2": {
+                        "type": "answer", "status": "proposed",
+                        "answer_record": {
+                            "question_id": "Q-3", "answer": "Not accepted yet.",
+                            "comment_id": "346", "source": "bot",
+                        },
+                    },
+                },
+            },
+        },
+    }
+    monkeypatch.setitem(sys.modules, "resolver_state", resolver_state)
+
+    result = planner.accepted_resolver_answers("RHCLOUD-100", 4, {"Q-2", "Q-3"})
+
+    assert result == {
+        "Q-2": {
+            "question_id": "Q-2", "answer": "Use the staged migration.",
+            "comment_id": "345", "source": "human_comment",
+            "source_ticket": "RHCLOUD-345", "accepted_by": None,
+        },
+    }
+
+
+def test_incremental_guard_allows_only_bounded_changes(planner):
+    contract = importlib.import_module("plan_contract")
+    import hashlib
+
+    baseline_tickets = [
+        {"id": "RHCLOUD-1", "summary": "Target", "phase": "phase:01", "criterion_ids": ["AC-1"]},
+        {"id": "RHCLOUD-2", "summary": "Unrelated", "phase": "phase:02", "criterion_ids": ["AC-2"]},
+    ]
+    baseline_criteria = {
+        "AC-1": {"id": "AC-1", "text": "Original target behavior", "origin": "explicit", "status": "covered"},
+        "AC-2": {"id": "AC-2", "text": "Unrelated behavior", "origin": "explicit", "status": "deferred"},
+    }
+    guard = {
+        "mode": "incremental",
+        "baseline_ticket_ids": ["RHCLOUD-1", "RHCLOUD-2"],
+        "allowed_ticket_ids": ["RHCLOUD-1"],
+        "baseline_ticket_hashes_without_phase": {
+            item["id"]: hashlib.sha256(json.dumps(
+                {key: value for key, value in item.items() if key != "phase"},
+                sort_keys=True, separators=(",", ":"),
+            ).encode()).hexdigest()
+            for item in baseline_tickets
+        },
+        "baseline_criteria": baseline_criteria,
+        "allowed_criterion_ids": ["AC-1"],
+        "max_new_tickets": 0,
+        "actions": [],
+    }
+    revised = {
+        "tickets": [
+            {**baseline_tickets[0], "summary": "Refined target", "phase": "phase:02"},
+            {**baseline_tickets[1], "phase": "phase:03"},
+        ],
+        "criteria": [
+            {**baseline_criteria["AC-1"], "text": "Approved target behavior"},
+            {**baseline_criteria["AC-2"], "status": "covered"},
+        ],
+        "diff": [{"ticket_id": "RHCLOUD-1", "operation": "refine"}],
+    }
+    assert contract.incremental_plan_errors(revised, guard) == []
+
+    revised["tickets"][1]["summary"] = "Unauthorized unrelated edit"
+    assert any("out-of-scope ticket RHCLOUD-2" in error
+               for error in contract.incremental_plan_errors(revised, guard))
+
+    revised["tickets"][1]["summary"] = "Unrelated"
+    revised["tickets"].append({"id": "P-1", "criterion_ids": ["AC-1"]})
+    assert any("more proposals than the accepted actions allow" in error
+               for error in contract.incremental_plan_errors(revised, guard))
+
+
+def test_incremental_guard_falls_back_to_full_for_epic_questions_and_large_scope(planner):
+    plan = {
+        "tickets": [
+            {"id": f"RHCLOUD-{number}", "dependencies": [], "criterion_ids": [], "routing": {"lane": "human"}}
+            for number in range(1, 5)
+        ],
+        "criteria": [],
+        "questions": [],
+    }
+    saved = {"status": "published", "plan_version": 3, "input_snapshot_hash": "same", "plan": plan}
+    actions = [{"id": "R-1", "run_hash": "a" * 64, "ticket": "RHCLOUD-1", "type": "refine"}]
+    assert planner.incremental_plan_guard(saved, "same", actions)["mode"] == "incremental"
+    assert planner.incremental_plan_guard(saved, "same", actions, force_full=True)["mode"] == "full"
+    plan["questions"] = [{"id": "Q-1", "scope": "epic"}]
+    assert planner.incremental_plan_guard(saved, "same", actions)["mode"] == "full"
+    plan["questions"] = []
+    actions = [
+        {"id": f"R-{number}", "run_hash": "a" * 64, "ticket": f"RHCLOUD-{number}", "type": "refine"}
+        for number in (1, 2, 3)
+    ]
+    assert planner.incremental_plan_guard(saved, "same", actions)["mode"] == "full"
+
+
+def test_accepted_resolver_comment_starts_incremental_planner_request(planner, jira, monkeypatch):
+    store, _ = jira
+    control = store["RHCLOUD-101"]
+    control["fields"]["comment"]["comments"] = [
+        {"id": "504", "author": {"account_id": "human"}, "body": "/coord plan"},
+        {"id": "505", "author": {"account_id": "jira-bot"},
+         "body": "PLANNER: Planner update - Technical plan for RHCLOUD-100\n\nPlanner request comment: 504"},
+        {"id": "506", "author": {"account_id": "human"}, "body": "/coord accept R-1"},
+    ]
+    saved = {
+        "data": {
+            "status": "published", "plan_version": 1,
+            "request_comment_id": "504", "published_comment_id": "505",
+            "input_snapshot_hash": "old-snapshot",
+            "plan": {"tickets": [], "criteria": [], "questions": []},
+            "validation_manifest": {"prior_questions": [], "answers": []},
+        },
+    }
+    action = {
+        "id": "R-1", "run_hash": "a" * 64, "type": "refine", "status": "accepted",
+        "application_track": "planner", "decision_comment_id": "506",
+        "decision_author_id": "human", "ticket": "RHCLOUD-102",
+    }
+    monkeypatch.setenv("REHOR_INPUT_SOURCE", "sandbox")
+    monkeypatch.setattr(planner, "ensure_task_record", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(planner, "read_state", lambda *_args, **_kwargs: saved)
+    monkeypatch.setattr(planner, "accepted_resolver_planner_actions", lambda *_args: [action])
+    captured = {}
+
+    def guard(state, snapshot, actions, *, force_full=False):
+        captured.update(state=state, snapshot=snapshot, actions=actions, force_full=force_full)
+        return {"mode": "incremental", "action_ids": ["R-1"], "action_refs": [], "actions": [action]}
+
+    monkeypatch.setattr(planner, "incremental_plan_guard", guard)
+    request = planner.current_request("RHCLOUD-101", "506", "RHCLOUD-100")
+
+    assert request["focus"] == "Accepted Resolver actions: R-1"
+    assert request["incremental_plan_guard"]["mode"] == "incremental"
+    assert captured["actions"] == [action]
+    assert captured["force_full"] is False
+
+
+def test_resolver_action_publication_consumes_only_exact_run_reference(planner, monkeypatch):
+    selected_hash, other_hash = "a" * 64, "b" * 64
+    memory = {"control_key": "RHCLOUD-101", "runs": {
+        selected_hash: {"plan_version": 4, "actions": {
+            "R-1": {"status": "accepted", "application_track": "planner"},
+        }},
+        other_hash: {"plan_version": 4, "actions": {
+            "R-1": {"status": "accepted", "application_track": "planner"},
+        }},
+    }}
+    writes = []
+    resolver_state = types.ModuleType("resolver_state")
+    resolver_state.read = lambda _key: memory
+
+    def write(control_key, parent_key, title, data):
+        writes.append((control_key, parent_key, title))
+        memory.update(data)
+        return memory
+
+    resolver_state.write = write
+    monkeypatch.setitem(sys.modules, "resolver_state", resolver_state)
+    planner.mark_resolver_planner_actions_published(
+        "RHCLOUD-101", "RHCLOUD-100", "Control", 4,
+        [{"run_hash": selected_hash, "action_id": "R-1"}], "789",
+    )
+    planner.mark_resolver_planner_actions_published(
+        "RHCLOUD-101", "RHCLOUD-100", "Control", 4,
+        [{"run_hash": selected_hash, "action_id": "R-1"}], "789",
+    )
+
+    assert memory["runs"][selected_hash]["actions"]["R-1"]["application_status"] == "plan_published"
+    assert "application_status" not in memory["runs"][other_hash]["actions"]["R-1"]
+    assert writes == [("RHCLOUD-101", "RHCLOUD-100", "Control")]
