@@ -18,7 +18,7 @@ if [ ! -f "$rehor_checkout/packages/agent-dispatcher/src/preflight-engine-ts.ts"
 fi
 
 # Compatibility patches target the committed legacy Rehor sources. If the
-# default checkout has local preflight edits, prefer a clean linked worktree
+# default checkout has local preflight edits, prefer a clean local checkout
 # that already contains the current implementation. An explicit override is
 # always respected.
 state_rel=packages/preflights/src/preflights/fabric-project-state/index.ts
@@ -28,16 +28,32 @@ if [ -z "$rehor_checkout_override" ] &&
     ! grep -Fq "$current_marker" "$rehor_checkout/$state_rel" &&
     ! git -C "$rehor_checkout" diff --quiet HEAD -- "$state_rel" "$planner_rel"; then
     selected_checkout=
-    while IFS= read -r candidate; do
-        [ "$candidate" = "$rehor_checkout" ] && continue
-        [ -f "$candidate/packages/agent-dispatcher/src/preflight-engine-ts.ts" ] || continue
-        grep -Fq "$current_marker" "$candidate/$state_rel" || continue
-        grep -Fq 'const splitRecommendations =' "$candidate/$planner_rel" || continue
+    selected_commit_time=0
+    consider_rehor_checkout() {
+        local candidate="$1"
+        local origin_url commit_time
+        [ "$candidate" = "$rehor_checkout" ] && return 0
+        [ -f "$candidate/packages/agent-dispatcher/src/preflight-engine-ts.ts" ] || return 0
+        grep -Fq "$current_marker" "$candidate/$state_rel" || return 0
+        grep -Fq 'const splitRecommendations =' "$candidate/$planner_rel" || return 0
         git -C "$candidate" diff --quiet HEAD -- \
-            packages/agent-dispatcher/src packages/preflights/src packages/memory-server/src || continue
-        selected_checkout=$candidate
-        break
+            packages/agent-dispatcher/src packages/preflights/src packages/memory-server/src || return 0
+        commit_time=$(git -C "$candidate" log -1 --format=%ct 2>/dev/null || printf '0')
+        if [ "$commit_time" -ge "$selected_commit_time" ]; then
+            selected_checkout=$candidate
+            selected_commit_time=$commit_time
+        fi
+    }
+    while IFS= read -r candidate; do
+        consider_rehor_checkout "$candidate"
     done < <(git -C "$rehor_checkout" worktree list --porcelain | sed -n 's/^worktree //p')
+    for search_root in /private/tmp "$HOME/Projects"; do
+        [ -d "$search_root" ] || continue
+        for candidate in "$search_root"/rehor-*; do
+            [ -d "$candidate" ] || continue
+            consider_rehor_checkout "$candidate"
+        done
+    done
     if [ -n "$selected_checkout" ]; then
         rehor_checkout=$selected_checkout
         printf 'Using clean current Rehor worktree %s; the default checkout has local preflight edits.\n' \
