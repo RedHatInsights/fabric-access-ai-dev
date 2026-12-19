@@ -8,12 +8,44 @@ case "$mode" in
 esac
 
 runner_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-rehor_checkout=${REHOR_CHECKOUT:-"$HOME/Projects/rehor"}
+rehor_checkout_override=${REHOR_CHECKOUT:-}
+rehor_checkout=${rehor_checkout_override:-"$HOME/Projects/rehor"}
 local_poll_seconds=30
 export LOCAL_COORDINATOR_LABEL="${LOCAL_COORDINATOR_LABEL:-dev-bot-coordinator-test}"
 if [ ! -f "$rehor_checkout/packages/agent-dispatcher/src/preflight-engine-ts.ts" ]; then
     printf 'Set REHOR_CHECKOUT to a Rehor checkout with the TypeScript preflight engine.\n' >&2
     exit 1
+fi
+
+# Compatibility patches target the committed legacy Rehor sources. If the
+# default checkout has local preflight edits, prefer a clean linked worktree
+# that already contains the current implementation. An explicit override is
+# always respected.
+state_rel=packages/preflights/src/preflights/fabric-project-state/index.ts
+planner_rel=packages/preflights/src/preflights/fabric-project-state/planner.ts
+current_marker='const automaticOnly = params.placement_required && newComments.length === 0;'
+if [ -z "$rehor_checkout_override" ] &&
+    ! grep -Fq "$current_marker" "$rehor_checkout/$state_rel" &&
+    ! git -C "$rehor_checkout" diff --quiet HEAD -- "$state_rel" "$planner_rel"; then
+    selected_checkout=
+    while IFS= read -r candidate; do
+        [ "$candidate" = "$rehor_checkout" ] && continue
+        [ -f "$candidate/packages/agent-dispatcher/src/preflight-engine-ts.ts" ] || continue
+        grep -Fq "$current_marker" "$candidate/$state_rel" || continue
+        grep -Fq 'const splitRecommendations =' "$candidate/$planner_rel" || continue
+        git -C "$candidate" diff --quiet HEAD -- \
+            packages/agent-dispatcher/src packages/preflights/src packages/memory-server/src || continue
+        selected_checkout=$candidate
+        break
+    done < <(git -C "$rehor_checkout" worktree list --porcelain | sed -n 's/^worktree //p')
+    if [ -n "$selected_checkout" ]; then
+        rehor_checkout=$selected_checkout
+        printf 'Using clean current Rehor worktree %s; the default checkout has local preflight edits.\n' \
+            "$rehor_checkout" >&2
+    else
+        printf 'The default Rehor checkout has local preflight edits that conflict with the compatibility patches. Set REHOR_CHECKOUT to a clean Rehor worktree.\n' >&2
+        exit 1
+    fi
 fi
 
 JIRA_USERNAME=$(locauthn --context=tokens:JIRA_USER_REHOR)
@@ -96,7 +128,7 @@ apply_rehor_patch() {
 }
 state_preflight="$build_dir/packages/preflights/src/preflights/fabric-project-state/index.ts"
 # The current Rehor implementation supersedes the local compatibility patches.
-if ! grep -Fq 'if (params.placement_required && newComments.length === 0) continue;' "$state_preflight"; then
+if ! grep -Fq "$current_marker" "$state_preflight"; then
     if ! grep -Fq 'import { isPausedTask } from "../../shared/memory-server.js";' "$state_preflight"; then
         apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
     fi

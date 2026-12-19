@@ -17,7 +17,13 @@ If the machine is stopped, run `podman machine start`. Make sure `openssl` and `
 
 Both modes use `python3` and your Mac's GitLab SSH credentials to fetch `dev-bots/shared-agents.yaml` from `main` at startup. Preflight reads the same catalog copy as the Coordinator. It supplies repository upstreams and Jira implementation routes. Set `AGENTS_CONFIG_PATH` in your shell to use a different GitLab file URL. [Shared agent catalog](https://gitlab.cee.redhat.com/project-kessel/ddr-context/-/blob/main/dev-bots/shared-agents.yaml)
 
-The runner builds the Rehor dispatcher, coordinator, runtime proxy, and Bot Memory from `~/Projects/rehor` by default. Set `REHOR_CHECKOUT` to use a different checkout. The dispatcher reads the live coordinator profile from `rbac-ai-dev`. It checks immediately and every 30 seconds. It runs preflight only when the coordinator service confirms it is idle and launches one coordinator run on `start`. The dispatcher skips preflight while a run is active, including after a dispatcher restart, or while the service status is unavailable. Local scans run outside the profile's deployed schedule. Press Ctrl+C to stop the stack.
+The runner builds the Rehor dispatcher, coordinator, runtime proxy, and Bot Memory from `~/Projects/rehor` by default. If that checkout has local preflight edits, the runner uses a clean linked worktree with the current implementation when one is available; otherwise set `REHOR_CHECKOUT` to a clean current checkout. An explicit `REHOR_CHECKOUT` always takes precedence. The dispatcher reads the live coordinator profile from `rbac-ai-dev`. It checks immediately and every 30 seconds. It runs preflight only when the coordinator service confirms it is idle and launches one coordinator run on `start`. The dispatcher skips preflight while a run is active, including after a dispatcher restart, or while the service status is unavailable. Local scans run outside the profile's deployed schedule. Press Ctrl+C to stop the stack.
+
+For a separate Rehor checkout, select it explicitly:
+
+```sh
+REHOR_CHECKOUT=/path/to/rehor ./instance/rbac-project-coordinator/local-preflight/run.sh
+```
 
 Add `dev-bot-coordinator-test` to your test control ticket. Both local modes select that label by default. Set `LOCAL_COORDINATOR_LABEL` to use another test label. The coordinator applies the same label to its workspace copy of the shared catalog. For planner tests, use the normal state labels on the control ticket, such as `dev-bot-coordinator:needs-plan`.
 
