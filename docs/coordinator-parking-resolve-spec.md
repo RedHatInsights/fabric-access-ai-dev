@@ -1,15 +1,15 @@
 # Coordinator: parking and `/coord resolve` — specification
 
-Status: source of truth for fabric-access-ai-dev PR #308 and the Rehor
-preflight PR that replaces #801/#802. Every change in this area is checked
+Status: source of truth for fabric-access-ai-dev PR #308 and Rehor PR #803
+(which replaces #801/#802). Every change in this area is checked
 against the numbered requirements below, not against chat history or earlier
 PRs. Fabric PR #302 is superseded and closed.
 
 ## Decisions
 
 - **D1 — Factual answers.** A factual answer is recorded automatically
-  (`auto-factual`) only when its key citation is a verified comment written by
-  a human (`author_class: human`). Answers backed only by code, PRs, docs, or
+  (`auto-factual`) only when at least one of its verified citations is a comment
+  written by a human (`author_class: human`). Answers backed only by code, PRs, docs, or
   bot/triage comments are published as `R-N` recommendations and need
   `/coord accept`.
 - **D2 — Lane after unpark.** A parked ticket's plan routing states the lane it
@@ -82,6 +82,15 @@ PRs. Fabric PR #302 is superseded and closed.
   statuses of parked tickets' external blockers; Python/TS parity fixtures are
   byte-identical in both repositories.
 - **R-D11** `dev-bot-needs-info` mirroring is unchanged.
+- **R-D12** The preflight and Python scope Epic children to the control
+  ticket's Team when it has one; a control ticket without a Team scopes the
+  whole Epic across Teams (no filter). This is the intended way to coordinate
+  across Teams and is allowed only with placement enabled. Agent handoff is
+  still limited to the bot's catalog Team or an approved catalog delegation;
+  other-Team tickets without a delegation stay in the human lane. Every child
+  must include the Team field in the Jira response (missing field = error,
+  empty value = no Team). Python and TS share a parity fixture covering a
+  control with Team, a control without Team, and children with other or no Team.
 
 ## E. `/coord resolve` command and settings
 
@@ -109,6 +118,10 @@ PRs. Fabric PR #302 is superseded and closed.
 - **R-F5** Newest comments per ticket up to its limit; skipped counts reported
   per ticket; total-cap priority: control, Epic, questioned, parked, external,
   rest by newest activity; the watermark advances past skipped comments.
+- **R-F6** The preflight passes at most the 50 newest comments per ticket in
+  `resolver_context`; Python applies the watermark and the R-F5 limits to that
+  set. When all 50 comments of a ticket are newer than the watermark, the
+  report says "more than 50 new" for that ticket instead of an exact skipped count.
 
 ## G. Triage
 
