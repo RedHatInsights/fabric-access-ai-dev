@@ -1080,6 +1080,84 @@ def test_approval_comment_renders_parked_on_approval_for_every_reason_type(plann
     assert "## Parked on approval" not in contract.render_approval_sections(plan, {})
 
 
+def _single_ticket_parked_plan():
+    """A valid plan with P-1 parked on an open ticket-scoped question Q-1."""
+    manifest = {
+        "plan_version": 1,
+        "parent": {"key": "RHCLOUD-100"},
+        "ticket_snapshot_hash": "empty-inventory-hash",
+        "implementation_tickets": [],
+        "available_repositories": ["rbac-config"],
+        "context_available": True,
+    }
+    plan = {
+        "schema_version": 1, "plan_version": 1, "epic_key": "RHCLOUD-100",
+        "input_snapshot_hash": "empty-inventory-hash",
+        "project_goal": "Add the requested RBAC endpoint behavior.",
+        "technical_design": "Implement the endpoint in the RBAC management API.",
+        "criteria": [{
+            "id": "AC-1", "text": "The requested endpoint behavior is available.",
+            "origin": "explicit", "status": "deferred",
+        }],
+        "tickets": [{
+            "id": "P-1", "action": "create", "summary": "Implement the endpoint behavior",
+            "description": "Add the requested endpoint behavior to the management API.",
+            "definition_of_done": ["The endpoint behavior is implemented."],
+            "verification": ["Run the focused management API checks."],
+            "touched_modules": ["rbac.management"], "dependencies": [],
+            "routing": {"lane": "agent", "repository": "rbac-config"},
+            "criterion_ids": ["AC-1"],
+            "readiness": {
+                "clear_goal": True, "verifiable_done": True, "one_pr_scope": True,
+                "touched_modules_known": True, "dependencies_known": True,
+            },
+        }],
+        "questions": [{
+            "id": "Q-1", "question": "Which endpoint behavior is approved?",
+            "scope": "tickets", "ticket_ids": ["P-1"],
+        }],
+        "assumptions": [],
+        "diff": [{
+            "id": "D1", "ticket_id": "P-1", "operation": "create",
+            "summary": "Create endpoint implementation ticket",
+        }],
+        "parking": [{"ticket_id": "P-1", "reasons": [{"type": "question", "question_ids": ["Q-1"]}]}],
+    }
+    return plan, manifest
+
+
+def test_tickets_scoped_question_requires_a_non_empty_ticket_ids(planner):
+    # R-A2: a scope:tickets question with no ticket_ids is rejected.
+    contract = importlib.import_module("plan_contract")
+    plan, manifest = _single_ticket_parked_plan()
+    assert contract.validate_plan(plan, manifest) == []
+    plan["questions"][0]["ticket_ids"] = []
+    assert any("with scope tickets must name at least one ticket_id" in error
+               for error in contract.validate_plan(plan, manifest))
+
+
+def test_parked_human_lane_cannot_rest_on_an_open_question(planner):
+    # R-B5: a parked ticket's human lane may not rest only on an open question;
+    # it must state the lane it will have after unparking.
+    contract = importlib.import_module("plan_contract")
+    plan, manifest = _single_ticket_parked_plan()
+    plan["tickets"][0]["routing"] = {"lane": "human", "reason": "Waiting on Q-1"}
+    assert any("human routing cannot rest on an open question" in error
+               for error in contract.validate_plan(plan, manifest))
+    plan["tickets"][0]["routing"] = {"lane": "agent", "repository": "rbac-config"}
+    assert contract.validate_plan(plan, manifest) == []
+
+
+def test_coverage_only_by_parked_tickets_must_be_deferred(planner):
+    # R-D3: a criterion covered only by parked tickets must be marked deferred.
+    contract = importlib.import_module("plan_contract")
+    plan, manifest = _single_ticket_parked_plan()
+    assert contract.validate_plan(plan, manifest) == []
+    plan["criteria"][0]["status"] = "covered"
+    assert any("is covered only by parked tickets and must be marked deferred" in error
+               for error in contract.validate_plan(plan, manifest))
+
+
 def test_legacy_request_uses_deployment_settings_and_checks_parent(planner, jira, monkeypatch):
     _, tmp_path = jira
     settings_path(tmp_path).write_text(json.dumps({**legacy_settings(), "docs_base": "https://github.com/ignored/docs"}))

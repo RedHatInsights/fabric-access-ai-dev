@@ -737,6 +737,51 @@ def test_handoff_rechecks_team(jira_store):
     assert len(writes) == write_count
 
 
+def test_handoff_skips_parked_tickets(jira_store):
+    # R-D6: a parked ticket is never handed off, even when otherwise agent-ready.
+    store, _writes = jira_store
+    request = approved_handoff(store)
+    store["RHCLOUD-102"]["fields"]["labels"].append("dev-bot-unclarified")
+    with pytest.raises(ValueError, match="is parked with dev-bot-unclarified and cannot be handed off"):
+        actions.handoff(request, CONFIG)
+
+    # A parked ticket is dropped from the ready set while an active sibling stays
+    # ready, so a ticket-scoped question parks only its own work.
+    control = issue("RHCLOUD-101", labels=["dev-bot-coordinator", "repo:rbac-config"])
+    parked = issue("RHCLOUD-102", labels=["dev-bot-unclarified", "phase:01", "dev-bot-agent-ready"])
+    active = issue("RHCLOUD-103", labels=["phase:01", "dev-bot-agent-ready"])
+    result = coordinator.evaluate(control, [parked, active], {"rbac-config"}, CONFIG[2])
+    assert result["parked"] == ["RHCLOUD-102"]
+    assert {item["key"] for item in result["ready"]} == {"RHCLOUD-103"}
+
+
+def test_complete_is_refused_while_parked_tickets_exist(monkeypatch):
+    # R-D7: /coord complete is refused while any parked ticket remains, even
+    # when every other in-scope ticket is already complete.
+    control = issue("RHCLOUD-101", labels=[CONFIG[0], "dev-bot-coordinator:active"])
+    done_child = issue("RHCLOUD-103", status="Done")
+    monkeypatch.setattr(actions, "checked_control", lambda *_a, **_k: control)
+    monkeypatch.setattr(actions, "request_comment", lambda *_a, **_k: None)
+    monkeypatch.setattr(actions, "transition_to_release_pending", lambda *_a: True)
+    monkeypatch.setattr(actions, "set_labels", lambda *_a: None)
+    complete = {
+        "control_key": "RHCLOUD-101", "state": "dev-bot-coordinator:complete",
+        "request_comment_id": "502",
+    }
+
+    monkeypatch.setattr(actions, "fresh_assessment", lambda *_a, **_k: (
+        [done_child], {"gaps": [], "excluded_ticket_keys": [], "parked": ["RHCLOUD-102"]},
+    ))
+    with pytest.raises(ValueError, match="not all complete"):
+        actions.set_state(complete, CONFIG)
+
+    # With nothing parked and all work done, completion proceeds.
+    monkeypatch.setattr(actions, "fresh_assessment", lambda *_a, **_k: (
+        [done_child], {"gaps": [], "excluded_ticket_keys": [], "parked": []},
+    ))
+    assert actions.set_state(complete, CONFIG)["state"] == "dev-bot-coordinator:complete"
+
+
 def test_child_checks_reject_control_team_changes(jira_store):
     store, writes = jira_store
     control = {**store["RHCLOUD-101"], "fields": dict(store["RHCLOUD-101"]["fields"])}
@@ -2967,6 +3012,56 @@ def test_direct_closure_retries_after_jira_write_without_duplicate_comment(jira_
     assert result["A-1"]["application_status"] == "applied"
     assert len([item for item in writes if item[0] == "jira_add_comment"]) == call_count
     assert saved[-1]["minor_revision"] == 1
+
+
+def test_reopen_requires_a_coordinator_closure_footer(jira_store, monkeypatch):
+    # R-J3: /coord reopen restores a ticket the Coordinator closed, and refuses
+    # a ticket that carries no verified Coordinator closure footer.
+    store, _writes = jira_store
+    control, child = store["RHCLOUD-101"], store["RHCLOUD-102"]
+    child["fields"]["status"] = {"name": "To Do"}
+    child["fields"].pop("resolution", None)
+    child["fields"].setdefault("comment", {"comments": []})
+    source_comment = {
+        "id": "700", "author": {"account_id": "human-1", "accountType": "atlassian"},
+        "body": "/coord reopen RHCLOUD-102",
+    }
+    monkeypatch.setattr(actions, "checked_resolver_control", lambda *_a, **_k: control)
+    monkeypatch.setattr(
+        actions, "verified_human_control_comment", lambda *_a, **_k: (control, source_comment),
+    )
+    planner_dir = Path(__file__).resolve().parents[1].parent / "project-planner"
+    if str(planner_dir) not in sys.path:
+        sys.path.insert(0, str(planner_dir))
+    import planner_task_document_state
+    monkeypatch.setattr(planner_task_document_state, "store_state", lambda *_a, **_k: None)
+
+    request = {
+        "control_key": "RHCLOUD-101",
+        "coordinator_reopen": {
+            "control_key": "RHCLOUD-101", "parent_key": "RHCLOUD-100",
+            "request_comment_id": "700", "author_id": "human-1",
+            "author_type": "atlassian", "author_name": "Reviewer",
+            "command": {"kind": "reopen", "ticket_key": "RHCLOUD-102"},
+        },
+    }
+
+    # Refusal: the ticket was not closed by the Coordinator.
+    child["fields"]["description"] = "Work completed outside the Coordinator."
+    with pytest.raises(ValueError, match="has no verified Coordinator closure footer"):
+        actions.reopen_command(request, CONFIG)
+
+    # Happy path: a ticket carrying the Coordinator closure footer is reopened.
+    child["fields"]["description"] = "Work completed.\n[ref: plan-v1/closed-RHCLOUD-102-A-1]"
+    result = actions.reopen_command(request, CONFIG)
+    assert result["status"] == "reopened"
+    assert result["ticket_key"] == "RHCLOUD-102"
+    assert result["application_revision"] == "1.1"
+    assert "plan-v1/reopen-RHCLOUD-102-700" in child["fields"]["description"]
+    assert any(
+        "Coordinator reopen command: 700" in item.get("body", "")
+        for item in child["fields"]["comment"]["comments"]
+    )
 
 
 def test_direct_dependency_change_parks_dependents_in_same_minor_revision(jira_store, monkeypatch):

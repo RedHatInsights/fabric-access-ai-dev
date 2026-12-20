@@ -521,3 +521,260 @@ def test_resolver_comment_audit_rejects_missing_or_misattributed_classification(
         actions._resolver_comment_audit(manifest, {"comments": [{
             "ticket": "RHCLOUD-999", "comment_id": "456", "classification": "noise",
         }]})
+
+
+def test_fullsend_triage_verdict_requires_a_verbatim_quote():
+    # R-G2: a Fullsend triage verdict is accepted only with a verbatim quote
+    # from the Fullsend comment; a fabricated quote is rejected.
+    importlib.import_module("actions")  # initialize the module chain
+    validate = importlib.import_module("resolver_validation").validate_resolver_triage_verdicts
+    manifest = {
+        "triage_verdicts": [],
+        "plan": {"tickets": [{"id": "RHCLOUD-5"}]},
+        "comments": [{
+            "ticket": "RHCLOUD-5", "comment_id": "60", "author_class": "triage",
+            "body": "Fullsend result: RHCLOUD-5 is ready to implement.",
+        }],
+    }
+
+    def verdict(quote):
+        return {
+            "key": "RHCLOUD-5", "verdict": "ready", "reason": "Fullsend reports it is ready",
+            "source": "fullsend", "extracted": True,
+            "citation": {"ticket": "RHCLOUD-5", "comment_id": "60", "quote": quote},
+        }
+
+    result, errors = validate(manifest, {"triage_verdicts": [verdict("RHCLOUD-5 is ready to implement")]})
+    assert errors == []
+    assert [item["key"] for item in result] == ["RHCLOUD-5"]
+
+    _, errors = validate(manifest, {"triage_verdicts": [verdict("a verdict nobody actually wrote")]})
+    assert any("has no verified quoted Fullsend comment" in error for error in errors)
+
+
+UNPARK_CONFIG = ("dev-bot-coordinator", "customfield_10001", "implementation-bot")
+
+
+def _run_unpark(actions, monkeypatch, *, plan_tickets, plan_parking, manifest_extra, questions=None):
+    """Drive a direct unpark and return the action's application status and note."""
+    control = {"key": "RHCLOUD-101", "fields": {
+        "parent": {"key": "RHCLOUD-100"},
+        "labels": ["dev-bot-coordinator", "dev-bot-coordinator:active"],
+        "customfield_10001": {"id": "team-1"},
+    }}
+    state = {"data": {
+        "status": "published", "plan_version": 4,
+        "input_snapshot_hash": "a" * 64, "ticket_snapshot": {},
+        "plan": {
+            "plan_version": 4, "tickets": plan_tickets, "criteria": [],
+            "questions": questions or [], "diff": [], "parking": plan_parking,
+        },
+        "validation_manifest": {
+            "implementation_tickets": [{"key": ticket["id"]} for ticket in plan_tickets],
+            **manifest_extra,
+        },
+    }}
+    planner_dir = Path(__file__).resolve().parents[1].parent / "project-planner"
+    if str(planner_dir) not in sys.path:
+        sys.path.insert(0, str(planner_dir))
+    import planner_task_document_state
+    monkeypatch.setattr(planner_task_document_state, "read_state", lambda *_a, **_k: state)
+    monkeypatch.setattr(planner_task_document_state, "store_state", lambda *_a, **_k: None)
+    action_map = {"A-1": {
+        "status": "accepted", "application_track": "direct", "type": "unpark",
+        "ticket": "RHCLOUD-102", "decision_comment_id": "700", "decision_author": "Reviewer",
+        "citations": [{"type": "comment", "ticket": "RHCLOUD-101", "comment_id": "700", "quote": "unpark"}],
+    }}
+    result, _warning = actions.apply_direct_resolver_parking(
+        control, {"plan_version": 4}, action_map, ["A-1"], UNPARK_CONFIG,
+    )
+    return result["A-1"].get("application_status"), result["A-1"].get("application_note", "")
+
+
+def test_unpark_is_refused_until_every_stored_reason_is_resolved(monkeypatch):
+    # R-H7: a direct unpark is blocked while any stored parking reason is
+    # unresolved, checked per reason type from questions, Jira blockers, catalog
+    # routes and parked ancestors.
+    actions = importlib.import_module("actions")
+    contract = importlib.import_module("plan_contract")
+
+    def agent_ticket(key, deps=()):
+        return {"id": key, "action": "keep", "dependencies": list(deps),
+                "routing": {"lane": "agent", "repository": "restricted-repo"}}
+
+    # question: an open ticket-scoped question keeps the ticket parked.
+    status, note = _run_unpark(
+        actions, monkeypatch,
+        plan_tickets=[agent_ticket("RHCLOUD-102")],
+        plan_parking=[{"ticket_id": "RHCLOUD-102", "reasons": [{"type": "question", "question_ids": ["Q-1"]}]}],
+        manifest_extra={"agent_routes": {"restricted-repo": {"team_id": "team-1"}}},
+        questions=[{"id": "Q-1", "scope": "tickets", "ticket_ids": ["RHCLOUD-102"]}],
+    )
+    assert status == "blocked" and "open questions Q-1" in note
+
+    # external_dependency: an incomplete Jira blocker keeps it parked.
+    monkeypatch.setattr(actions, "get_resolver_issue",
+                        lambda *_a, **_k: {"key": "RHCLOUD-900", "fields": {"status": {"name": "In Progress"}}})
+    status, note = _run_unpark(
+        actions, monkeypatch,
+        plan_tickets=[agent_ticket("RHCLOUD-102")],
+        plan_parking=[{"ticket_id": "RHCLOUD-102", "reasons": [{
+            "type": "external_dependency", "blocker_key": "RHCLOUD-900", "status": "In Progress", "in_epic": False,
+        }]}],
+        manifest_extra={
+            "agent_routes": {"restricted-repo": {"team_id": "team-1"}},
+            "external_dependencies": {"RHCLOUD-102": [{"key": "RHCLOUD-900", "status": "In Progress", "in_epic": False}]},
+        },
+    )
+    assert status == "blocked" and "RHCLOUD-900" in note
+
+    # no_implementation_agent: a repository with no catalog route keeps it parked.
+    monkeypatch.setattr(actions, "bot_registry", lambda: {"agents": {}})
+    monkeypatch.setattr(actions, "coordinator_repositories", lambda: set())
+    monkeypatch.setattr(actions, "implementation_bot", lambda: {})
+    monkeypatch.setattr(actions, "delegated_implementations", lambda: {})
+    status, note = _run_unpark(
+        actions, monkeypatch,
+        plan_tickets=[agent_ticket("RHCLOUD-102")],
+        plan_parking=[{"ticket_id": "RHCLOUD-102", "reasons": [{
+            "type": "no_implementation_agent", "repository": "restricted-repo", "team": "team-1",
+        }]}],
+        manifest_extra={"agent_routes": {}, "available_repositories": [], "control_team_id": "team-1"},
+    )
+    assert status == "blocked" and "no implementation route" in note
+
+    # dependent_of: a still-parked ancestor keeps the dependent parked.
+    status, note = _run_unpark(
+        actions, monkeypatch,
+        plan_tickets=[agent_ticket("RHCLOUD-102", deps=["RHCLOUD-105"]),
+                      {"id": "RHCLOUD-105", "action": "keep", "dependencies": [], "routing": {"lane": "human"}}],
+        plan_parking=[
+            {"ticket_id": "RHCLOUD-105", "reasons": [{"type": "manual", "text": "Policy hold"}]},
+            {"ticket_id": "RHCLOUD-102", "reasons": [{"type": "dependent_of", "ticket_ids": ["RHCLOUD-105"]}]},
+        ],
+        manifest_extra={
+            "agent_routes": {"restricted-repo": {"team_id": "team-1"}},
+            "manual_parking": [{"ticket_id": "RHCLOUD-105", "text": "Policy hold", "author": "A", "source_comment_id": "9"}],
+        },
+    )
+    assert status == "blocked" and "RHCLOUD-105" in note
+
+    # manual: an accepted unpark clears a manual reason, so it no longer parks.
+    plan = {"tickets": [{"id": "RHCLOUD-102", "action": "keep", "dependencies": [], "routing": {"lane": "human"}}]}
+    base = {"implementation_tickets": [{"key": "RHCLOUD-102"}]}
+    assert contract.expected_parking(plan, {**base, "manual_parking": [{"ticket_id": "RHCLOUD-102", "text": "hold"}]})
+    assert contract.expected_parking(plan, {**base, "manual_parking": []}) == []
+
+
+def test_resolver_comment_renders_every_section_with_the_watermark_marker(monkeypatch):
+    # R-I1: one published RESOLVER: comment carries the intake summary, recorded
+    # answers, direct and planner changes, new questions, unanswered questions,
+    # parked status, triage verdicts and the watermark marker.
+    import hashlib
+    import json
+
+    actions = importlib.import_module("actions")
+    resolver_state = importlib.import_module("resolver_state")
+
+    def citation():
+        return {"type": "comment", "ticket": "RHCLOUD-102", "comment_id": "60",
+                "quote": "approved the plan", "author": "Reviewer"}
+
+    comments = [
+        {"ticket": "RHCLOUD-102", "comment_id": "60", "role": "child", "author": "Reviewer",
+         "author_id": "human-1", "author_class": "human", "created": "2026-12-18T10:00:00Z",
+         "body": "The reviewer approved the plan and asked to refine and escalate the work.",
+         "question_ids": [], "jira_keys": []},
+        {"ticket": "RHCLOUD-102", "comment_id": "61", "role": "child", "author": "Reviewer",
+         "author_id": "human-1", "author_class": "human", "created": "2026-12-18T10:01:00Z",
+         "body": "Just a passing note.", "question_ids": [], "jira_keys": []},
+    ]
+    manifest = {
+        "control_key": "RHCLOUD-101", "parent_key": "RHCLOUD-100", "request_comment_id": "700",
+        "run_started": "2026-12-18T12:00:00Z", "watermark": "2026-12-18T09:00:00Z",
+        "total_cap_hit": False, "plan_application_already_applied": False,
+        "ticket_stats": {"RHCLOUD-102": {"new": 2, "selected": 2, "skipped": 0}},
+        "comments": comments,
+        "open_questions": [
+            {"id": "Q-1", "scope": "tickets", "ticket_ids": ["RHCLOUD-102"], "question": "Which approach is approved?"},
+            {"id": "Q-2", "scope": "epic", "ticket_ids": [], "question": "What is the overall scope?"},
+        ],
+        "parked_tickets": [{"ticket_id": "RHCLOUD-104", "reasons": [
+            {"type": "manual", "text": "Policy hold", "author": "Reviewer", "source_comment_id": "60"}]}],
+        "triage_verdicts": [{
+            "source": "builtin", "key": "RHCLOUD-102", "verdict": "ready", "reason": "Looks ready",
+            "evidence": "CI is green",
+            "citation": {"ticket": "RHCLOUD-101", "comment_id": "500", "quote": "[triage-verdict] RHCLOUD-102: ready"},
+        }],
+        "plan": {"tickets": [{"id": "RHCLOUD-102"}, {"id": "RHCLOUD-103"}]},
+        "resolve_settings": {"resolve-answers": "auto-factual"},
+        "limits": {"per_issue_read_cap": 50}, "read_errors": [],
+    }
+    manifest["manifest_sha256"] = hashlib.sha256(json.dumps(
+        manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
+    resolution = {
+        "comments": [
+            {"ticket": "RHCLOUD-102", "comment_id": "60", "classification": "actionable",
+             "actions": ["A-1", "A-2", "A-3", "A-4"]},
+            {"ticket": "RHCLOUD-102", "comment_id": "61", "classification": "informational",
+             "note": "No action needed.", "actions": []},
+        ],
+        "actions": [
+            {"id": "A-1", "type": "answer", "kind": "factual", "confidence": "high", "question": "Q-1",
+             "ticket": "RHCLOUD-102", "summary": "Use the approved approach.", "citations": [citation()]},
+            {"id": "A-2", "type": "park", "ticket": "RHCLOUD-105", "proposal": "Hold for a policy call.",
+             "citations": [citation()]},
+            {"id": "A-3", "type": "refine", "ticket": "RHCLOUD-103", "proposal": "Split the ticket.",
+             "citations": [citation()]},
+            {"id": "A-4", "type": "escalate", "ticket": "RHCLOUD-102", "proposal": "Need a product decision.",
+             "citations": [citation()]},
+        ],
+        "triage_verdicts": [{"source": "builtin", "key": "RHCLOUD-102", "verdict": "ready", "reason": "Looks ready"}],
+        "unanswered_questions": ["Q-2"],
+        "parked": [{"ticket_id": "RHCLOUD-104", "reasons_resolved": [],
+                    "reasons_remaining": [{"type": "manual", "text": "Policy hold"}], "proposal": "keep"}],
+    }
+
+    control = {"key": "RHCLOUD-101", "fields": {"summary": "Coordinator", "parent": {"key": "RHCLOUD-100"}}}
+    posted = {}
+    monkeypatch.setattr(actions, "checked_resolver_control", lambda *_a, **_k: control)
+    monkeypatch.setattr(resolver_state, "read", lambda _key: {"control_key": "RHCLOUD-101", "runs": {}})
+    monkeypatch.setattr(resolver_state, "write", lambda *_a, **_k: None)
+    monkeypatch.setattr(actions, "_read_coordinator_plan_state", lambda *_a, **_k: None)
+    monkeypatch.setattr(actions, "verified_resolver_receipt", lambda *_a, **_k: True)
+    monkeypatch.setattr(actions, "get_resolver_issue", lambda *_a, **_k: control)
+    monkeypatch.setattr(actions, "apply_direct_resolver_answers",
+                        lambda _c, _h, _run, action_map, _ids, _cfg: (action_map, None))
+
+    def call_write(tool, arguments):
+        if tool == "jira_add_comment":
+            posted["body"] = arguments["comment"]
+        return {"id": "999"}
+
+    monkeypatch.setattr(actions, "call_write", call_write)
+
+    result = actions.resolve_publish({
+        "control_key": "RHCLOUD-101", "request_comment_id": "700",
+        "manifest": manifest, "resolution": resolution,
+    }, UNPARK_CONFIG)
+
+    assert result["status"] == "published"
+    body = posted["body"]
+    for section in (
+        "RESOLVER: Coordinator update - Comment resolution",
+        "**Comment intake**", "**Triage verdicts**", "**Recorded automatically**",
+        "**Direct changes**", "**For the Planner**", "**New questions (proposed escalations)**",
+        "**Questions still unanswered**", "**Parked tickets**",
+        "**Informational and noise comments**",
+    ):
+        assert section in body, section
+    assert "- R-1 · answer · RHCLOUD-102" in body            # recorded answer
+    assert "- R-2 · park · RHCLOUD-105" in body              # direct change
+    assert "- R-3 · refine · RHCLOUD-103" in body            # planner change
+    assert "- R-4 · RHCLOUD-102" in body                     # escalation
+    assert "- Q-2 · epic" in body                            # unanswered question
+    assert "RHCLOUD-104" in body                             # parked ticket
+    assert "[resolve-watermark:" in body                     # watermark marker
+    assert "Resolver run: 700 " in body
