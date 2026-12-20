@@ -224,3 +224,126 @@ def footer_reasons(description: str) -> list[dict]:
 
 
 __all__ = ["NAME", "close_record", "footer_reasons", "read", "record", "write"]
+
+
+import actions as _actions
+import sys
+from pathlib import Path
+
+
+
+
+def parking_command(request: dict, config: tuple[str, str, str]) -> dict:
+    """Apply a human /coord park or /coord unpark command from Rehor context."""
+    control_key = str(request.get("control_key") or "")
+    control = _actions.checked_resolver_control(control_key, config)
+    context = request.get("parking_command")
+    if not isinstance(context, dict):
+        raise ValueError("parking-command requires the verified Rehor command context")
+    request_id = str(context.get("request_comment_id") or "")
+    command = context.get("command")
+    if (
+        context.get("control_key") != control_key or context.get("parent_key") != _actions.parent_key(control)
+        or not re.fullmatch(r"[1-9][0-9]*", request_id)
+        or not isinstance(context.get("author_id"), str) or not context["author_id"].strip()
+        or str(context.get("author_type") or "").casefold() in {"app", "bot", "addon"}
+        or not isinstance(command, dict) or command.get("kind") not in {"park", "unpark"}
+    ):
+        raise ValueError("Parking command context is incomplete or not from a human control-ticket comment")
+    _recent_control, source_comment = _actions.verified_human_control_comment(
+        control_key, request_id, context["author_id"], str(context.get("author_type") or ""),
+    )
+    command_line = _actions.coordinator_request_line(_actions.comment_body(source_comment))
+    ticket_key = str(command.get("ticket_key") or "")
+    if not _actions.ISSUE_KEY_RE.fullmatch(ticket_key):
+        raise ValueError("Parking command needs a valid Jira ticket key")
+    reason_text = str(command.get("reason") or "").strip()
+    if command.get("kind") == "park":
+        parsed = re.fullmatch(
+            r"/coord[ \t]+park[ \t]+([A-Z][A-Z0-9_]*-[1-9][0-9]*)(?:[ \t]+(.{1,500}))?",
+            command_line, re.IGNORECASE,
+        )
+        parsed_reason = (parsed[2].strip() if parsed and parsed[2] else "Manual parking requested.")
+        if not parsed or parsed[1].upper() != ticket_key or parsed_reason != reason_text:
+            raise ValueError("Parking request does not match the human Jira command")
+    else:
+        parsed = re.fullmatch(
+            r"/coord[ \t]+unpark[ \t]+([A-Z][A-Z0-9_]*-[1-9][0-9]*)",
+            command_line, re.IGNORECASE,
+        )
+        if not parsed or parsed[1].upper() != ticket_key:
+            raise ValueError("Unpark request does not match the human Jira command")
+    if command["kind"] == "park" and (not reason_text or len(reason_text) > 500):
+        raise ValueError("/coord park needs a reason of at most 500 characters")
+    child = _actions.get_resolver_issue(ticket_key, fields=f"parent,labels,status,{config[1]}")
+    if (
+        _actions.parent_key(child) != _actions.parent_key(control) or _actions.is_control_ticket(child, config[0])
+        or _actions.team_id(child, config[1]) != _actions.team_id(control, config[1])
+    ):
+        raise ValueError(f"{ticket_key} is outside this Coordinator control ticket's child and Team scope")
+
+    planner_dir = Path(__file__).resolve().parents[1] / "project-planner"
+    if str(planner_dir) not in sys.path:
+        sys.path.insert(0, str(planner_dir))
+    from planner_task_document_state import read_state
+
+    saved = read_state(control_key, _actions.parent_key(control))
+    if saved is None or saved["data"].get("status") != "published":
+        raise ValueError("A published plan is required before parking or unparking a ticket")
+    state = saved["data"]
+    previously_parked = _actions.plan_parked_ticket_ids(state.get("plan", {}))
+    author = str(context.get("author_name") or context["author_id"]).replace("\n", " ")[:200]
+    action_id = f"R-{int(request_id)}"
+    direct_action = {
+        "id": "A-1", "type": command["kind"], "ticket": ticket_key,
+        "status": "accepted", "application_track": "direct",
+        "decision_comment_id": request_id, "decision_author": author, "accepted_by": author,
+        "proposal": reason_text,
+    }
+    actions, warning = _actions.apply_direct_resolver_parking(
+        control, {"plan_version": state["plan_version"],
+                  "plan_applied": "dev-bot-coordinator:active" in _actions.labels(control)},
+        {action_id: direct_action}, [action_id], config,
+    )
+    action_result = actions[action_id]
+    if warning or action_result.get("application_status") != "applied":
+        return {
+            "status": "blocked", "control_key": control_key, "ticket_key": ticket_key,
+            "request_comment_id": request_id,
+            "reason": warning or action_result.get("application_note") or "The parking action was not applied.",
+        }
+
+    after_state = _actions._read_coordinator_plan_state(control)
+    currently_parked = (
+        _actions.plan_parked_ticket_ids(after_state.get("plan", {}))
+        if isinstance(after_state, dict) else previously_parked
+    )
+    handoff_candidates = previously_parked - currently_parked
+    if command["kind"] == "unpark" and ticket_key not in currently_parked:
+        handoff_candidates.add(ticket_key)
+    handoff_result = (
+        _actions._handoff_newly_unparked(control, config, handoff_candidates)
+        if command["kind"] == "unpark" and "dev-bot-coordinator:active" in _actions.labels(control)
+        else {"handed_off": [], "failures": [], "skipped": []}
+    )
+
+    receipt = _actions.call_write("jira_add_comment", {
+        "issue_key": control_key,
+        "comment": (
+            f"COORDINATOR: Coordinator update - Ticket {command['kind']}\n\n"
+            f"Ticket: {ticket_key}\n"
+            + (f"Reason: {reason_text}\n" if command["kind"] == "park" else "")
+            + (f"Same-cycle handoff: {', '.join(handoff_result['handed_off']) or 'none'}.\n"
+               if command["kind"] == "unpark" else "")
+            + f"Requested by {author}.\n\nCoordinator parking command: {request_id}"
+        ),
+    })
+    receipt_id = str(receipt.get("id") or "")
+    if not receipt_id.isdigit():
+        raise RuntimeError("Jira did not confirm the Coordinator parking command receipt")
+    return {
+        "status": "applied", "control_key": control_key, "ticket_key": ticket_key,
+        "request_comment_id": request_id, "receipt_comment_id": receipt_id,
+        "application_revision": action_result.get("application_revision"),
+        "handoff_result": handoff_result,
+    }

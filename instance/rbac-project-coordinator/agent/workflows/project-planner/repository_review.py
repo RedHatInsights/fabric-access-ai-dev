@@ -11,13 +11,6 @@ def exempt_tickets(manifest: dict) -> set[str]:
     return {item["key"] for item in manifest["implementation_tickets"] if not requires_placement(item)}
 
 
-def unresolved_tickets(tickets: list[dict], manifest: dict, hints: set[str]) -> list[str]:
-    exempt = exempt_tickets(manifest)
-    return sorted(
-        item["ticket_id"] for item in tickets if item["ticket_id"] not in exempt
-        and (item["repository"] is None or f"repo:{item['repository']}" not in hints)
-    )
-
 def validate_review(review: dict, manifest: dict) -> list[str]:
     entries = review.get("tickets") if isinstance(review, dict) else None
     if not isinstance(entries, list):
