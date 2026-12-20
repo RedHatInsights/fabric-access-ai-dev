@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from datetime import datetime, timezone
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from planner_memory_tools import resolve_memory_tools
 
@@ -227,10 +228,122 @@ __all__ = ["NAME", "close_record", "footer_reasons", "read", "record", "write"]
 
 
 import actions as _actions
+import parking as parking_state  # self-reference so moved approve helpers keep their calls verbatim
 import sys
 from pathlib import Path
 
 
+def _parking_machine_line(reasons: list[dict]) -> str:
+    by_type: dict[str, list[str]] = {}
+    for reason in reasons:
+        kind = reason.get("type")
+        if kind == "question":
+            by_type.setdefault(kind, []).extend(reason.get("question_ids", []))
+        elif kind == "external_dependency":
+            in_epic = "epic" if reason.get("in_epic") else "outside"
+            by_type.setdefault(kind, []).append(
+                f"{reason.get('blocker_key')}({reason.get('status')}|{in_epic})"
+            )
+        elif kind == "dependent_of":
+            by_type.setdefault(kind, []).extend(reason.get("ticket_ids", []))
+        elif kind == "no_implementation_agent":
+            by_type.setdefault(kind, []).append(f"{reason.get('repository')}|{reason.get('team')}")
+        elif kind == "manual":
+            author = quote(str(reason.get("author") or "unknown")[:200], safe="")
+            text = quote(str(reason.get("text") or "Manual parking request")[:500], safe="")
+            by_type.setdefault(kind, []).append(
+                f"comment:{reason.get('source_comment_id')} by {author} reason:{text}"
+            )
+    order = ("question", "external_dependency", "no_implementation_agent", "dependent_of", "manual")
+    payload = "; ".join(
+        f"{kind}={','.join(sorted(set(by_type[kind])))}" for kind in order if by_type.get(kind)
+    )
+    return "[park-reasons] " + payload
+
+
+def park_approved_tickets(control: dict, children: list[dict], planner_plan: dict,
+                          approval_comment: dict, config: tuple[str, str, str],
+                          coordinator_entries_by_ticket: dict[str, list[dict]] | None = None) -> list[str]:
+    """Write parked labels and combined description evidence, then verify Bot Memory."""
+    parking_entries = planner_plan.get("parking", [])
+    if not parking_entries:
+        return []
+    plan_version = int(planner_plan.get("plan_version") or 1)
+    control_key = _actions.key_of(control)
+    children_by_key = {_actions.key_of(child): child for child in children}
+    existing_data = parking_state.read(control_key)
+    records = dict(existing_data.get("records") or {})
+    author = _actions._comment_author_name(approval_comment)
+    approval_id = str(approval_comment.get("id") or "")
+    parked = []
+    for entry in parking_entries:
+        ticket_key = str(entry.get("ticket_id") or "")
+        if not _actions.ISSUE_KEY_RE.fullmatch(ticket_key):
+            # Parked P-N proposals remain in the plan and are not created.
+            continue
+        child = children_by_key.get(ticket_key)
+        if child is None:
+            raise ValueError(f"Parked ticket {ticket_key} is no longer in the approved Epic scope")
+        child = _actions.get_resolver_issue(
+            ticket_key,
+            fields=f"summary,parent,description,status,labels,priority,issuetype,issuelinks,assignee,{config[1]}",
+        )
+        if (
+            _actions.parent_key(child) != _actions.parent_key(control) or ticket_key == _actions.key_of(control)
+            or _actions.is_control_ticket(child, config[0])
+            or _actions.team_id(control, config[1]) != _actions.team_id(child, config[1])
+        ):
+            raise ValueError(f"Parked ticket {ticket_key} changed its parent, Team, or control scope")
+        reasons = entry.get("reasons")
+        if not isinstance(reasons, list) or not reasons:
+            raise ValueError(f"Parked ticket {ticket_key} has no validated reason")
+        record = parking_state.record(
+            ticket_key, reasons=reasons, plan_version=plan_version, author=author,
+            source_comment_id=approval_id, existing=records.get(ticket_key),
+        )
+        description = str(_actions.value(child, "description") or "")
+        marker = f"plan-v{plan_version}/park-{ticket_key}"
+        update_entry = {
+            "plan_version": plan_version, "type": "parked", "subject": ticket_key,
+            "comment_id": approval_id, "author": author,
+            "decision": "Parked: " + _actions._parking_reason_text(reasons),
+            "impact": "Excluded from implementation readiness and handoff until every reason is resolved.",
+            "machine": _parking_machine_line(reasons), "ref": marker,
+        }
+        ticket_entries = coordinator_entries_by_ticket.setdefault(ticket_key, []) \
+            if coordinator_entries_by_ticket is not None else []
+        if not any(item.get("ref") == marker for item in ticket_entries if isinstance(item, dict)):
+            ticket_entries.append(update_entry)
+        combined_entries = ticket_entries or [update_entry]
+        updated_description = _actions.append_coordinator_updates(
+            description, combined_entries, plan_version=plan_version,
+        )
+        old_labels = set(_actions.labels(child))
+        updated_labels = sorted(old_labels | {_actions.UNCLARIFIED_LABEL})
+        fields = {}
+        if set(updated_labels) != old_labels:
+            fields["labels"] = updated_labels
+        if updated_description != description:
+            fields["description"] = updated_description
+        if fields:
+            _actions.call_write("jira_update_issue", {"issue_key": ticket_key, "fields": json.dumps(fields)})
+        verified = _actions.get_resolver_issue(
+            ticket_key, fields=f"summary,parent,description,status,labels,{config[1]}",
+        )
+        if _actions.UNCLARIFIED_LABEL not in _actions.labels(verified):
+            raise RuntimeError(f"Parked label was not verified for {ticket_key}")
+        verified_description = str(_actions.value(verified, "description") or "")
+        if any(str(item.get("ref") or "") not in verified_description for item in combined_entries):
+            raise RuntimeError(f"Coordinator approval entries were not verified for {ticket_key}")
+        if marker not in verified_description or _parking_machine_line(reasons) not in verified_description:
+            raise RuntimeError(f"Coordinator parking evidence was not verified for {ticket_key}")
+        records[ticket_key] = record
+        parked.append(ticket_key)
+    if parked:
+        parking_state.write(
+            control_key, _actions.parent_key(control), str(_actions.value(control, "summary") or control_key), records,
+        )
+    return sorted(parked)
 
 
 def parking_command(request: dict, config: tuple[str, str, str]) -> dict:
