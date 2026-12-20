@@ -356,11 +356,6 @@
             "agent": { "$ref": "#/$defs/text" },
             "reason": { "$ref": "#/$defs/text" }
           },
-          "if": { "properties": { "lane": { "const": "agent" } } },
-          "then": {
-            "required": ["repository"],
-            "properties": { "repository": { "$ref": "#/$defs/text" } }
-          },
           "additionalProperties": true
         }
       },

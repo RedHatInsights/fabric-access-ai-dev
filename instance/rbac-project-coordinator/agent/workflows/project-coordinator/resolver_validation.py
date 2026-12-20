@@ -106,6 +106,24 @@ def _resolver_action_validation(manifest: dict, resolution: dict) -> tuple[list[
         for item in resolution.get("comments", []) if isinstance(item, dict)
         for action_id in item.get("actions", []) if isinstance(action_id, str)
     }
+    comment_role = {
+        str(item.get("comment_id")): str(item.get("role") or "")
+        for item in manifest.get("comments", []) if isinstance(item, dict)
+    }
+    action_source_roles: dict[str, set[str]] = {}
+    for item in resolution.get("comments", []) if isinstance(resolution, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        role = comment_role.get(str(item.get("comment_id") or ""), "")
+        for aid in item.get("actions", []) if isinstance(item.get("actions"), list) else []:
+            if isinstance(aid, str):
+                action_source_roles.setdefault(aid, set()).add(role)
+    parked_reason_types = {
+        str(item.get("ticket_id") or item.get("key") or ""): {
+            str(reason.get("type")) for reason in item.get("reasons", []) if isinstance(reason, dict)
+        }
+        for item in manifest.get("parked_tickets", []) if isinstance(item, dict)
+    }
     valid = []
     action_ids = set()
     for action in actions:
@@ -128,6 +146,7 @@ def _resolver_action_validation(manifest: dict, resolution: dict) -> tuple[list[
             errors.append(f"{action_id} has no verified comment citation and needs human review")
             continue
         verified_citations = []
+        has_human_comment = False
         for citation in citations:
             if not isinstance(citation, dict):
                 continue
@@ -141,6 +160,8 @@ def _resolver_action_validation(manifest: dict, resolution: dict) -> tuple[list[
                     and str(citation.get("author") or source.get("author")) == str(source.get("author"))
                 ):
                     verified_citations.append(citation)
+                    if str(source.get("author_class") or "") == "human":
+                        has_human_comment = True
             elif citation.get("type") == "jira":
                 if _actions._resolver_citation_is_verified(citation, manifest):
                     verified_citations.append(citation)
@@ -198,8 +219,15 @@ def _resolver_action_validation(manifest: dict, resolution: dict) -> tuple[list[
             if not str(action.get("summary") or action.get("decision") or action.get("proposal") or "").strip():
                 errors.append(f"{action_id} needs a concise answer summary")
                 continue
+        # R-H5: a comment on the Epic always yields a decision, enforced by the
+        # source role rather than relying on the subagent prompt.
+        if "epic" in action_source_roles.get(action_id, set()):
+            action = {**action, "kind": "decision"}
+        # D1 / R-H4: a factual answer is auto-recorded only when its key citation
+        # is a verified human comment; code/PR/doc/bot-backed answers become
+        # decisions (published as R-N recommendations needing /coord accept).
         if action.get("type") == "answer" and action.get("kind") == "factual" and (
-            action.get("confidence") != "high" or not any(item.get("type") == "comment" for item in verified_citations)
+            action.get("confidence") != "high" or not has_human_comment
         ):
             action = {**action, "kind": "decision"}
         action_type = action.get("type")
@@ -208,9 +236,18 @@ def _resolver_action_validation(manifest: dict, resolution: dict) -> tuple[list[
             item for item in manifest.get("open_questions", [])
             if isinstance(item, dict) and item.get("id") == action.get("question")
         ), {}) if action_type == "answer" else {}
+        # D2 / R-K1 / R-K4: unparking for a question reason runs the incremental
+        # planner track; every other unpark reason stays on the direct track and
+        # restores the planned lane.
+        question_unpark = action_type == "unpark" and "question" in parked_reason_types.get(
+            str(action.get("ticket") or ""), set()
+        )
         track = "direct" if (
-            action_type == "answer" and answer_question.get("scope", "epic") == "tickets"
-        ) or action_type in {"park", "unpark", "add_dependency", "remove_dependency"} or direct_close else "planner"
+            (action_type == "answer" and answer_question.get("scope", "epic") == "tickets")
+            or action_type in {"park", "add_dependency", "remove_dependency"}
+            or (action_type == "unpark" and not question_unpark)
+            or direct_close
+        ) else "planner"
         valid.append({**action, "application_track": track, "citations": verified_citations})
     return valid, errors
 

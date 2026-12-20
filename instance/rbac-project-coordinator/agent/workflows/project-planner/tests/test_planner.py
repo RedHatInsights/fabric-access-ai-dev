@@ -308,15 +308,34 @@ def test_build_to_publish_continuity(planner, coordinator, jira, monkeypatch, tm
     if repository_form in {"null", "omitted"}:
         repository = None
         ticket = plan["tickets"][0]
-        ticket["routing"] = {"lane": "human", "reason": "Publication owner is unknown"}
+        ticket["routing"] = {"lane": "agent"}
         ticket["readiness"]["touched_modules_known"] = False
         if repository_form == "null":
             ticket["routing"]["repository"] = None
             ticket["touched_modules"] = []
         else:
             del ticket["touched_modules"]
+        # The repository is unknown, so the ticket is parked on a ticket-scoped
+        # question and states the agent lane it will have after unparking; its
+        # only covered criterion is therefore deferred.
+        plan["criteria"][0]["status"] = "deferred"
         plan["questions"] = [{
-            "id": "Q-1", "question": "Who owns publication of this guide?", "ticket_ids": ["RHCLOUD-102"],
+            "id": "Q-1", "question": "Which repository publishes this guide?",
+            "scope": "tickets", "ticket_ids": ["RHCLOUD-102"],
+        }]
+        # The agent post-unpark lane has no route while the repository is
+        # unknown, so the deterministic parking list carries both the question
+        # and the no_implementation_agent reason.
+        parked_team = str(next(
+            item.get("team_id") for item in manifest["implementation_tickets"]
+            if item.get("key") == "RHCLOUD-102"
+        ))
+        plan["parking"] = [{
+            "ticket_id": "RHCLOUD-102",
+            "reasons": [
+                {"type": "question", "question_ids": ["Q-1"]},
+                {"type": "no_implementation_agent", "repository": "", "team": parked_team},
+            ],
         }]
     assert planner.validate_plan(plan, manifest) == []
     manifest_path.with_name("plan.v1.yaml").write_text(json.dumps(plan))
@@ -869,6 +888,13 @@ def test_plan_validator_accepts_proposed_work_with_empty_ticket_inventory(planne
     }]
     plan["criteria"][0]["status"] = "deferred"
     plan["parking"] = [{"ticket_id": "P-1", "reasons": [{"type": "question", "question_ids": ["Q-1"]}]}]
+    assert contract.validate_plan(plan, manifest) == []
+    # R-B5: a parked ticket may not rest its human lane on the open question; it
+    # must state the agent/human lane it will have after unparking.
+    plan["tickets"][0]["routing"] = {"lane": "human", "reason": "Waiting on Q-1"}
+    assert any("human routing cannot rest on an open question" in error
+               for error in contract.validate_plan(plan, manifest))
+    plan["tickets"][0]["routing"] = {"lane": "agent", "repository": "rbac-config"}
     assert contract.validate_plan(plan, manifest) == []
     rendered = contract.render_approval_sections(plan, manifest)
     assert "Q-1" in rendered and "applies to named tickets" in rendered

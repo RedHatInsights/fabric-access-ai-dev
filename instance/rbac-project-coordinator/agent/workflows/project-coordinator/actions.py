@@ -2878,6 +2878,8 @@ def create_selection(control: dict, request_comment_id: str, config: tuple[str, 
     planner_plan = assessment["planner_plan"]
     if not planner_plan["current"]:
         raise ValueError("A current PLANNER plan is required before creating proposed tickets. Post /coord plan to initialize or refresh it")
+    if open_epic_questions(planner_plan):
+        raise ValueError("/coord create is blocked while an Epic-scoped Planner question is open; answer it and re-plan before creating tickets")
     plan_positions = [
         index for index, item in enumerate(items)
         if str(item.get("id") or "") == str(planner_plan.get("comment_id") or "")
@@ -2891,11 +2893,18 @@ def create_selection(control: dict, request_comment_id: str, config: tuple[str, 
     ):
         raise ValueError("The planner proposal is stale after intervening user feedback or a planner refresh request")
 
+    # R-D9 / R-C3: parked proposals are never created.
+    parked_proposal_ids = {
+        str(entry.get("ticket_id") or "").upper()
+        for entry in planner_plan.get("parking", []) if isinstance(entry, dict)
+    }
     by_id = {}
     for planned in planner_plan.get("tickets", []):
         if not isinstance(planned, dict) or planned.get("action") != "create":
             continue
         proposal_id = str(planned.get("id") or "").upper()
+        if proposal_id in parked_proposal_ids:
+            continue
         if not re.fullmatch(r"P-[1-9][0-9]*", proposal_id) or proposal_id in by_id:
             raise ValueError("Planner task document contains invalid or duplicate proposal IDs")
         assignment = planner_plan["proposal_assignments"].get(proposal_id)

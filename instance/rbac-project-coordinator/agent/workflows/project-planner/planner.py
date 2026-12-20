@@ -1214,10 +1214,8 @@ def require_repository_review(manifest: dict, plan: dict | None) -> dict:
         routing = ticket.get("routing") or {}
         if repository is not None and routing.get("repository") != repository:
             raise ValueError(f"{ticket_id} repository differs from the published repository review; request a new plan")
-        if ticket_id in unresolved and (
-            routing.get("lane") != "human" or ticket_id not in question_tickets
-        ):
-            raise ValueError(f"{ticket_id} has unresolved repository context and needs a human-routed blocking question")
+        if ticket_id in unresolved and ticket_id not in question_tickets:
+            raise ValueError(f"{ticket_id} has unresolved repository context and needs a blocking question")
     for ticket in plan.get("tickets", []):
         if not isinstance(ticket, dict) or ticket.get("action") == "remove_from_epic":
             continue

@@ -375,13 +375,6 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
 
     question_entries = plan.get("questions")
     question_entries = question_entries if isinstance(question_entries, list) else []
-    question_ticket_ids = {
-        ticket_id
-        for question in question_entries
-        if isinstance(question, dict)
-        for ticket_id in (question.get("ticket_ids") if isinstance(question.get("ticket_ids"), list) else [])
-        if isinstance(ticket_id, str)
-    }
     ticket_scoped_question_ids = {
         ticket_id
         for question in question_entries
@@ -455,12 +448,9 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
             routing = {}
         if routing.get("lane") == "human" and not str(routing.get("reason") or "").strip():
             errors.append(f"{ticket_id} human routing needs a reason")
-        question_blocked_human = (
-            ticket_id in question_ticket_ids and routing.get("lane") == "human"
-        )
         question_parked = ticket_id in ticket_scoped_question_ids
         if split_recommended and (
-            (action != "split" and not (action == "keep" and question_blocked_human))
+            (action != "split" and not (action == "keep" and question_parked))
             or routing.get("lane") != "human" or routing.get("repository") is not None
         ):
             errors.append(f"{ticket_id} must be a human-owned split parent without a repository, or raise a blocking question")
@@ -472,17 +462,29 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
             readiness.get(check) is not True
             for check in readiness_checks
             if not (ticket.get("action") == "split" and check == "one_pr_scope")
-        ) and not question_blocked_human and not question_parked:
+        ) and not question_parked:
             errors.append(f"{ticket_id} fails Definition of Ready; refine it or split it before publication")
         resources_by_ticket[ticket_id] = touched_resources(
-            ticket, errors, allow_unknown=question_blocked_human or question_parked,
+            ticket, errors, allow_unknown=question_parked,
         )
         if action == "split" and routing.get("lane") != "human":
             errors.append(f"{ticket_id} is a split parent and must remain human-owned until its child work is complete")
         repository = routing.get("repository")
         existing_ticket = next((item for item in manifest.get("implementation_tickets", []) if item.get("key") == ticket_id), None)
         exempt = bool(existing_ticket and manifest.get("placement_required") and not requires_placement(existing_ticket))
-        if repository is None and (question_blocked_human or split_recommended or (exempt and routing.get("lane") == "human")):
+        if (
+            routing.get("lane") == "human"
+            and question_parked
+            and action != "split"
+            and not split_recommended
+            and not (existing_ticket and existing_ticket.get("assignee"))
+            and not exempt
+        ):
+            errors.append(
+                f"{ticket_id} human routing cannot rest on an open question; "
+                "state the lane it will have after unparking"
+            )
+        if repository is None and (question_parked or split_recommended or (exempt and routing.get("lane") == "human")):
             pass
         elif (not isinstance(repository, str)
                 or repository not in set(manifest.get("available_repositories", []))):
@@ -492,7 +494,7 @@ def validate_plan(plan: dict, manifest: dict) -> list[str]:
         if placed_proposal:
             ticket_team_id = routing.get("team_id")
             placement_teams = manifest["placement_teams"]
-            if repository is None and question_blocked_human and ticket_team_id is None:
+            if repository is None and question_parked and ticket_team_id is None:
                 pass
             elif (not isinstance(repository, str) or not isinstance(ticket_team_id, str)
                   or ticket_team_id not in placement_teams.get(repository, {})):

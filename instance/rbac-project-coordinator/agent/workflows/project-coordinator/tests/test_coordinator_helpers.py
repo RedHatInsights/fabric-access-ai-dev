@@ -260,6 +260,45 @@ def test_parked_and_external_blocker_assessment_matches_shared_parity_fixture():
     assert [item["key"] for item in ready["ready"]] == fixture["expected"]["ready_after_blocker_completes"]
 
 
+def test_team_scoping_matches_shared_parity_fixture():
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "team-scope.json").read_text())
+    assert fixture["team_field_id"] == TEAM_FIELD
+    for case in fixture["cases"]:
+        control = issue(
+            fixture["control_key"], parent=fixture["parent_key"],
+            labels=["dev-bot-coordinator"],
+        )
+        control["fields"][TEAM_FIELD] = (
+            None if case["control_team"] is None else {"id": case["control_team"]}
+        )
+        children = []
+        for entry in case["children"]:
+            child = issue(entry["key"], parent=fixture["parent_key"])
+            if entry.get("team_field_missing"):
+                del child["fields"][TEAM_FIELD]
+            else:
+                child["fields"][TEAM_FIELD] = (
+                    None if entry["team"] is None else {"id": entry["team"]}
+                )
+            children.append(child)
+        scoped = sorted(
+            coordinator.key_of(child)
+            for child in coordinator.implementation_children(
+                children, control, TEAM_FIELD, "dev-bot-coordinator",
+            )
+        )
+        if case["expected"]["error"]:
+            # A child missing the Team field is a hard error in the Rehor preflight
+            # (R-D12); the Python coordinator consumes preflight-validated children,
+            # so here it simply leaves a Team-less child out of the control Team's scope.
+            missing = [e["key"] for e in case["children"] if e.get("team_field_missing")]
+            assert all(key not in scoped for key in missing), case["name"]
+            continue
+        assert scoped == sorted(case["expected"]["in_scope"]), case["name"]
+        for key in case["expected"]["other_team"]:
+            assert key not in scoped, case["name"]
+
+
 def test_approved_parking_writes_and_verifies_label_footer_and_memory_record(jira_store, monkeypatch):
     store, _writes = jira_store
     child = store["RHCLOUD-102"]
@@ -1558,6 +1597,48 @@ def test_normal_ticket_creation_requires_explicit_named_proposal(jira_store):
     assert set(store["RHCLOUD-105"]["fields"]["labels"]) == {
         "phase:01", "repo:rbac-config", "dev-bot-agent-ready", "plan-ticket:P-1",
     }
+
+
+def test_create_refuses_open_epic_question_and_skips_parked_proposals(jira_store):
+    # R-D9 / R-C3: /coord create is blocked by an open Epic question and never
+    # creates a parked proposal.
+    store, writes = jira_store
+    control = store["RHCLOUD-101"]
+    planner_comment = control["fields"]["comment"]["comments"][-1]
+    PLANNER_STATES[control["key"]]["plan"]["tickets"].append({
+        "id": "P-1", "action": "create", "summary": "Add routing test",
+        "description": "Verify route selection", "criterion_ids": [],
+        "definition_of_done": ["The route is tested"], "verification": ["Run the routing test"],
+        "touched_modules": ["routing"], "dependencies": [],
+        "readiness": {
+            "clear_goal": True, "verifiable_done": True, "one_pr_scope": True,
+            "touched_modules_known": True, "dependencies_known": True,
+        },
+        "routing": {"lane": "agent", "repository": "rbac-config"},
+    })
+    control["fields"]["comment"]["comments"] = [
+        planner_comment,
+        {"id": "502", "author": {"account_id": "reviewer"}, "body": "/coord create P-1"},
+    ]
+    request = {
+        "control_key": "RHCLOUD-101", "request_comment_id": "502", "proposal_id": "P-1",
+        "phase": "01", "summary": "Add routing test", "description": "Verify route selection",
+    }
+
+    PLANNER_STATES[control["key"]]["plan"]["questions"] = [
+        {"id": "Q-1", "scope": "epic", "question": "What is the Epic really about?"},
+    ]
+    with pytest.raises(ValueError, match="Epic-scoped Planner question is open"):
+        actions.create_ticket(request, CONFIG)
+    assert not any(name == "jira_create_issue" for name, _ in writes)
+
+    PLANNER_STATES[control["key"]]["plan"]["questions"] = []
+    PLANNER_STATES[control["key"]]["plan"]["parking"] = [
+        {"ticket_id": "P-1", "reasons": [{"type": "question", "question_ids": ["Q-1"]}]},
+    ]
+    with pytest.raises(ValueError, match="Unknown proposal IDs"):
+        actions.create_ticket(request, CONFIG)
+    assert not any(name == "jira_create_issue" for name, _ in writes)
 
 
 @pytest.mark.parametrize("existing", [False, True])

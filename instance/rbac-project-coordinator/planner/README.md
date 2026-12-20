@@ -25,12 +25,13 @@ DAG through repository Rehor bots or existing human owners.
    not blanket routing: the planner checks that the selected repository fits
    each ticket. The control ticket lists known mappings and asks only about
    unresolved choices. Missing mappings do not stop planning: affected tickets
-   remain human-routed and appear with blocking questions. Add `repo:` labels
+   are parked on blocking ticket-scoped questions and state the lane they will
+   have after unparking. Add `repo:` labels
    to the control ticket, parent Epic, or affected child ticket where they best
    describe the work, or clarify the mapping with a new `/coord plan` request.
    Existing Jira Team assignments are preserved. For a child without a Team,
-   the planner recommends the control ticket's Team and keeps the ticket
-   human-routed until someone updates its Jira ownership field.
+   the planner recommends the control ticket's Team and parks the ticket on the
+   missing implementation route until someone updates its Jira ownership field.
 4. The planner reads selected repository context and declared documentation
    when available. It publishes an approval package even when context is
    incomplete, with **Questions**,
@@ -143,12 +144,13 @@ when those settings are enabled; a manual command is not needed for those scans.
 Resolver context includes read-only snapshots of routed repositories, declared
 project and review documents, and open PRs for planned tickets. Actions can cite
 only paths, documents, PRs, Jira issues, and comments verified in that context.
-`/coord accept` records the human decision. Small validated answers and park or
-unpark actions update the current plan as a minor revision. Dependency changes
-also apply directly when they preserve the validated parking set and acyclic
-DAG. Scope changes, ticket creation, refinement, rerouting, and unresolved
-closure decisions go through the Planner and still require `/coord plan approve`
-before Jira writes or handoffs. The direct close track requires a merged PR
+`/coord accept` records the human decision. Validated answers to ticket-scoped
+questions, manual parks, and unparks for non-question reasons update the current
+plan as a minor revision directly. Dependency changes also apply directly when
+they preserve the validated parking set and acyclic DAG. Unparking a ticket
+parked on a question, answering an Epic-scoped question, scope changes, ticket
+creation, refinement, rerouting, and unresolved closure decisions go through the
+Planner and still require `/coord plan approve` before Jira writes or handoffs. The direct close track requires a merged PR
 that references an already-done ticket, or an existing Jira duplicate link to
 a ticket in the same Epic. Without the duplicate link, route the proposal
 through the Planner and require approval. `/coord reopen KEY` is limited to
@@ -284,8 +286,9 @@ If no parent description, existing direct Epic children, human answers, project
 documentation, or repository context is available, the planner still publishes
 a question-only draft. It does not invent implementation tickets or acceptance
 criteria. Missing repository details on existing tickets become blocking
-questions; every existing ticket stays in a minimal plan and unready work
-remains human-routed until a revised plan resolves those questions.
+ticket-scoped questions; every existing ticket stays in a minimal plan and
+unready work is parked, stating the lane it will have after unparking, until a
+revised plan resolves those questions.
 
 The Jira connector needs permission to read the parent and comment on the
 control ticket. The existing coordinator preflight checks control ticket

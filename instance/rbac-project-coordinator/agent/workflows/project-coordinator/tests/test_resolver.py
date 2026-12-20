@@ -270,6 +270,102 @@ def test_dependency_actions_are_direct_only_for_two_planned_tickets():
     assert rejected == []
 
 
+def test_factual_answer_auto_records_only_with_a_human_comment_citation():
+    # D1 / R-H4: a factual answer is auto-recorded only when its key citation is
+    # a verified human comment; bot/triage/review-backed answers become decisions.
+    from actions import _resolver_action_validation
+
+    def kind_for(author_class, role="child"):
+        source = {
+            "ticket": "RHCLOUD-5", "comment_id": "40", "author": "A",
+            "author_class": author_class, "role": role, "body": "Keep current behavior.",
+        }
+        manifest = {
+            "comments": [source], "open_questions": [{"id": "Q-1", "scope": "tickets"}],
+            "ticket_snapshots": [{"key": "RHCLOUD-5"}],
+        }
+        resolution = {
+            "comments": [{"ticket": "RHCLOUD-5", "comment_id": "40",
+                          "classification": "actionable", "actions": ["A-1"]}],
+            "actions": [{
+                "id": "A-1", "type": "answer", "question": "Q-1", "kind": "factual",
+                "confidence": "high", "summary": "Keep it.",
+                "citations": [{"type": "comment", "ticket": "RHCLOUD-5",
+                               "comment_id": "40", "quote": "Keep current behavior."}],
+            }],
+        }
+        actions, errors = _resolver_action_validation(manifest, resolution)
+        assert errors == [], errors
+        return actions[0]["kind"]
+
+    assert kind_for("human") == "factual"
+    assert kind_for("triage") == "decision"
+    assert kind_for("review") == "decision"
+    assert kind_for("other_bot") == "decision"
+
+
+def test_epic_comments_always_yield_a_decision():
+    # R-H5: a factual answer backed by a human Epic comment is still a decision.
+    from actions import _resolver_action_validation
+
+    source = {
+        "ticket": "RHCLOUD-1", "comment_id": "50", "author": "A",
+        "author_class": "human", "role": "epic", "body": "Keep current behavior.",
+    }
+    manifest = {
+        "comments": [source], "parent_key": "RHCLOUD-1",
+        "open_questions": [{"id": "Q-1", "scope": "tickets"}],
+        "ticket_snapshots": [{"key": "RHCLOUD-5"}],
+    }
+    resolution = {
+        "comments": [{"ticket": "RHCLOUD-1", "comment_id": "50",
+                      "classification": "actionable", "actions": ["A-1"]}],
+        "actions": [{
+            "id": "A-1", "type": "answer", "question": "Q-1", "kind": "factual",
+            "confidence": "high", "summary": "Keep it.",
+            "citations": [{"type": "comment", "ticket": "RHCLOUD-1",
+                           "comment_id": "50", "quote": "Keep current behavior."}],
+        }],
+    }
+    actions, errors = _resolver_action_validation(manifest, resolution)
+    assert errors == [], errors
+    assert actions[0]["kind"] == "decision"
+
+
+def test_unpark_track_depends_on_parking_reason():
+    # R-K1 / R-K4: a question-reason unpark runs the planner track; every other
+    # parking reason stays on the direct track.
+    from actions import _resolver_action_validation
+
+    def track_for(reason_type):
+        source = {
+            "ticket": "RHCLOUD-5", "comment_id": "60", "author": "A",
+            "author_class": "human", "role": "child", "body": "Please unpark RHCLOUD-5.",
+        }
+        manifest = {
+            "comments": [source], "open_questions": [],
+            "ticket_snapshots": [{"key": "RHCLOUD-5"}],
+            "parked_tickets": [{"ticket_id": "RHCLOUD-5", "reasons": [{"type": reason_type}]}],
+        }
+        resolution = {
+            "comments": [{"ticket": "RHCLOUD-5", "comment_id": "60",
+                          "classification": "actionable", "actions": ["A-1"]}],
+            "actions": [{
+                "id": "A-1", "type": "unpark", "ticket": "RHCLOUD-5", "kind": "decision",
+                "proposal": "Unpark it.",
+                "citations": [{"type": "comment", "ticket": "RHCLOUD-5",
+                               "comment_id": "60", "quote": "Please unpark RHCLOUD-5."}],
+            }],
+        }
+        actions, errors = _resolver_action_validation(manifest, resolution)
+        assert errors == [], errors
+        return actions[0]["application_track"]
+
+    assert track_for("question") == "planner"
+    assert track_for("external_dependency") == "direct"
+    assert track_for("manual") == "direct"
+
+
 def test_resolver_citations_must_match_loaded_repo_doc_pr_and_jira_evidence(tmp_path):
     actions = importlib.import_module("actions")
     root = tmp_path / "insights-rbac"
