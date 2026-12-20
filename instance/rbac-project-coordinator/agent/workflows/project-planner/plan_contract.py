@@ -951,6 +951,49 @@ def implementation_phases(plan: dict, manifest: dict | None = None) -> dict[tupl
     return dict(phases)
 
 
+def _approval_parking_reason(reason: dict) -> str:
+    """Render one stored parking reason as human-readable approval text."""
+    kind = reason.get("type")
+    if kind == "question":
+        return "open questions " + ", ".join(reason.get("question_ids", []))
+    if kind == "external_dependency":
+        return f"blocked by {reason.get('blocker_key')} ({reason.get('status')})"
+    if kind == "no_implementation_agent":
+        return f"no implementation route for {reason.get('repository')} on Team {reason.get('team')}"
+    if kind == "dependent_of":
+        return "(dependent of " + ", ".join(reason.get("ticket_ids", [])) + ")"
+    if kind == "manual":
+        return str(reason.get("text") or "manual parking")
+    return ""
+
+
+def render_parking_section(plan: dict) -> list[str]:
+    """Render the 'Parked on approval' lines, or [] when nothing is parked."""
+    entries = plan.get("parking")
+    if not isinstance(entries, list) or not entries:
+        return []
+    summaries = {
+        str(ticket.get("id")): str(ticket.get("summary") or "")
+        for ticket in plan.get("tickets", []) if isinstance(ticket, dict) and ticket.get("id")
+    }
+    lines = ["", "## Parked on approval", ""]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        ticket_id = str(entry.get("ticket_id") or "")
+        summary = summaries.get(ticket_id, "")
+        reasons = entry.get("reasons") if isinstance(entry.get("reasons"), list) else []
+        rendered = "; ".join(
+            text for reason in reasons if isinstance(reason, dict)
+            and (text := _approval_parking_reason(reason))
+        )
+        heading = f"- **{ticket_id}**"
+        if summary:
+            heading += f" — {summary}"
+        lines.append(f"{heading} · {rendered}" if rendered else heading)
+    return lines
+
+
 def render_approval_sections(plan: dict, manifest: dict | None = None, *, jira_browse_base: str = "") -> str:
     questions = plan.get("questions") or []
     lines = ["## Questions (blocking)", ""]
@@ -993,6 +1036,7 @@ def render_approval_sections(plan: dict, manifest: dict | None = None, *, jira_b
         ]
         status = criterion.get("status", "covered" if covering else "gap")
         lines.append(f"| `{criterion.get('id')}` — {criterion.get('text')} | {criterion.get('origin')} | {status} | {', '.join(covering) or 'None'} |")
+    lines += render_parking_section(plan)
     lines += ["", "## Proposed changes", ""]
     diffs = plan.get("diff") or []
     if diffs:

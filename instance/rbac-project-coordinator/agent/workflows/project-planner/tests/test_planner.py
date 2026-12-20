@@ -1037,6 +1037,49 @@ def test_parking_detects_missing_team_route_and_records_manual_reason(planner):
     ]
 
 
+def test_approval_comment_renders_parked_on_approval_for_every_reason_type(planner):
+    # R-B6: the planner approval comment shows a "Parked on approval" section,
+    # before "Proposed changes", rendering each parking reason human-readably.
+    contract = importlib.import_module("plan_contract")
+    plan = {
+        "questions": [], "criteria": [], "diff": [],
+        "tickets": [
+            {"id": "RHCLOUD-102", "action": "keep", "summary": "Open question work",
+             "routing": {"lane": "agent"}, "criterion_ids": [], "dependencies": []},
+            {"id": "RHCLOUD-103", "action": "keep", "summary": "Downstream of 102",
+             "routing": {"lane": "agent"}, "criterion_ids": [], "dependencies": []},
+            {"id": "RHCLOUD-104", "action": "keep", "summary": "Blocked and unrouted",
+             "routing": {"lane": "agent"}, "criterion_ids": [], "dependencies": []},
+            {"id": "RHCLOUD-105", "action": "keep", "summary": "Manually parked",
+             "routing": {"lane": "human"}, "criterion_ids": [], "dependencies": []},
+        ],
+        "parking": [
+            {"ticket_id": "RHCLOUD-102", "reasons": [
+                {"type": "question", "question_ids": ["Q-1", "Q-3"]}]},
+            {"ticket_id": "RHCLOUD-103", "reasons": [
+                {"type": "dependent_of", "ticket_ids": ["RHCLOUD-102"]}]},
+            {"ticket_id": "RHCLOUD-104", "reasons": [
+                {"type": "external_dependency", "blocker_key": "RHCLOUD-900",
+                 "status": "In Progress", "in_epic": False},
+                {"type": "no_implementation_agent", "repository": "restricted-repo",
+                 "team": "access-team"}]},
+            {"ticket_id": "RHCLOUD-105", "reasons": [
+                {"type": "manual", "text": "Waiting for owner decision.",
+                 "author": "Reviewer", "source_comment_id": "501"}]},
+        ],
+    }
+    rendered = contract.render_approval_sections(plan, {})
+    assert rendered.index("## Parked on approval") < rendered.index("## Proposed changes")
+    assert "- **RHCLOUD-102** — Open question work · open questions Q-1, Q-3" in rendered
+    assert "- **RHCLOUD-103** — Downstream of 102 · (dependent of RHCLOUD-102)" in rendered
+    assert ("- **RHCLOUD-104** — Blocked and unrouted · blocked by RHCLOUD-900 (In Progress); "
+            "no implementation route for restricted-repo on Team access-team") in rendered
+    assert "- **RHCLOUD-105** — Manually parked · Waiting for owner decision." in rendered
+
+    plan["parking"] = []
+    assert "## Parked on approval" not in contract.render_approval_sections(plan, {})
+
+
 def test_legacy_request_uses_deployment_settings_and_checks_parent(planner, jira, monkeypatch):
     _, tmp_path = jira
     settings_path(tmp_path).write_text(json.dumps({**legacy_settings(), "docs_base": "https://github.com/ignored/docs"}))
