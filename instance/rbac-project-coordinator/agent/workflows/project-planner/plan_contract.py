@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import hashlib
 import re
 from collections import defaultdict, deque
 from pathlib import PurePosixPath
 
 import yaml
 
-from coordinator_helpers import COMPLETED_TICKET_EDIT_ACTIONS, is_complete, requires_placement
+from coordinator_helpers import is_complete, requires_placement
 
 PLAN_ID_RE = re.compile(r"(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)\Z")
 JIRA_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
 PROPOSAL_ID_RE = re.compile(r"P-[1-9][0-9]*\Z")
 DIFF_ID_RE = re.compile(r"D[1-9][0-9]*\Z")
 QUESTION_ID_RE = re.compile(r"Q-[1-9][0-9]*\Z")
+COMPLETE_STATUSES = {"done", "closed", "resolved", "release pending"}
 
 
 def normalize_touched_path(value: object) -> str:
@@ -95,6 +98,16 @@ def excluded_from_execution(ticket: dict) -> bool:
     return isinstance(routing, dict) and routing.get("lane") == "excluded"
 
 
+def parked_ticket_ids(plan: dict) -> set[str]:
+    entries = plan.get("parking")
+    if not isinstance(entries, list):
+        return set()
+    return {
+        item["ticket_id"] for item in entries
+        if isinstance(item, dict) and isinstance(item.get("ticket_id"), str)
+    }
+
+
 def exclusion_question_resolved(question: dict, excluded: set[str]) -> bool:
     # Recognize the legacy workflow-support blocker once its ticket can be
     # represented explicitly. Product and acceptance-criterion questions stay open.
@@ -107,12 +120,218 @@ def exclusion_question_resolved(question: dict, excluded: set[str]) -> bool:
     )
 
 
-def validate_plan(
-    plan: dict,
-    manifest: dict,
-    *,
-    allow_legacy_completed_edits: bool = False,
-) -> list[str]:
+def expected_parking(plan: dict, manifest: dict) -> list[dict]:
+    """Recompute all deterministic parking reasons from the plan inputs."""
+    raw_tickets = plan.get("tickets")
+    tickets = {
+        str(item.get("id")): item for item in raw_tickets
+        if isinstance(item, dict) and item.get("id") and item.get("action") != "remove_from_epic"
+    } if isinstance(raw_tickets, list) else {}
+    existing = {
+        str(item.get("key")): item for item in manifest.get("implementation_tickets", [])
+        if isinstance(item, dict) and item.get("key")
+    }
+    reasons: dict[str, list[dict]] = defaultdict(list)
+
+    def add(ticket_id: str, reason: dict) -> None:
+        if ticket_id in tickets:
+            reasons[ticket_id].append(reason)
+
+    for question in plan.get("questions", []) if isinstance(plan.get("questions"), list) else []:
+        if not isinstance(question, dict) or question.get("scope", "epic") != "tickets":
+            continue
+        question_id = str(question.get("id") or "")
+        for ticket_id in question.get("ticket_ids", []) if isinstance(question.get("ticket_ids"), list) else []:
+            if isinstance(ticket_id, str):
+                add(ticket_id, {"type": "question", "question_ids": [question_id]})
+
+    route_data_present = isinstance(manifest.get("agent_routes"), dict)
+    routes = manifest.get("agent_routes") if route_data_present else {}
+    control_team = str(manifest.get("control_team_id") or "")
+    for ticket_id, ticket in tickets.items():
+        routing = ticket.get("routing") if isinstance(ticket.get("routing"), dict) else {}
+        if routing.get("lane") != "agent":
+            continue
+        live = existing.get(ticket_id, {})
+        assignee = live.get("assignee") or ""
+        if isinstance(assignee, dict):
+            assignee = assignee.get("accountId") or assignee.get("account_id") or ""
+        if str(assignee).strip():
+            continue
+        repository = routing.get("repository")
+        route = routes.get(repository) if isinstance(repository, str) else None
+        team = str(live.get("team_id") or routing.get("team_id") or control_team)
+        route_team = str((route or {}).get("team_id") or control_team) if isinstance(route, dict) else ""
+        if route_data_present and (not isinstance(route, dict) or (team and route_team and team != route_team)):
+            add(ticket_id, {
+                "type": "no_implementation_agent",
+                "repository": str(repository or ""),
+                "team": team,
+            })
+
+    external = manifest.get("external_dependencies")
+    if isinstance(external, dict):
+        for ticket_id, blockers in external.items():
+            if not isinstance(blockers, list):
+                continue
+            for blocker in blockers:
+                if not isinstance(blocker, dict):
+                    continue
+                status = str(blocker.get("status") or "Unknown")
+                if status.casefold() in COMPLETE_STATUSES:
+                    continue
+                key = str(blocker.get("key") or "")
+                if key:
+                    add(str(ticket_id), {
+                        "type": "external_dependency", "blocker_key": key,
+                        "status": status, "in_epic": bool(blocker.get("in_epic")),
+                    })
+
+    manual = manifest.get("manual_parking")
+    if isinstance(manual, list):
+        for item in manual:
+            if not isinstance(item, dict):
+                continue
+            ticket_id = item.get("ticket_id")
+            if isinstance(ticket_id, str):
+                add(ticket_id, {
+                    "type": "manual", "text": str(item.get("text") or ""),
+                    "author": str(item.get("author") or ""),
+                    "source_comment_id": str(item.get("source_comment_id") or ""),
+                })
+
+    roots = set(reasons)
+    for reason_list in reasons.values():
+        merged: dict[tuple[str, str], set[str]] = {}
+        for reason in reason_list:
+            if reason.get("type") != "question":
+                continue
+            merged.setdefault(("question", ""), set()).update(reason["question_ids"])
+        reason_list[:] = [reason for reason in reason_list if reason.get("type") != "question"]
+        if merged:
+            reason_list.append({"type": "question", "question_ids": sorted(merged[("question", "")])})
+
+    # Park every transitive dependent and explain which independently parked
+    # ancestors make it unavailable.
+    roots_by_ticket = {ticket_id: {ticket_id} for ticket_id in roots}
+    changed = True
+    while changed:
+        changed = False
+        for ticket_id, ticket in tickets.items():
+            dependencies = ticket.get("dependencies")
+            if not isinstance(dependencies, list):
+                continue
+            ancestors = set()
+            for dependency in dependencies:
+                if isinstance(dependency, str):
+                    ancestors.update(roots_by_ticket.get(dependency, set()))
+            if ancestors:
+                dependent_reason = next(
+                    (item for item in reasons[ticket_id] if item.get("type") == "dependent_of"), None,
+                )
+                current_ancestors = set(dependent_reason.get("ticket_ids", [])) if dependent_reason else set()
+                if not ancestors.issubset(current_ancestors):
+                    merged = sorted(ancestors | current_ancestors)
+                    if dependent_reason:
+                        dependent_reason["ticket_ids"] = merged
+                    else:
+                        reasons[ticket_id].append({"type": "dependent_of", "ticket_ids": merged})
+                    changed = True
+                known = roots_by_ticket.setdefault(ticket_id, set())
+                if not ancestors.issubset(known):
+                    known.update(ancestors)
+                    changed = True
+
+    result = []
+    for ticket_id in sorted(reasons):
+        unique = {json.dumps(reason, sort_keys=True, separators=(",", ":")): reason for reason in reasons[ticket_id]}
+        ordered = [unique[key] for key in sorted(unique)]
+        result.append({"ticket_id": ticket_id, "reasons": ordered})
+    return result
+
+
+def incremental_plan_errors(plan: dict, guard: dict) -> list[str]:
+    """Enforce the accepted action's bounded ticket and criterion revision."""
+    if not isinstance(guard, dict) or guard.get("mode") != "incremental":
+        return []
+    errors = []
+    baseline_ids = set(guard.get("baseline_ticket_ids") or [])
+    allowed_ids = set(guard.get("allowed_ticket_ids") or [])
+    baseline_without_phase = guard.get("baseline_ticket_hashes_without_phase") or {}
+    current_tickets = {
+        str(item.get("id")): item for item in plan.get("tickets", [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    current_ids = set(current_tickets)
+    new_ids = current_ids - baseline_ids
+    if not baseline_ids <= current_ids:
+        errors.append("incremental plan must retain every existing plan ticket")
+    if any(not PROPOSAL_ID_RE.fullmatch(ticket_id) for ticket_id in new_ids):
+        errors.append("incremental plan may add only new P-N proposals")
+    if len(new_ids) > int(guard.get("max_new_tickets") or 0):
+        errors.append("incremental plan adds more proposals than the accepted actions allow")
+
+    for ticket_id in sorted((baseline_ids & current_ids) - allowed_ids):
+        ticket_without_phase = {
+            key: value for key, value in current_tickets[ticket_id].items() if key != "phase"
+        }
+        digest = hashlib.sha256(json.dumps(
+            ticket_without_phase, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        if digest != baseline_without_phase.get(ticket_id):
+            errors.append(f"incremental plan changes out-of-scope ticket {ticket_id}")
+
+    for diff in plan.get("diff", []) if isinstance(plan.get("diff"), list) else []:
+        if not isinstance(diff, dict):
+            continue
+        ticket_id = str(diff.get("ticket_id") or "")
+        if ticket_id not in allowed_ids and ticket_id not in new_ids:
+            errors.append(f"incremental plan has an out-of-scope diff for {ticket_id or '<unknown>'}")
+
+    allowed_criteria = set(guard.get("allowed_criterion_ids") or [])
+    baseline_criteria = guard.get("baseline_criteria") or {}
+    current_criteria = {
+        str(item.get("id")): item for item in plan.get("criteria", [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    allowed_ticket_ids = allowed_ids | new_ids
+    referenced_by_allowed = {
+        str(criterion_id)
+        for ticket_id, ticket in current_tickets.items() if ticket_id in allowed_ticket_ids
+        for criterion_id in ticket.get("criterion_ids", [])
+    }
+    if isinstance(guard.get("actions"), list):
+        for action in guard["actions"]:
+            if not isinstance(action, dict):
+                continue
+            referenced_by_allowed.update(
+                str(value) for value in action.get("criterion_ids", [])
+                if isinstance(value, str)
+            )
+            if isinstance(action.get("criterion_id"), str):
+                referenced_by_allowed.add(action["criterion_id"])
+
+    for criterion_id, baseline in baseline_criteria.items():
+        current = current_criteria.get(criterion_id)
+        if current is None:
+            if criterion_id not in allowed_criteria:
+                errors.append(f"incremental plan removes out-of-scope criterion {criterion_id}")
+            continue
+        old_content = {key: value for key, value in baseline.items() if key != "status"}
+        new_content = {key: value for key, value in current.items() if key != "status"}
+        if criterion_id not in allowed_criteria and old_content != new_content:
+            errors.append(f"incremental plan changes out-of-scope criterion {criterion_id}")
+        old_status, new_status = baseline.get("status"), current.get("status")
+        if old_status != new_status and {old_status, new_status} != {"covered", "deferred"}:
+            errors.append(f"incremental plan changes criterion status outside covered/deferred for {criterion_id}")
+
+    for criterion_id in current_criteria.keys() - baseline_criteria.keys():
+        if criterion_id not in allowed_criteria and criterion_id not in referenced_by_allowed:
+            errors.append(f"incremental plan adds unapproved criterion {criterion_id}")
+    return errors
+
+
+def validate_plan(plan: dict, manifest: dict) -> list[str]:
     """Return all deterministic contract errors without mutating Jira."""
     errors: list[str] = []
     if plan.get("schema_version") != 1:
@@ -149,8 +368,8 @@ def validate_plan(
             errors.append(f"{cid or 'criterion'} needs text")
         if not isinstance(criterion.get("origin"), str) or criterion.get("origin") not in {"explicit", "inferred"}:
             errors.append(f"{cid or 'criterion'} origin must be explicit or inferred")
-        if not isinstance(criterion.get("status"), str) or criterion.get("status") not in {"covered", "partially_covered", "gap", "dropped"}:
-            errors.append(f"{cid or 'criterion'} status must be covered, partially_covered, gap, or dropped")
+        if not isinstance(criterion.get("status"), str) or criterion.get("status") not in {"covered", "partially_covered", "gap", "deferred", "dropped"}:
+            errors.append(f"{cid or 'criterion'} status must be covered, partially_covered, gap, deferred, or dropped")
         if criterion.get("status", "open") == "dropped" and not criterion.get("dropped_by_human"):
             errors.append(f"{cid} can be dropped only after an explicit human decision")
 
@@ -163,6 +382,13 @@ def validate_plan(
         for ticket_id in (question.get("ticket_ids") if isinstance(question.get("ticket_ids"), list) else [])
         if isinstance(ticket_id, str)
     }
+    ticket_scoped_question_ids = {
+        ticket_id
+        for question in question_entries
+        if isinstance(question, dict) and question.get("scope", "epic") == "tickets"
+        for ticket_id in (question.get("ticket_ids") if isinstance(question.get("ticket_ids"), list) else [])
+        if isinstance(ticket_id, str)
+    }
     tickets = plan.get("tickets")
     if not isinstance(tickets, list):
         errors.append("tickets must be a list")
@@ -170,12 +396,8 @@ def validate_plan(
     if not context_available and tickets:
         errors.append("a context-free plan must be question-only and contain no tickets")
         tickets = []
-    existing_by_key = {str(item.get("key")): item for item in manifest.get("implementation_tickets", [])}
-    existing = set(existing_by_key)
+    existing = {str(item.get("key")) for item in manifest.get("implementation_tickets", [])}
     split_recommendations = manifest.get("split_recommendations", {})
-    completed = {
-        key for key, item in existing_by_key.items() if is_complete(item)
-    } if not allow_legacy_completed_edits else set()
     tickets_by_id: dict[str, dict] = {}
     resources_by_ticket: dict[str, tuple[list[str], list[dict]]] = {}
     excluded: set[str] = set()
@@ -195,8 +417,6 @@ def validate_plan(
             errors.append(f"{ticket_id} is new work and must use action: create")
         elif expected_action is None and action == "create":
             errors.append(f"{ticket_id} is an existing Jira ticket and cannot use action: create")
-        elif ticket_id in completed and action in COMPLETED_TICKET_EDIT_ACTIONS:
-            errors.append(f"{ticket_id} is completed and cannot use action {action}")
         if not str(ticket.get("summary") or "").strip() or not str(ticket.get("description") or "").strip():
             errors.append(f"{ticket_id or 'ticket'} needs a summary and description")
         split_recommended = ticket_id in split_recommendations
@@ -235,13 +455,10 @@ def validate_plan(
             routing = {}
         if routing.get("lane") == "human" and not str(routing.get("reason") or "").strip():
             errors.append(f"{ticket_id} human routing needs a reason")
-        existing_ticket = existing_by_key.get(ticket_id)
-        exempt = bool(existing_ticket and manifest.get("placement_required") and not requires_placement(existing_ticket))
-        if exempt and not is_complete(existing_ticket) and routing.get("lane") != "human":
-            errors.append(f"{ticket_id} is marked human-only and must stay human-routed")
         question_blocked_human = (
             ticket_id in question_ticket_ids and routing.get("lane") == "human"
         )
+        question_parked = ticket_id in ticket_scoped_question_ids
         if split_recommended and (
             (action != "split" and not (action == "keep" and question_blocked_human))
             or routing.get("lane") != "human" or routing.get("repository") is not None
@@ -255,15 +472,16 @@ def validate_plan(
             readiness.get(check) is not True
             for check in readiness_checks
             if not (ticket.get("action") == "split" and check == "one_pr_scope")
-            and not (exempt and check in {"one_pr_scope", "touched_modules_known"})
-        ) and not question_blocked_human:
+        ) and not question_blocked_human and not question_parked:
             errors.append(f"{ticket_id} fails Definition of Ready; refine it or split it before publication")
         resources_by_ticket[ticket_id] = touched_resources(
-            ticket, errors, allow_unknown=question_blocked_human or exempt,
+            ticket, errors, allow_unknown=question_blocked_human or question_parked,
         )
         if action == "split" and routing.get("lane") != "human":
             errors.append(f"{ticket_id} is a split parent and must remain human-owned until its child work is complete")
         repository = routing.get("repository")
+        existing_ticket = next((item for item in manifest.get("implementation_tickets", []) if item.get("key") == ticket_id), None)
+        exempt = bool(existing_ticket and manifest.get("placement_required") and not requires_placement(existing_ticket))
         if repository is None and (question_blocked_human or split_recommended or (exempt and routing.get("lane") == "human")):
             pass
         elif (not isinstance(repository, str)
@@ -289,11 +507,9 @@ def validate_plan(
             manifest.get("delegated_implementations", {}).get(repository)
             if isinstance(repository, str) else None
         )
-        if delegation and ticket_team_id != delegation["team_id"]:
-            delegation = None
         if routing.get("lane") == "agent" and (delegation or routing.get("agent")):
             if (
-                not delegation or not (existing_ticket or placed_proposal)
+                not delegation or not (existing_ticket or placed_proposal) or ticket_team_id != delegation["team_id"]
                 or routing.get("agent") != delegation["agent"]
             ):
                 errors.append(f"{ticket_id} requires its Jira Team's configured delegation for {repository}")
@@ -327,6 +543,41 @@ def validate_plan(
     if unknown_existing:
         errors.append("plan references Jira tickets outside the current snapshot: " + ", ".join(sorted(unknown_existing)))
 
+    expected_parked = expected_parking(plan, manifest)
+    expected_parking_by_ticket = {item["ticket_id"]: item["reasons"] for item in expected_parked}
+    planned_parking = plan.get("parking", [])
+    planned_parking_by_ticket = {}
+    if not isinstance(planned_parking, list):
+        errors.append("parking must be a list")
+    else:
+        for item in planned_parking:
+            if not isinstance(item, dict):
+                errors.append("each parking entry must be a mapping")
+                continue
+            ticket_id = item.get("ticket_id")
+            if not isinstance(ticket_id, str) or ticket_id in planned_parking_by_ticket:
+                errors.append("parking ticket IDs must be valid and unique")
+                continue
+            planned_parking_by_ticket[ticket_id] = item.get("reasons")
+    def canonical_parking_map(mapping: dict) -> dict[str, list[str]]:
+        normalized = {}
+        for ticket_id, reasons_value in mapping.items():
+            if not isinstance(reasons_value, list):
+                normalized[ticket_id] = []
+                continue
+            try:
+                normalized[ticket_id] = sorted(
+                    json.dumps(reason, sort_keys=True, separators=(",", ":"))
+                    for reason in reasons_value
+                )
+            except (TypeError, ValueError):
+                normalized[ticket_id] = []
+        return normalized
+
+    if canonical_parking_map(planned_parking_by_ticket) != canonical_parking_map(expected_parking_by_ticket):
+        errors.append("parking list does not match the deterministic reasons from questions, routes, blockers, and accepted manual parking")
+    parked_ids = set(expected_parking_by_ticket)
+
     retained_ids = {
         ticket_id for ticket_id, ticket in tickets_by_id.items()
         if ticket.get("action") != "remove_from_epic" and ticket_id not in excluded
@@ -354,6 +605,8 @@ def validate_plan(
                 else:
                     errors.append(f"{ticket_id} depends on {dependency}, which the plan removes from the Epic")
                 continue
+            if ticket_id not in parked_ids and dependency in parked_ids:
+                errors.append(f"active ticket {ticket_id} cannot depend on parked ticket {dependency}")
             blockers[ticket_id].add(dependency)
             dependents[dependency].add(ticket_id)
         parent_id = ticket.get("parent_id")
@@ -391,6 +644,9 @@ def validate_plan(
         if not QUESTION_ID_RE.fullmatch(question_id) or question_id in question_ids:
             errors.append(f"question ID is invalid or duplicated: {question_id or '<empty>'}")
         question_ids.add(question_id)
+        question_scope = question.get("scope", "epic")
+        if not isinstance(question_scope, str) or question_scope not in {"tickets", "epic"}:
+            errors.append(f"{question_id or 'question'} scope must be tickets or epic")
         if exclusion_question_resolved(question, excluded):
             errors.append(f"{question_id} is resolved by retaining its ticket outside execution; omit the workflow-support question")
         criterion_id = question.get("criterion_id")
@@ -402,8 +658,11 @@ def validate_plan(
         references = question.get("ticket_ids", [])
         if not isinstance(references, list):
             errors.append("question ticket_ids must be a list")
-        elif any(not isinstance(ticket_id, str) or ticket_id not in tickets_by_id for ticket_id in references):
-            errors.append("question references an unknown ticket")
+        else:
+            if question_scope == "tickets" and not references:
+                errors.append(f"{question_id or 'question'} with scope tickets must name at least one ticket_id")
+            if any(not isinstance(ticket_id, str) or ticket_id not in tickets_by_id for ticket_id in references):
+                errors.append("question references an unknown ticket")
     if not context_available and not question_ids:
         errors.append("a context-free plan must include at least one blocking question")
 
@@ -486,8 +745,16 @@ def validate_plan(
         if not isinstance(criterion, dict):
             continue
         cid = str(criterion.get("id") or "")
-        if criterion.get("status", "open") != "dropped" and not criterion_coverage.get(cid):
+        covered_tickets = criterion_coverage.get(cid, set())
+        active_covered_tickets = covered_tickets - parked_ids
+        if criterion.get("status", "open") != "dropped" and not covered_tickets:
             errors.append(f"acceptance criterion {cid} has no covering ticket after planned removals")
+        if covered_tickets and not active_covered_tickets and criterion.get("status") != "deferred":
+            errors.append(f"acceptance criterion {cid} is covered only by parked tickets and must be marked deferred")
+        if criterion.get("status") == "deferred" and active_covered_tickets:
+            errors.append(f"acceptance criterion {cid} has active coverage and cannot be marked deferred")
+        if criterion.get("status") == "deferred" and not covered_tickets:
+            errors.append(f"acceptance criterion {cid} cannot be deferred without a parked covering ticket")
         if criterion.get("status") == "dropped" and cid not in dropped_criteria:
             errors.append(f"acceptance criterion {cid} can be dropped only by a cited human answer")
         if cid in dropped_criteria and criterion.get("status") != "dropped":
@@ -496,12 +763,12 @@ def validate_plan(
             errors.append(f"inferred criterion {cid} must have an open question or a cited human resolution")
         if criterion.get("status") == "partially_covered" and not any(
             tickets_by_id[ticket_id].get("action") in {"refine", "split"}
-            for ticket_id in criterion_coverage.get(cid, set())
+            for ticket_id in active_covered_tickets
         ):
             errors.append(f"partially covered criterion {cid} needs a ticket refinement or split")
         if criterion.get("status") == "gap" and not any(
             PROPOSAL_ID_RE.fullmatch(ticket_id)
-            for ticket_id in criterion_coverage.get(cid, set())
+            for ticket_id in active_covered_tickets
         ):
             errors.append(f"gap criterion {cid} needs a proposed ticket")
 
@@ -549,23 +816,35 @@ def validate_plan(
             if not DIFF_ID_RE.fullmatch(diff_id) or diff_id in seen:
                 errors.append(f"diff id is invalid or duplicated: {diff_id or '<empty>'}")
             seen.add(diff_id)
-            ticket_id, operation = diff.get("ticket_id"), diff.get("operation")
-            planned_ticket = tickets_by_id.get(ticket_id) if isinstance(ticket_id, str) else None
-            if planned_ticket is None:
+            if diff.get("ticket_id") not in tickets_by_id:
                 errors.append(f"{diff_id or 'diff entry'} references an unknown ticket")
-            elif ticket_id in excluded and operation != "route":
-                errors.append(f"{diff_id} cannot change retained ticket {ticket_id}")
-            if not isinstance(operation, str) or operation not in {
-                "create", "refine", "split", "remove_from_epic", "link", "route",
-            }:
+            if diff.get("ticket_id") in excluded and diff.get("operation") != "route":
+                errors.append(f"{diff_id} cannot change a retained ticket")
+            if (not isinstance(diff.get("operation"), str) or diff.get("operation")
+                    not in {"create", "refine", "split", "remove_from_epic", "link", "route", "close"}):
                 errors.append(f"{diff_id or 'diff entry'} has an unsupported operation")
-            elif (planned_ticket and ticket_id in completed and operation in COMPLETED_TICKET_EDIT_ACTIONS
-                    and operation != planned_ticket.get("action")):
-                errors.append(f"{diff_id} cannot {operation} completed ticket {ticket_id}")
             if not str(diff.get("summary") or "").strip():
                 errors.append(f"{diff_id or 'diff entry'} needs a summary")
-            if planned_ticket is not None:
-                diff_by_ticket[ticket_id].add(str(operation))
+            if diff.get("operation") == "close":
+                reason = diff.get("close_reason")
+                resolution = diff.get("resolution")
+                citations = diff.get("citations")
+                if reason not in {"already_done", "duplicate", "obsolete"}:
+                    errors.append(f"{diff_id or 'close diff'} needs an allowed close_reason")
+                if resolution not in {"Done", "Duplicate"}:
+                    errors.append(f"{diff_id or 'close diff'} resolution must be Done or Duplicate")
+                if (reason == "already_done" and resolution != "Done") or (
+                    reason == "duplicate" and resolution != "Duplicate"
+                ) or (reason == "obsolete" and resolution != "Done"):
+                    errors.append(f"{diff_id or 'close diff'} close_reason and resolution do not match")
+                if not isinstance(citations, list) or not citations:
+                    errors.append(f"{diff_id or 'close diff'} needs source citations")
+                if reason == "duplicate":
+                    duplicate_of = str(diff.get("duplicate_of") or "")
+                    if duplicate_of not in existing:
+                        errors.append(f"{diff_id or 'close diff'} duplicate_of must name an Epic child")
+            if diff.get("ticket_id") in tickets_by_id:
+                diff_by_ticket[str(diff.get("ticket_id"))].add(str(diff.get("operation")))
         required_operation = {
             "create": "create",
             "refine": "refine",
@@ -585,6 +864,7 @@ def validate_plan(
                 for question in questions
             ):
                 errors.append(f"{ticket_id} covers no acceptance criterion and needs a blocking question")
+    errors.extend(incremental_plan_errors(plan, manifest.get("incremental_plan_guard")))
     return errors
 
 
@@ -639,7 +919,7 @@ def compatibility_assignments(plan: dict, current_keys: set[str]) -> dict[str, d
         return result
 
     assignments = {}
-    for key in sorted(current_keys):
+    for key in sorted(current_keys - parked_ticket_ids(plan)):
         ticket = tickets.get(key)
         routing = ticket.get("routing") if ticket else None
         if not isinstance(routing, dict) or excluded_from_execution(ticket):
@@ -658,7 +938,10 @@ def implementation_phases(plan: dict, manifest: dict | None = None) -> dict[tupl
         ticket["key"] for ticket in (manifest or {}).get("implementation_tickets", [])
         if is_complete(ticket)
     }
-    keys = {ticket["id"] for ticket in plan["tickets"] if ticket["action"] != "remove_from_epic"} - completed
+    keys = (
+        {ticket["id"] for ticket in plan["tickets"] if ticket["action"] != "remove_from_epic"}
+        - completed - parked_ticket_ids(plan)
+    )
     phases = defaultdict(list)
     for key, assignment in compatibility_assignments(plan, keys).items():
         if assignment["lane"] == "agent" and assignment["repository"]:
@@ -674,7 +957,9 @@ def render_approval_sections(plan: dict, manifest: dict | None = None, *, jira_b
     for item in questions:
         question = item["question"]
         criterion = f" · `{item['criterion_id']}`" if item.get("criterion_id") else ""
-        line = f"- **{item['id']}**{criterion} · {question}"
+        scope = item.get("scope", "epic")
+        scope_note = " · applies to named tickets" if scope == "tickets" else " · applies to the Epic"
+        line = f"- **{item['id']}**{criterion}{scope_note} · {question}"
         if jira_browse_base.startswith(("https://", "http://")):
             tickets = [key for key in item.get("ticket_ids", []) if not PROPOSAL_ID_RE.fullmatch(key)]
             if project:

@@ -8,12 +8,60 @@ case "$mode" in
 esac
 
 runner_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-rehor_checkout=${REHOR_CHECKOUT:-"$HOME/Projects/rehor"}
+rehor_checkout_override=${REHOR_CHECKOUT:-}
+rehor_checkout=${rehor_checkout_override:-"$HOME/Projects/rehor"}
 local_poll_seconds=30
 export LOCAL_COORDINATOR_LABEL="${LOCAL_COORDINATOR_LABEL:-dev-bot-coordinator-test}"
 if [ ! -f "$rehor_checkout/packages/agent-dispatcher/src/preflight-engine-ts.ts" ]; then
     printf 'Set REHOR_CHECKOUT to a Rehor checkout with the TypeScript preflight engine.\n' >&2
     exit 1
+fi
+
+# Compatibility patches target the committed legacy Rehor sources. If the
+# default checkout has local preflight edits, prefer a clean local checkout
+# that already contains the current implementation. An explicit override is
+# always respected.
+state_rel=packages/preflights/src/preflights/fabric-project-state/index.ts
+planner_rel=packages/preflights/src/preflights/fabric-project-state/planner.ts
+current_marker='const automaticOnly = params.placement_required && newComments.length === 0;'
+if [ -z "$rehor_checkout_override" ] &&
+    ! grep -Fq "$current_marker" "$rehor_checkout/$state_rel" &&
+    ! git -C "$rehor_checkout" diff --quiet HEAD -- "$state_rel" "$planner_rel"; then
+    selected_checkout=
+    selected_commit_time=0
+    consider_rehor_checkout() {
+        local candidate="$1"
+        local origin_url commit_time
+        [ "$candidate" = "$rehor_checkout" ] && return 0
+        [ -f "$candidate/packages/agent-dispatcher/src/preflight-engine-ts.ts" ] || return 0
+        grep -Fq "$current_marker" "$candidate/$state_rel" || return 0
+        grep -Fq 'const splitRecommendations =' "$candidate/$planner_rel" || return 0
+        git -C "$candidate" diff --quiet HEAD -- \
+            packages/agent-dispatcher/src packages/preflights/src packages/memory-server/src || return 0
+        commit_time=$(git -C "$candidate" log -1 --format=%ct 2>/dev/null || printf '0')
+        if [ "$commit_time" -ge "$selected_commit_time" ]; then
+            selected_checkout=$candidate
+            selected_commit_time=$commit_time
+        fi
+    }
+    while IFS= read -r candidate; do
+        consider_rehor_checkout "$candidate"
+    done < <(git -C "$rehor_checkout" worktree list --porcelain | sed -n 's/^worktree //p')
+    for search_root in /private/tmp "$HOME/Projects"; do
+        [ -d "$search_root" ] || continue
+        for candidate in "$search_root"/rehor-*; do
+            [ -d "$candidate" ] || continue
+            consider_rehor_checkout "$candidate"
+        done
+    done
+    if [ -n "$selected_checkout" ]; then
+        rehor_checkout=$selected_checkout
+        printf 'Using clean current Rehor worktree %s; the default checkout has local preflight edits.\n' \
+            "$rehor_checkout" >&2
+    else
+        printf 'The default Rehor checkout has local preflight edits that conflict with the compatibility patches. Set REHOR_CHECKOUT to a clean Rehor worktree.\n' >&2
+        exit 1
+    fi
 fi
 
 JIRA_USERNAME=$(locauthn --context=tokens:JIRA_USER_REHOR)
@@ -96,7 +144,7 @@ apply_rehor_patch() {
 }
 state_preflight="$build_dir/packages/preflights/src/preflights/fabric-project-state/index.ts"
 # The current Rehor implementation supersedes the local compatibility patches.
-if ! grep -Fq 'if (params.placement_required && newComments.length === 0) continue;' "$state_preflight"; then
+if ! grep -Fq "$current_marker" "$state_preflight"; then
     if ! grep -Fq 'import { isPausedTask } from "../../shared/memory-server.js";' "$state_preflight"; then
         apply_rehor_patch "$runner_dir/fabric-project-state-task-state.patch"
     fi
@@ -175,14 +223,65 @@ export REHOR_LOCAL_CATALOG_FILE="$catalog_dir/shared-agents.yaml"
 catalog_loader="$runner_dir/../agent/workflows/project-coordinator"
 PYTHONPATH="$catalog_loader" python3 -B - "$AGENTS_CONFIG_PATH" "$REHOR_LOCAL_CATALOG_FILE" <<'PYTHON'
 import sys
+import os
+import subprocess
 from pathlib import Path
 
-from fabric_agent_catalog import CatalogError, MAX_CATALOG_BYTES, fetch_gitlab_catalog_over_ssh
+from fabric_agent_catalog import (
+    CatalogError,
+    MAX_CATALOG_BYTES,
+    fetch_gitlab_catalog_over_ssh,
+    gitlab_location,
+)
+
+def fetch_gitlab_catalog_with_token(source: str) -> bytes:
+    token = os.environ.get("GITLAB_TOKEN", "").strip()
+    if not token:
+        raise CatalogError("GITLAB_TOKEN is unavailable for HTTPS fallback")
+    gitlab_location(source)
+    raw_source = source.replace("/-/blob/", "/-/raw/", 1)
+    escaped_token = token.replace("\\", "\\\\").replace('"', '\\"')
+    config = f'url = "{raw_source}"\nheader = "PRIVATE-TOKEN: {escaped_token}"\n'
+    try:
+        result = subprocess.run(
+            [
+                "curl",
+                "--location",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "20",
+                "--max-filesize",
+                str(MAX_CATALOG_BYTES),
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--config",
+                "-",
+            ],
+            input=config.encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=25,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CatalogError("Cannot fetch the GitLab catalog over HTTPS") from error
+    if result.returncode:
+        raise CatalogError("Cannot fetch the GitLab catalog over HTTPS")
+    if len(result.stdout) > MAX_CATALOG_BYTES:
+        raise CatalogError("GitLab catalog exceeds the size limit")
+    return result.stdout
 
 source = sys.argv[1]
 try:
     if "://" in source:
-        content = fetch_gitlab_catalog_over_ssh(source)
+        try:
+            content = fetch_gitlab_catalog_over_ssh(source)
+        except CatalogError:
+            content = fetch_gitlab_catalog_with_token(source)
     else:
         with Path(source).open("rb") as stream:
             content = stream.read(MAX_CATALOG_BYTES + 1)

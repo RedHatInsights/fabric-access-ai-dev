@@ -6,9 +6,7 @@ import textwrap
 from collections import defaultdict
 
 from coordinator_agent_routes import DEFAULT_AGENTS
-from coordinator_helpers import (
-    REVIEW_STATUSES, acceptance_criteria_fields, comment_body, is_complete, key_of, status_name, summarize_child, value,
-)
+from coordinator_helpers import REVIEW_STATUSES, acceptance_criteria_fields, comment_body, is_complete, key_of, value
 
 MARKDOWN_HEADING = re.compile(r"^(?:#{1,6}[ \t]+|h[1-6]\.[ \t]+)", re.IGNORECASE)
 AC_HEADING = re.compile(r"(?:acceptance criteria|ac|definition of done)(?:\s*:\s*(.*))?", re.IGNORECASE)
@@ -45,10 +43,10 @@ def ticket_key_order(ticket: dict) -> tuple[str, int]:
     return project, int(number) if number.isdecimal() else 0
 
 
-def ticket_table(tickets: list[dict], *, limit: int = TABLE_BODY_LIMIT) -> str:
+def ticket_table(tickets: list[dict]) -> str:
     if not tickets:
         return "The Epic has no direct work tickets."
-    rows = ["| Ticket | Jira status | Short description | Acceptance criteria |", "| --- | --- | --- | --- |"]
+    rows = ["| Ticket | Short description | Acceptance criteria |", "| --- | --- | --- |"]
     for ticket in sorted(tickets, key=ticket_key_order):
         description = jira_field_text(value(ticket, "description"))
         overview, inline_criteria = [], []
@@ -79,69 +77,8 @@ def ticket_table(tickets: list[dict], *, limit: int = TABLE_BODY_LIMIT) -> str:
         acceptance = " • ".join(lines) or "Not specified"
         if len(acceptance) > 800:
             acceptance = acceptance[:799].rstrip() + "…"
-        rows.append(
-            f"| {table_cell(key_of(ticket))} | {table_cell(status_name(ticket)) or 'Unknown'} | "
-            f"{table_cell(short_description)} | {table_cell(acceptance)} |"
-        )
-    return bounded_table(rows, "tickets", limit=limit)
-
-
-def dependency_graph(issues: list[dict], *, limit: int) -> str:
-    """Render each ticket under its phase, nesting Jira prerequisites below it."""
-    tickets = {ticket["key"]: ticket for issue in issues if (ticket := summarize_child(issue))["key"]}
-    if not tickets:
-        return "The Epic has no direct work tickets."
-    phases = defaultdict(set)
-    phase_by_key = {}
-    for key, ticket in tickets.items():
-        labels = ticket["phase_labels"]
-        phase = f"Phase {int(labels[0].split(':')[1])}" if len(labels) == 1 else "Unphased"
-        phase_by_key[key] = phase
-        phases[labels[0] if len(labels) == 1 else ""].add(key)
-
-    lines = ["Nested tickets are prerequisites of the ticket above them."]
-    size = comment_units(lines[0])
-    expanded = set()
-    for phase in sorted(phases, key=lambda phase: (not phase, phase)):
-        keys = phases[phase]
-        prerequisites = {blocker for key in keys for blocker in tickets[key]["blockers"]}
-        # Start with the tickets that no other ticket in this phase depends on.
-        # Visit remaining tickets separately so circular links are visible too.
-        order = sorted(keys - prerequisites, key=lambda key: ticket_key_order(tickets[key]))
-        order += sorted(keys & prerequisites, key=lambda key: ticket_key_order(tickets[key]))
-        heading = f"\n**{phase_by_key[order[0]]}**\n"
-        size += comment_units(heading) + 1
-        lines.append(heading)
-        for key in order:
-            if key in expanded:
-                continue
-            stack = [(key, ())]
-            while stack:
-                node, ancestors = stack.pop()
-                detail = ""
-                if node not in tickets:
-                    detail = " (outside this Epic's work tickets)"
-                elif node not in keys:
-                    detail = f" ({phase_by_key[node]})"
-                elif node in ancestors:
-                    detail = " (circular dependency)"
-                elif node in expanded:
-                    detail = " (shown above)"
-                else:
-                    expanded.add(node)
-                    blockers = sorted(
-                        tickets[node]["blockers"], key=lambda blocker: ticket_key_order({"key": blocker}), reverse=True,
-                    )
-                    stack.extend((blocker, (*ancestors, node)) for blocker in blockers)
-                # The Jira MCP Markdown converter only recognizes top-level lists.
-                # Use visible indentation and a bullet for child rows in Jira.
-                bullet = "\u2003\u2003" * len(ancestors) + "• " if ancestors else "- "
-                line = f"{bullet}{table_cell(node)}{detail}"
-                size += comment_units(line) + 1
-                if size > limit - 160:
-                    return "\n".join(lines).rstrip() + "\n\nMore dependencies omitted to fit this Jira comment."
-                lines.append(line)
-    return "\n".join(lines)
+        rows.append(f"| {table_cell(key_of(ticket))} | {table_cell(short_description)} | {table_cell(acceptance)} |")
+    return bounded_table(rows, "tickets")
 
 
 def project_status_table(
@@ -155,7 +92,6 @@ def project_status_table(
     draft_done: bool,
     triage_pending: bool,
     release_done: bool,
-    limit: int = TABLE_BODY_LIMIT,
 ) -> str:
     rows = ["| Step | Phase | Tickets |", "| --- | --- | --- |"]
     jira_statuses = {ticket["key"]: table_cell(ticket["status"]) for ticket in assessment["tickets"]}
@@ -229,7 +165,7 @@ def project_status_table(
                 if phase and phase in completed_phases:
                     display_phase = f"{phase} (complete)"
             add_row(step, display_phase, keys, active=active, done=done)
-    return bounded_table(rows, "tickets", limit=limit)
+    return bounded_table(rows, "tickets")
 
 
 def trigger_cell(trigger: object) -> str:
@@ -317,15 +253,11 @@ def catalog_team_step_rows(catalog: dict, control_team: str) -> list[str]:
     return rows
 
 
-def comment_units(text: str) -> int:
-    return len(text.encode("utf-16-le")) // 2
-
-
-def bounded_table(rows: list[str], item_name: str, *, limit: int = TABLE_BODY_LIMIT) -> str:
+def bounded_table(rows: list[str], item_name: str) -> str:
     size = 0
     for index, row in enumerate(rows):
-        size += comment_units(row) + 1
-        if size > limit - 160:
+        size += len(row.encode("utf-16-le")) // 2 + 1
+        if size > TABLE_BODY_LIMIT - 160:
             remaining = len(rows) - index
             return "\n".join(rows[:index]) + (
                 f"\n\n{remaining} more {item_name} omitted to fit this Jira comment. "

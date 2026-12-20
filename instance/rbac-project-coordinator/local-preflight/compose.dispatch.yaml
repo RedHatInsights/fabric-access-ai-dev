@@ -75,7 +75,7 @@ services:
       GITLAB_TOKEN: ${GITLAB_TOKEN:?locauthn must supply tokens:GITLAB_TOKEN_DDR}
       GL_USERNAME: ${GL_USERNAME:?locauthn must supply tokens:GITLAB_USERNAME}
       OPENAI_API_KEY: ${OPENAI_API_KEY:?locauthn must supply tokens:OPENAI_API_KEY}
-      OPENAI_ALLOWED_MODELS: gpt-6.1-sol,gpt-6.1-terra
+      OPENAI_ALLOWED_MODELS: gpt-6-luna,gpt-6.1-terra
     healthcheck:
       test: ["CMD", "python3.11", "-c", "import socket; [socket.create_connection(('127.0.0.1', port), 1).close() for port in (8444, 8450, 9090)]"]
       interval: 2s

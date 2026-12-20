@@ -1,324 +1,343 @@
-"""Read, render, and compact the Coordinator-owned Jira description footer."""
+"""Deterministic, bot-managed decision notes embedded in Jira descriptions."""
 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
-from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 START = "---- coordinator-updates:start ----"
 END = "---- coordinator-updates:end ----"
 TITLE = "Coordinator updates (managed by the bot, do not edit)"
-MAX_DETAILS = 5
-BLOCK_TARGET = 4000
-JIRA_DESCRIPTION_LIMIT = 32_767
-REF = r"plan-v([1-9]\d*)/([A-Za-z0-9_-]+)"
-REF_LINE = re.compile(rf"\[ref: ({REF})\]")
-SUMMARY_LINE = re.compile(r"\[Summary through (.+), plans .+\] \[refs: (.*)\]")
-DETAIL_HEADER = re.compile(r"\[([^\n]+)\] Plan v[1-9]\d* · (.+)")
-SUMMARY_DECISION = re.compile(r"- (Q-[1-9]\d*): (.*) \(v([1-9]\d*), (comment [1-9]\d*|no comment)(?:, (AC-[1-9]\d*))?\)")
-
-
-def split_updates(text: str) -> tuple[str, list[str], bool]:
-    """Separate the human description, tolerating a missing footer marker."""
-    lines = text.split("\n")
-    markers = [line.strip() for line in lines]
-    start = next((i for i, line in enumerate(markers) if line in (START, TITLE)), None)
-    end = next((i for i, line in enumerate(markers) if line == END and (start is None or i > start)), None)
-    if start is None and end is None:
-        return text, [], False
-    if start is None:
-        start = next((i for i, line in enumerate(markers[:end])
-                      if DETAIL_HEADER.fullmatch(line) or SUMMARY_LINE.fullmatch(line)), end)
-    before = "\n".join(lines[:start]).rstrip()
-    after = "\n".join(lines[end + 1:]).lstrip() if end is not None else ""
-    base = "\n\n".join(part for part in (before, after) if part)
-    valid = markers[start] == START and end is not None and TITLE in markers[start:end]
-    return base, markers[start:end], not valid
+HEADER_RE = re.compile(
+    r"^\[(?P<time>[^]]+)\] Plan v(?P<version>[1-9][0-9]*) · "
+    r"(?P<kind>[a-z_]+) · (?P<subject>[^·]+) · comment (?P<comment>[0-9]+) by (?P<author>.+)$"
+)
+REF_RE = re.compile(r"^\[ref: (plan-v[1-9][0-9]*/[A-Za-z0-9_.:-]+)\]$")
+SUMMARY_RE = re.compile(
+    r"^\[Summary through (?P<date>\d{4}-\d{2}-\d{2}), plans v"
+    r"(?P<first>[1-9][0-9]*)–v(?P<last>[1-9][0-9]*)\] \[refs: (?P<refs>.*)\]$"
+)
+SUMMARY_REF_RANGE_RE = re.compile(r"^plan-v([1-9][0-9]*)…plan-v([1-9][0-9]*)$")
 
 
 def strip_coordinator_updates(text: str) -> str:
-    return split_updates(text)[0]
-
-
-def one_line(value: object, width: int = 180) -> str:
-    text = " ".join(str(value or "").split())
-    return text if len(text) <= width else text[:width - 1].rstrip() + "…"
-
-
-@dataclass(frozen=True)
-class Update:
-    version: int
-    action: str
-    stamp: str
-    decision: str
-    impact: str = ""
-    comment: str = ""
-    author: str = ""
-    criterion: str = ""
-
-    @property
-    def ref(self) -> str:
-        return f"plan-v{self.version}/{self.action}"
-
-
-def prague_timestamp(created: object) -> str:
-    try:
-        date = datetime.fromisoformat(str(created))
-        if date.tzinfo is None:
-            raise ValueError("Missing Jira timezone")
-    except ValueError:
-        date = datetime.now(ZoneInfo("Europe/Prague"))
-    return date.astimezone(ZoneInfo("Europe/Prague")).strftime("%Y-%m-%d %H:%M %Z")
-
-
-def expand_refs(text: str) -> set[str]:
-    refs = set()
-    for item in text.split(", "):
-        match = re.fullmatch(r"plan-v([1-9]\d*)(?:\.\.v([1-9]\d*))?/([A-Za-z0-9_-]+)", item)
-        if match:
-            first, last = int(match[1]), int(match[2] or match[1])
-            if first <= last <= first + 10_000:
-                refs.update(f"plan-v{version}/{match[3]}" for version in range(first, last + 1))
-    return refs
-
-
-def compact_refs(refs: set[str]) -> str:
-    actions = defaultdict(list)
-    for ref in refs:
-        version, action = REF_RE.fullmatch(ref).groups()
-        actions[action].append(int(version))
-    ranges = []
-    for action, versions in sorted(actions.items()):
-        first = last = min(versions)
-        for version in sorted(versions)[1:]:
-            if version != last + 1:
-                ranges.append((first, last, action))
-                first = version
-            last = version
-        ranges.append((first, last, action))
-    return ", ".join(
-        f"plan-v{first}{f'..v{last}' if last != first else ''}/{action}"
-        for first, last, action in sorted(ranges)
-    )
-
-
-REF_RE = re.compile(REF)
-
-
-@dataclass
-class History:
-    refs: set[str]
-    compacted: set[str]
-    details: list[Update]
-    decisions: list[Update]
-    scope: list[str]
-    superseded: list[str]
-    through: str = ""
-
-
-def read_history(lines: list[str]) -> History:
-    history = History(set(), set(), [], [], [], [])
-    detail: dict = {}
-    section = ""
-    for line in lines:
-        if match := SUMMARY_LINE.fullmatch(line):
-            history.through = match[1]
-            history.compacted.update(expand_refs(match[2]))
-        elif match := DETAIL_HEADER.fullmatch(line):
-            stamp, label = match.groups()
-            comment = re.search(r"\bcomment ([1-9]\d*)\b", label)
-            detail = {"stamp": stamp}
-            if comment:
-                detail["comment"] = comment[1]
-                detail["author"] = label.partition(" by ")[2]
-        elif match := REF_LINE.fullmatch(line):
-            history.refs.add(match[1])
-            if detail.get("decision"):
-                history.details.append(Update(int(match[2]), match[3], **detail))
-            detail = {}
-        elif detail and line.startswith(("Decision: ", "Impact: ", "Criterion: ")):
-            key, _, value = line.partition(": ")
-            detail[key.lower()] = value
-        elif line in {"Decisions in force:", "Scope changes:"}:
-            section = line
-        elif line.startswith("Superseded: "):
-            history.superseded.append(line.removeprefix("Superseded: "))
-        elif section == "Decisions in force:" and (match := SUMMARY_DECISION.fullmatch(line)):
-            action, decision, version, comment, criterion = match.groups()
-            history.decisions.append(Update(
-                int(version), action, history.through, decision,
-                comment=comment.removeprefix("comment ") if comment != "no comment" else "",
-                criterion=criterion or "",
-            ))
-        elif section == "Scope changes:" and line.startswith("- "):
-            history.scope.append(line[2:])
-    history.refs.update(history.compacted)
-    return history
-
-
-def render_detail(entry: Update, control_url: str) -> str:
-    source = f"comment {entry.comment}"
-    if entry.comment and control_url:
-        source = f"[{source}]({control_url}?focusedCommentId={entry.comment})"
-    attribution = f" · {source} by {entry.author or 'Jira user'}" if entry.comment else ""
-    lines = [f"[{entry.stamp}] Plan v{entry.version} · {entry.action}{attribution}", f"Decision: {entry.decision}"]
-    if entry.impact:
-        lines.append(f"Impact: {entry.impact}")
-    if entry.criterion:
-        lines.append(f"Criterion: {entry.criterion}")
-    lines.append(f"[ref: {entry.ref}]")
-    return "\n".join(lines)
-
-
-def render_summary(history: History, details: list[Update]) -> str:
-    if not history.compacted:
+    """Remove the managed block, inclusive, and normalize surrounding space."""
+    if not isinstance(text, str):
         return ""
-    effective = {}
-    for entry in sorted(history.decisions + [e for e in details if e.action.startswith("Q-")],
-                        key=lambda item: item.version):
-        key = entry.criterion or entry.action
-        previous = effective.get(key)
-        if previous and entry.ref != previous.ref:
-            note = f"{previous.action} (v{previous.version}) → {entry.action} (v{entry.version})"
-            if note not in history.superseded:
-                history.superseded.append(note)
-        effective[key] = entry
-    versions = sorted(int(REF_RE.fullmatch(ref)[1]) for ref in history.compacted)
-    result = [f"[Summary through {history.through}, plans v{versions[0]}–v{versions[-1]}] "
-              f"[refs: {compact_refs(history.compacted)}]"]
-    active = [entry for entry in effective.values() if entry.ref in history.compacted]
-    if active:
-        result.append("Decisions in force:")
-        for entry in active:
-            source = f"comment {entry.comment}" if entry.comment else "no comment"
-            criterion = f", {entry.criterion}" if entry.criterion else ""
-            result.append(f"- {entry.action}: {entry.decision} (v{entry.version}, {source}{criterion})")
-    if history.scope:
-        result.extend(["Scope changes:", *[f"- {change}" for change in history.scope]])
-    result.extend(f"Superseded: {note}" for note in history.superseded)
-    return "\n".join(result)
+    lines = text.splitlines()
+    while True:
+        starts = [index for index, line in enumerate(lines) if line.strip() == START]
+        ends = [index for index, line in enumerate(lines) if line.strip() == END]
+        titles = [index for index, line in enumerate(lines) if line.strip() == TITLE]
+        if starts or titles:
+            first = starts[0] if starts else titles[0]
+            end = next((index for index in ends if index > first), None)
+            lines = lines[:first] + (lines[end + 1:] if end is not None else [])
+            continue
+        if ends:
+            lines = [line for index, line in enumerate(lines) if index != ends[-1]]
+            continue
+        break
+    return "\n".join(lines).strip()
 
 
-def append_updates(description: str, existing: str, updates: list[Update], control_url: str = "") -> tuple[str, set[str], str]:
-    """Preserve the human text and all recorded refs while bounding detail."""
-    base = strip_coordinator_updates(description)
-    _, lines, malformed = split_updates(existing)
-    history = read_history(lines)
-    recorded_answers = {(entry.action, entry.comment) for entry in history.details + history.decisions if entry.comment}
-    incoming = {
-        entry.ref: entry for entry in updates
-        if entry.ref not in history.refs
-        and (not entry.action.startswith("Q-") or (entry.action, entry.comment) not in recorded_answers)
-    }
-    if not incoming and not malformed:
-        block = "\n".join(lines + [END]) if lines else ""
-        return "\n\n".join(part for part in (base, block) if part), history.refs, ""
-    details = sorted([*incoming.values(), *history.details], key=lambda entry: entry.version, reverse=True)
-    older, details = details[MAX_DETAILS:], details[:MAX_DETAILS]
-    history.compacted.update(history.refs - {entry.ref for entry in details})
-    if older:
-        history.through = older[0].stamp
-        for entry in reversed(older):
-            history.compacted.add(entry.ref)
-            if entry.action.startswith("Q-"):
-                history.decisions.append(entry)
-            else:
-                history.scope.append(f"{one_line(entry.impact or entry.decision, 110)} (v{entry.version})")
-    if history.compacted and not history.through:
-        history.through = details[-1].stamp if details else prague_timestamp(None)
-    rendered = [render_detail(entry, control_url) for entry in details]
-    history.scope = history.scope[-8:]
-    history.superseded = history.superseded[-12:]
-    summary = render_summary(history, details)
-    block = "\n\n".join([f"{START}\n{TITLE}", *rendered, *([summary] if summary else []), END])
-    while len(block.encode()) > BLOCK_TARGET and history.scope:
-        history.scope.pop(0)
-        summary = render_summary(history, details)
-        block = "\n\n".join([f"{START}\n{TITLE}", *rendered, summary, END])
-    result = "\n\n".join(part for part in (base, block) if part)
-    refs = history.refs | incoming.keys()
-    if read_history(split_updates(result)[1]).refs != refs:
-        return description, history.refs, "Could not verify the Coordinator updates references"
-    if len(result.encode("utf-16-le")) // 2 > JIRA_DESCRIPTION_LIMIT:
-        old_block = "\n".join(lines + [END]) if lines else ""
-        return "\n\n".join(part for part in (base, old_block) if part), history.refs, "Coordinator updates exceed Jira's description limit"
-    return result, refs, "Rebuilt a malformed Coordinator updates block" if malformed else ""
+def _timestamp(value: str | None = None) -> str:
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} (?:CET|CEST)", value):
+        return value
+    moment = datetime.fromisoformat(value) if value else datetime.now(ZoneInfo("Europe/Prague"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=ZoneInfo("Europe/Prague"))
+    return moment.astimezone(ZoneInfo("Europe/Prague")).strftime("%Y-%m-%d %H:%M %Z")
 
 
-def plan_updates(
-    plan: dict, comments: list[dict], approval_id: str,
-    *, completed: set[str] | None = None, previous_dod: dict[str, str] | None = None,
-) -> dict[str, list[Update]]:
-    """Collect public, ticket-scoped entries from the validated approval package."""
-    updates = defaultdict(list)
-    version = plan.get("plan_version")
-    if not isinstance(version, int) or version < 1:
-        return updates
-    history = {str(item.get("id") or ""): item for item in comments}
-    approved = history.get(approval_id, {})
-    stamp = prague_timestamp(approved.get("created"))
-    tickets = {ticket["id"]: ticket for ticket in plan.get("tickets", []) if isinstance(ticket, dict) and ticket.get("id")}
-    inactive = (completed or set()) | set(plan.get("excluded_ticket_keys", []))
-    previous_dod = previous_dod or {}
-    questions = {q["id"]: q for q in plan.get("prior_questions", []) if isinstance(q, dict) and q.get("id")}
-    original = plan.get("input_ticket_snapshot") or {}
-    diffs = {(item["ticket_id"], item["operation"]): item.get("summary")
-             for item in plan.get("diff", []) if isinstance(item, dict) and item.get("ticket_id") and item.get("operation")}
+def _parse_block(text: str) -> tuple[list[dict], dict | None, bool]:
+    lines = text.splitlines()
+    start_indexes = [i for i, line in enumerate(lines) if line.strip() == START]
+    end_indexes = [i for i, line in enumerate(lines) if line.strip() == END]
+    if not start_indexes and not end_indexes:
+        return [], None, any(line.strip() == TITLE for line in lines)
+    if len(start_indexes) != 1 or len(end_indexes) != 1 or start_indexes[0] >= end_indexes[0]:
+        return [], None, True
+    content = lines[start_indexes[0] + 1:end_indexes[0]]
+    if not content or content[0].strip() != TITLE or sum(line.strip() == TITLE for line in content) != 1:
+        return [], None, True
+    details: list[dict] = []
+    summary = None
+    current = None
+    malformed = False
+    for line in content:
+        match = HEADER_RE.fullmatch(line)
+        if match:
+            if summary is not None:
+                return [], None, True
+            if current:
+                malformed = malformed or not current.get("ref")
+                details.append(current)
+            current = {
+                "timestamp": match["time"], "plan_version": int(match["version"]),
+                "type": match["kind"], "subject": match["subject"].strip(),
+                "comment_id": match["comment"], "author": match["author"],
+                "decision": "", "impact": "", "ref": "", "supersedes": "", "machine": "",
+            }
+            continue
+        match = SUMMARY_RE.fullmatch(line)
+        if match:
+            if summary is not None:
+                return [], None, True
+            if current:
+                malformed = malformed or not current.get("ref")
+                details.append(current)
+                current = None
+            refs = [part.strip() for part in match["refs"].split(",") if part.strip()]
+            invalid_refs = False
+            for ref in refs:
+                if REF_RE.fullmatch(f"[ref: {ref}]"):
+                    continue
+                range_match = SUMMARY_REF_RANGE_RE.fullmatch(ref)
+                if not range_match or int(range_match[1]) > int(range_match[2]):
+                    invalid_refs = True
+                    break
+            if invalid_refs or not refs:
+                return [], None, True
+            summary = {
+                "through": match["date"], "first_version": int(match["first"]),
+                "last_version": int(match["last"]), "refs": refs,
+                "decisions": {}, "scope_changes": [], "superseded": [], "parking": {},
+            }
+            continue
+        if line.startswith("[Summary through"):
+            return [], None, True
+        if current:
+            if line.startswith("Decision: "):
+                current["decision"] = line.removeprefix("Decision: ")
+            elif line.startswith("Impact: "):
+                current["impact"] = line.removeprefix("Impact: ")
+            elif line.startswith("Supersedes: "):
+                current["supersedes"] = line.removeprefix("Supersedes: ")
+            elif line.startswith("[park-reasons] "):
+                current["machine"] = line
+            elif ref_match := REF_RE.fullmatch(line):
+                current["ref"] = ref_match[1]
+            elif line.startswith("[ref:"):
+                malformed = True
+            continue
+        if summary is not None:
+            if line.startswith("- ") and summary.get("section") == "decisions":
+                match = re.match(r"- (Q-[1-9][0-9]*): (.*) \(v([1-9][0-9]*), comment ([0-9]+)\)$", line)
+                if match:
+                    summary["decisions"][match[1]] = {
+                        "text": match[2], "version": int(match[3]), "comment_id": match[4],
+                    }
+            elif line.startswith("- ") and summary.get("section") == "scope_changes":
+                summary["scope_changes"].append(line.removeprefix("- "))
+            elif line.startswith("Superseded: "):
+                summary["superseded"].extend(
+                    part.strip() for part in line.removeprefix("Superseded: ").split("; ") if part.strip()
+                )
+            elif line.startswith("- ") and summary.get("section") == "parking":
+                match = re.fullmatch(r"- ([A-Z][A-Z0-9_]*-[1-9][0-9]*): (\[park-reasons\].+)", line)
+                if match:
+                    summary["parking"][match[1]] = match[2]
+            elif line == "Decisions in force:":
+                summary["section"] = "decisions"
+            elif line == "Scope changes:":
+                summary["section"] = "scope_changes"
+            elif line == "Parking in force:":
+                summary["section"] = "parking"
+    if current:
+        malformed = malformed or not current.get("ref")
+        details.append(current)
+    if summary:
+        summary.pop("section", None)
+    if malformed or not details and summary is None:
+        return [], None, True
+    return details, summary, False
 
-    def make(action, decision, impact, source_id=approval_id, criterion=""):
-        source = history.get(source_id, {})
-        author = source.get("author") or {}
-        return Update(
-            version, action, prague_timestamp(source["created"]) if source.get("created") else stamp,
-            one_line(decision), one_line(impact), source_id if source_id.isdecimal() else "",
-            one_line(author.get("display_name") or author.get("displayName") or author.get("name"), 80),
-            criterion,
+
+def _merge_summary(summary: dict | None, entry: dict) -> dict:
+    if summary is None:
+        summary = {
+            "through": entry["timestamp"][:10], "first_version": entry["plan_version"],
+            "last_version": entry["plan_version"], "refs": [],
+            "decisions": {}, "scope_changes": [], "superseded": [], "parking": {},
+        }
+    summary["through"] = max(str(summary.get("through") or ""), entry["timestamp"][:10])
+    summary["first_version"] = min(int(summary.get("first_version", entry["plan_version"])), entry["plan_version"])
+    summary["last_version"] = max(int(summary.get("last_version", entry["plan_version"])), entry["plan_version"])
+    ref = entry.get("ref")
+    covered = False
+    if isinstance(ref, str):
+        version_text = ref.split("/", 1)[0].removeprefix("plan-v")
+        version = int(version_text) if version_text.isdigit() else -1
+        for old_ref in summary["refs"]:
+            match = re.fullmatch(r"plan-v([1-9][0-9]*)…plan-v([1-9][0-9]*)", old_ref)
+            if old_ref == ref or (match and int(match[1]) <= version <= int(match[2])):
+                covered = True
+                break
+    if ref and not covered and ref not in summary["refs"]:
+        summary["refs"].append(ref)
+    question_id = entry.get("question_id") or (
+        entry.get("subject") if re.fullmatch(r"Q-[1-9][0-9]*", str(entry.get("subject") or "")) else None
+    )
+    if entry.get("type") == "decision" and question_id:
+        previous = summary["decisions"].get(question_id)
+        if previous and previous.get("version", 0) < entry["plan_version"]:
+            summary["superseded"].append(
+                f"{question_id} (v{previous['version']}) → {question_id} (v{entry['plan_version']})"
+            )
+        summary["decisions"][question_id] = {
+            "text": entry.get("decision", ""), "version": entry["plan_version"],
+            "comment_id": entry.get("comment_id", ""),
+        }
+    else:
+        change = f"{entry.get('impact') or entry.get('decision') or entry.get('type')} (v{entry['plan_version']})"
+        if change not in summary["scope_changes"]:
+            summary["scope_changes"].append(change)
+        subject = str(entry.get("subject") or "")
+        if entry.get("type") == "parked" and re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", subject):
+            machine = str(entry.get("machine") or "").strip()
+            if machine.startswith("[park-reasons] "):
+                summary.setdefault("parking", {})[subject] = machine
+        elif entry.get("type") == "unparked" and re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", subject):
+            summary.setdefault("parking", {}).pop(subject, None)
+    if entry.get("supersedes"):
+        summary["superseded"].append(entry["supersedes"])
+    summary["refs"] = sorted(set(summary["refs"]))
+    summary["superseded"] = sorted(set(summary["superseded"]))
+    summary["scope_changes"] = summary["scope_changes"][-20:]
+    return summary
+
+
+def _render_summary(summary: dict) -> list[str]:
+    refs = sorted(set(summary.get("refs", [])))
+    # Older plan versions can be represented as a range, while the newest
+    # version stays explicit so later entries for that version remain idempotent.
+    latest = int(summary.get("last_version", 1))
+    old_versions = []
+    current = []
+    for ref in refs:
+        match = re.fullmatch(r"plan-v([1-9][0-9]*)…plan-v([1-9][0-9]*)", ref)
+        if match:
+            old_versions.extend((int(match[1]), int(match[2])))
+            continue
+        version_text = ref.split("/", 1)[0].removeprefix("plan-v")
+        version = int(version_text) if version_text.isdigit() else latest
+        if version < latest:
+            old_versions.append(version)
+        else:
+            current.append(ref)
+    refs_text = []
+    if old_versions:
+        refs_text.append(f"plan-v{min(old_versions)}…plan-v{max(old_versions)}")
+    refs_text.extend(current)
+    lines = [
+        f"[Summary through {summary['through']}, plans v{summary['first_version']}–v{summary['last_version']}] "
+        f"[refs: {', '.join(refs_text)}]",
+        "Decisions in force:",
+    ]
+    for question_id, item in sorted(summary.get("decisions", {}).items()):
+        decision = str(item.get("text") or "").replace("\n", " ").strip()
+        if len(decision) > 100:
+            decision = decision[:97].rstrip() + "..."
+        lines.append(f"- {question_id}: {decision} (v{item['version']}, comment {item['comment_id']})")
+    lines.append("Scope changes:")
+    for item in summary.get("scope_changes", []):
+        change = str(item).replace("\n", " ").strip()
+        lines.append(f"- {change[:180]}")
+    if summary.get("parking"):
+        lines.append("Parking in force:")
+        for ticket_key, reason_line in sorted(summary["parking"].items()):
+            lines.append(f"- {ticket_key}: {reason_line}")
+    if summary.get("superseded"):
+        lines.append("Superseded: " + "; ".join(summary["superseded"]))
+    return lines
+
+
+def _render_entry(entry: dict) -> list[str]:
+    subject = entry.get("subject") or entry.get("question_id") or "action"
+    decision = str(entry.get("decision", "")).replace("\n", " ").strip() or "Plan updated."
+    impact = str(entry.get("impact", "")).replace("\n", " ").strip() or "See the approved plan."
+    if len(decision) > 280:
+        decision = decision[:277].rstrip() + "..."
+    if len(impact) > 280:
+        impact = impact[:277].rstrip() + "..."
+    lines = [
+        f"[{_timestamp(entry.get('timestamp'))}] Plan v{int(entry['plan_version'])} · "
+        f"{entry.get('type', 'decision')} · {subject} · comment {entry.get('comment_id', '0')} by "
+        f"{entry.get('author') or 'unknown'}",
+        f"Decision: {decision}",
+        f"Impact: {impact}",
+    ]
+    if entry.get("supersedes"):
+        lines.append(f"Supersedes: {entry['supersedes']}")
+    if entry.get("machine"):
+        lines.append(str(entry["machine"]))
+    lines.append(f"[ref: {entry['ref']}]")
+    return lines
+
+
+def append_coordinator_updates(
+    description: str,
+    entries: list[dict],
+    *,
+    plan_version: int,
+    existing_description: str | None = None,
+) -> str:
+    """Append new idempotent entries and compact history without model output."""
+    prefix = strip_coordinator_updates(description)
+    details, summary, malformed = _parse_block(existing_description if existing_description is not None else description)
+    if malformed:
+        details, summary = [], None
+        entries = [*entries, {
+            "plan_version": plan_version, "type": "repair", "subject": "action",
+            "timestamp": datetime.now(ZoneInfo("Europe/Prague")).isoformat(),
+            "comment_id": "0", "author": "Coordinator", "decision": "Rebuilt a malformed managed block from plan data.",
+            "impact": "The previous block markers were incomplete.", "ref": f"plan-v{plan_version}/repair",
+        }]
+    known = {entry.get("ref") for entry in details if entry.get("ref")}
+    if summary:
+        known.update(summary.get("refs", []))
+    for entry in entries:
+        ref = entry.get("ref")
+        if not isinstance(ref, str) or not re.fullmatch(r"plan-v[1-9][0-9]*/[A-Za-z0-9_.:-]+", ref):
+            continue
+        version_text = ref.split("/", 1)[0].removeprefix("plan-v")
+        version = int(version_text) if version_text.isdigit() else -1
+        covered = ref in known or any(
+            (match := re.fullmatch(r"plan-v([1-9][0-9]*)…plan-v([1-9][0-9]*)", old_ref))
+            and int(match[1]) <= version <= int(match[2])
+            for old_ref in known if isinstance(old_ref, str)
         )
+        if covered:
+            continue
+        entry = dict(entry)
+        entry["timestamp"] = _timestamp(entry.get("timestamp"))
+        details.append(entry)
+        known.add(ref)
+    details.sort(key=lambda entry: (entry.get("timestamp", ""), entry.get("ref", "")), reverse=True)
+    while len(details) > 5:
+        summary = _merge_summary(summary, details.pop())
+    content = [START, TITLE, ""]
+    for entry in details:
+        content.extend(_render_entry(entry))
+        content.append("")
+    if summary:
+        content.extend(_render_summary(summary))
+        content.append("")
+    content.append(END)
+    block = "\n".join(content)
+    while len(block.encode("utf-8")) > 4096 and details:
+        summary = _merge_summary(summary, details.pop())
+        content = [START, TITLE, ""]
+        for entry in details:
+            content.extend(_render_entry(entry))
+            content.append("")
+        content.extend(_render_summary(summary))
+        content.append("")
+        content.append(END)
+        block = "\n".join(content)
+    return f"{prefix}\n\n{block}".strip() if prefix else block
 
-    for resolution in plan.get("question_resolutions", []):
-        question_id = str(resolution.get("question_id") or "")
-        if not re.fullmatch(r"Q-[1-9]\d*", question_id) or not resolution.get("summary"):
-            continue
-        question = questions.get(question_id, {})
-        criterion = str(resolution.get("criterion_id") or question.get("criterion_id") or "")
-        affected = resolution.get("ticket_ids") or question.get("ticket_ids") or [
-            key for key, ticket in tickets.items() if criterion and criterion in ticket.get("criterion_ids", [])
-        ]
-        for key in sorted((set(affected) & tickets.keys()) - inactive):
-            ticket = tickets[key]
-            change = diffs.get((key, ticket.get("action"))) or "Applies to this ticket's approved scope."
-            updates[key].append(make(
-                question_id, resolution["summary"], change, str(resolution.get("answer_comment_id") or ""), criterion,
-            ))
-    for key, ticket in tickets.items():
-        if key in inactive:
-            continue
-        action = ticket.get("action")
-        if action in {"refine", "split", "remove_from_epic"}:
-            updates[key].append(make(
-                "scope" if action == "remove_from_epic" else action,
-                diffs.get((key, action)) or ticket.get("summary"),
-                {
-                    "refine": "Approved ticket scope refined.",
-                    "split": "Part of the approved scope moves to child work.",
-                    "remove_from_epic": "Approved scope moves out of this Epic.",
-                }[action],
-            ))
-        if action == "create" and ticket.get("parent_id"):
-            updates[key].append(make("split", ticket.get("summary"), f"Scope split from {ticket['parent_id']}."))
-        added = sorted(set(ticket.get("dependencies", [])) - set(original.get(key, {}).get("blockers", [])) - inactive)
-        if added:
-            updates[key].append(make("dependency", diffs.get((key, "link")) or "Approved prerequisite added.",
-                                     "Depends on " + ", ".join(added)))
-        done = ticket.get("definition_of_done") or []
-        verification = ticket.get("verification") or []
-        if done and verification:
-            checklist = "\n".join(f"- {item}" for item in done)
-            if previous_dod.get(key) != checklist:
-                updates[key].append(make(
-                    "dod", "Definition of Done updated.", "See the approved checklist in this ticket's comments.",
-                ))
-    return updates
+
+__all__ = ["append_coordinator_updates", "strip_coordinator_updates"]

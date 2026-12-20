@@ -210,14 +210,6 @@ def test_clarification_label_follows_current_repository_review(modules, monkeypa
     state_module = importlib.import_module("planner_task_document_state")
     children = [{"key": "RHCLOUD-102", "labels": []}, {"key": "RHCLOUD-103", "labels": ["dev-bot-needs-info"]}]
     snapshot_hash = helper.ticket_plan_digest(helper.planner_ticket_snapshot(children, "customfield_1"))
-    active = {
-        "key": "RHCLOUD-104",
-        "status": "In Progress",
-        "assignee": {"accountId": "implementer"},
-        "labels": ["dev-bot-needs-info"],
-    }
-    children.append(active)
-    monkeypatch.setattr(actions.placement, "enabled", lambda: False)
     candidate = {
         "tickets": [{"ticket_id": "RHCLOUD-102", "repository": None},
                     {"ticket_id": "RHCLOUD-103", "repository": "rbac-config"}],
@@ -231,6 +223,8 @@ def test_clarification_label_follows_current_repository_review(modules, monkeypa
     }]}
     monkeypatch.setattr(actions, "checked_control", lambda *_args: control)
     monkeypatch.setattr(actions, "fresh_assessment", lambda *_args: (children, {"planner_plan": {"current": False}}))
+    monkeypatch.setattr(actions, "checked_child", lambda _control, key, *_args, **_kwargs:
+                        next(child for child in children if child["key"] == key))
     monkeypatch.setattr(state_module, "read_state", lambda *_args: {"data": saved_state})
     updates = {}
     monkeypatch.setattr(actions, "set_labels", lambda key, labels: updates.update({key: labels}))
@@ -259,7 +253,7 @@ def test_handoff_pauses_for_pending_planner_request(modules, monkeypatch):
                         ("dev-bot-coordinator", "customfield_1", "bot"))
 
 
-def test_new_request_carries_previous_mapping_from_jira(modules, monkeypatch):
+def test_new_request_drops_previous_mapping_that_includes_out_of_scope_tickets(modules, monkeypatch):
     planner, _ = modules
     helper = importlib.import_module("coordinator_helpers")
     team_field = "customfield_10001"
@@ -293,15 +287,10 @@ def test_new_request_carries_previous_mapping_from_jira(modules, monkeypatch):
     monkeypatch.setattr(planner, "get_issue", lambda key, **_kwargs: store[key])
     monkeypatch.setattr(planner, "search_all", lambda *_args: [control, child, unassigned])
     monkeypatch.setattr(planner, "read_state", lambda *_args: previous_state)
-    monkeypatch.setattr(planner.placement, "enabled", lambda: False)
     request = planner.current_request("RHCLOUD-101", "601", "RHCLOUD-100")
-    assert request["previous_repository_review"] == previous
+    assert request["previous_repository_review"] is None
     assert request["focus"] == "RHCLOUD-102=rbac-config"
-    assert [item["key"] for item in request["implementation_tickets"]] == ["RHCLOUD-102", "RHCLOUD-103"]
-    assert request["implementation_tickets"][1]["suggested_team"] == {
-        "id": team_id,
-        "name": "Console - Access",
-    }
+    assert [item["key"] for item in request["implementation_tickets"]] == ["RHCLOUD-102"]
     assert "rbac-config" in request["repository_context"]
 
 

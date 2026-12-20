@@ -60,26 +60,3 @@ def require_active_task(control_key: str) -> dict | None:
         return task
     finally:
         cleanup()
-
-
-def persist_approved_snapshot(control_key: str, snapshot: dict) -> None:
-    """Save the exact snapshot that the Coordinator signs in its Jira receipt."""
-    memory_call, cleanup = resolve_memory_tools()
-    try:
-        task = read_coordinator_task(control_key, memory_call)
-        if task is None:
-            raise RuntimeError("The Coordinator task is missing its Bot Memory record")
-        if task.get("status") in {"paused", "archived"} or task.get("paused_reason"):
-            raise InactiveCoordinatorTask(f"{control_key} is paused or archived in Bot Memory")
-        saved = memory_call("task_update", {
-            "external_key": control_key, "source_type": "jira",
-            "metadata": {"approved_plan_snapshot": snapshot},
-        })
-        if (
-            not isinstance(saved, dict) or saved.get("external_key") != control_key
-            or saved.get("instance_id") != task["instance_id"]
-            or (saved.get("metadata") or {}).get("approved_plan_snapshot") != snapshot
-        ):
-            raise RuntimeError("Bot Memory did not confirm the approved ticket snapshot")
-    finally:
-        cleanup()

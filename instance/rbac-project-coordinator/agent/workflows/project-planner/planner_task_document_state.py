@@ -45,7 +45,7 @@ def _validate_repository_review(record: object, *, published: bool = False) -> d
     if not isinstance(record["request_id"], str) or not re.fullmatch(r"[0-9a-f]{64}", record["request_id"]):
         raise TaskDocumentError("Planner repository review request ID is invalid")
 
-    from repository_review import unresolved_tickets, validate_review
+    from repository_review import validate_review
 
     review = {"tickets": record["tickets"]}
     errors = validate_review(review, {
@@ -56,15 +56,16 @@ def _validate_repository_review(record: object, *, published: bool = False) -> d
     if errors:
         raise TaskDocumentError("Planner repository review failed semantic validation: " + "; ".join(errors[:8]))
     hints = set(record["repository_label_hints"])
-    unresolved = unresolved_tickets(record["tickets"], manifest, hints)
+    unresolved = sorted({
+        item["ticket_id"] for item in record["tickets"]
+        if item["repository"] is None or f"repo:{item['repository']}" not in hints
+    })
     if record["needs_info"] != unresolved:
         raise TaskDocumentError("Planner repository review needs_info does not match its mappings and labels")
     return record
 
 
-def validate_state(
-    value: object, control_key: str, parent_key: str | None = None, *, reading_saved_state: bool = False,
-) -> dict:
+def validate_state(value: object, control_key: str, parent_key: str | None = None) -> dict:
     try:
         from jsonschema import Draft202012Validator
     except ImportError as exc:
@@ -83,11 +84,29 @@ def validate_state(
 
     if value["task_key"] != control_key or value["control_key"] != control_key:
         raise TaskDocumentError("Planner task document identity does not match its Jira control ticket")
+    if "minor_revision" in value and (type(value["minor_revision"]) is not int or value["minor_revision"] < 0):
+        raise TaskDocumentError("Planner minor_revision must be a non-negative integer")
+    if "change_log" in value and not isinstance(value["change_log"], list):
+        raise TaskDocumentError("Planner change_log must be an array")
     if parent_key is not None and value["parent_key"] != parent_key:
         raise TaskDocumentError("Planner task document parent no longer matches the Jira control ticket")
     if value["parent_key"] != value["validation_manifest"]["parent"]["key"]:
         raise TaskDocumentError("Planner task document parent does not match its validation manifest")
     manifest = value["validation_manifest"]
+    resolver_refs = value.get("resolver_plan_action_refs", [])
+    resolver_source_version = value.get("resolver_plan_source_version")
+    draft_guard = manifest.get("incremental_plan_guard")
+    if resolver_refs:
+        if type(resolver_source_version) is not int or resolver_source_version < 1:
+            raise TaskDocumentError("Resolver Planner action references need a source plan version")
+        if value["status"] == "prepared":
+            expected_refs = draft_guard.get("action_refs") if isinstance(draft_guard, dict) else None
+            if expected_refs != resolver_refs or draft_guard.get("plan_version") != resolver_source_version:
+                raise TaskDocumentError("Prepared Planner action references differ from the incremental guard")
+        elif draft_guard is not None:
+            raise TaskDocumentError("Published planner state must not keep a draft-only incremental guard")
+    elif resolver_source_version is not None:
+        raise TaskDocumentError("Planner Resolver source version has no action references")
     if (
         value["plan_version"] != manifest["plan_version"]
         or value["input_snapshot_hash"] != manifest["ticket_snapshot_hash"]
@@ -145,11 +164,7 @@ def validate_state(
             sys.path.insert(0, str(planner_dir))
         from plan_contract import validate_plan
 
-        # Keep earlier plans readable so a fresh request can replace them.
-        # New prepared plans and Coordinator approval enforce the completed-ticket rule.
-        contract_errors = validate_plan(
-            plan, manifest, allow_legacy_completed_edits=reading_saved_state or value["status"] == "published",
-        )
+        contract_errors = validate_plan(plan, manifest)
         if contract_errors:
             raise TaskDocumentError("Planner plan failed semantic validation: " + "; ".join(contract_errors[:8]))
     previous_review = value.get("previous_repository_review")
@@ -266,7 +281,7 @@ def read_state(control_key: str, parent_key: str | None = None) -> dict | None:
         })
         if not isinstance(result, dict) or result.get("name") != DOC_NAME:
             raise TaskDocumentError("Bot Memory could not read the Coordinator task document")
-        state = validate_state(result.get("data"), control_key, parent_key, reading_saved_state=True)
+        state = validate_state(result.get("data"), control_key, parent_key)
         return {"id": result.get("id"), "revision": result.get("revision"), "data": state}
     finally:
         cleanup()
@@ -295,7 +310,7 @@ def store_state(control_key: str, state: object, *, restart_from: dict | None = 
             })
             if not isinstance(current, dict) or not isinstance(current.get("data"), dict):
                 raise TaskDocumentError("Existing Coordinator task document cannot be read safely")
-            previous = validate_state(current["data"], control_key, reading_saved_state=True)
+            previous = validate_state(current["data"], control_key)
             if restart_from is not None and (
                 current.get("id") != restart_from.get("id")
                 or current.get("revision") != restart_from.get("revision")
@@ -314,6 +329,16 @@ def store_state(control_key: str, state: object, *, restart_from: dict | None = 
                 and value["parent_key"] == previous["parent_key"]
             )
             if value["plan_version"] == previous["plan_version"] and value != previous:
+                minor_revision = (
+                    previous["status"] == value["status"] == "published"
+                    and value.get("minor_revision", 0) == previous.get("minor_revision", 0) + 1
+                    and {key: item for key, item in previous.items()
+                         if key not in {"plan", "validation_manifest", "minor_revision", "change_log"}}
+                    == {key: item for key, item in value.items()
+                        if key not in {"plan", "validation_manifest", "minor_revision", "change_log"}}
+                    and isinstance(value.get("change_log"), list)
+                    and len(value["change_log"]) >= len(previous.get("change_log", []))
+                )
                 allowed_publish = (
                     previous["status"] == "prepared"
                     and value["status"] == "published"
@@ -383,7 +408,8 @@ def store_state(control_key: str, state: object, *, restart_from: dict | None = 
                             and previous["publication_input"] != value.get("publication_input"))
                     )
                 )
-                if not (allowed_publish or pending_added or pending_receipt or initial_mapping_complete or restarted or placed_refresh):
+                if not (allowed_publish or pending_added or pending_receipt or initial_mapping_complete
+                        or restarted or placed_refresh or minor_revision):
                     raise TaskDocumentError("Planner state cannot change within an existing plan version")
             elif value["plan_version"] == previous["plan_version"] + 1:
                 pending = previous.get("pending_repository_review")

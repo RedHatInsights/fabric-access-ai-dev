@@ -12,11 +12,8 @@ from coordinator_helpers import (
     is_bot_authored,
     is_coordination_feedback,
 )
-from fabric_agent_catalog import DEFAULT_IMPLEMENTATION_AGENT
 
-DEFAULT_AGENTS = {
-    "triage": "coordinator", "implementation": DEFAULT_IMPLEMENTATION_AGENT, "review": "rbac-config-review",
-}
+DEFAULT_AGENTS = {"triage": "coordinator", "implementation": "rbac-config", "review": "rbac-config-review"}
 ROUTE_ROLES = {"triage": "triage", "implementation": "implementation", "review": "reviewer"}
 AGENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 ROUTE_MARKER = "Coordinator agent selection:"
@@ -43,6 +40,13 @@ STEP_ALIASES = {
     "review": {"review-bot": "review", "review bot": "review", "rbac-config-review": "review",
                "fullsend-review": "fullsend", "bot fullsend": "fullsend"},
     "verify": {"review": "review-bot", "review bot": "review-bot", "rbac-config-review": "review-bot"},
+}
+RESOLVE_SETTINGS = {
+    "resolve-answers": {"auto-factual": (), "confirm-all": ()},
+    "resolve-after-triage": {"false": (), "true": ()},
+    "resolve-on-unblock": {"true": (), "false": ()},
+    "resolve-on-comments": {"false": (), "true": ()},
+    "resolve-comment-limit": {"30 20 10 5 100": ()},
 }
 
 
@@ -165,6 +169,21 @@ def stored_agent_choices(control: dict, plan_digest: str | None = None) -> dict[
                 match = re.fullmatch(r"Coordinator plan applied: ([0-9a-f]{64}) [0-9a-f]{64}", line)
                 if match and is_bot_authored(item):
                     applicable.add(match[1])
+    # Direct minor revisions retain the approved agent choices from their
+    # parent digest without reopening the original plan-application comment.
+    changed = True
+    while changed:
+        changed = False
+        for item in items:
+            if not is_bot_authored(item):
+                continue
+            for line in comment_body(item).splitlines():
+                match = re.fullmatch(
+                    r"Coordinator plan minor revision: ([0-9a-f]{64}) ([0-9a-f]{64})", line.strip(),
+                )
+                if match and match[2] in applicable and match[1] not in applicable:
+                    applicable.add(match[1])
+                    changed = True
     for item in reversed(items):
         lines = comment_body(item).strip().splitlines()
         if not lines or lines[0] != APPLYING_HEADING:
@@ -216,12 +235,34 @@ def step_options(catalog: dict) -> dict[str, dict[str, tuple[str, ...]]]:
         step: {option: selected for option, selected in choices.items() if active.issuperset(selected)}
         for step, choices in STEP_AGENTS.items()
     }
-    return {"triage-mode": dict.fromkeys(TRIAGE_MODES, ()), **options}
+    return {"triage-mode": dict.fromkeys(TRIAGE_MODES, ()), **options, **RESOLVE_SETTINGS}
 
 
 def parse_step_changes(text: str, options: dict) -> dict[str, str]:
     changes = {}
     for part in text.split(","):
+        fields = part.strip().lower().split()
+        if fields and fields[0] == "resolve":
+            if len(fields) < 3 or fields[1] not in {"answers", "after-triage", "on-unblock", "on-comments", "comment-limit"}:
+                raise ValueError("Use resolve answers, after-triage, on-unblock, on-comments, or comment-limit settings")
+            stage = "resolve-" + fields[1]
+            value = " ".join(fields[2:])
+            if stage == "resolve-comment-limit":
+                numbers = value.split()
+                if len(numbers) != 5 or any(not item.isdigit() for item in numbers):
+                    raise ValueError("resolve comment-limit needs five integers: control epic child external total")
+                caps = [int(item) for item in numbers]
+                if any(item < 1 or item > 50 for item in caps[:4]) or not 1 <= caps[4] <= 100:
+                    raise ValueError("Each issue limit must be 1–50 and the total limit must be 1–100")
+                value = " ".join(str(item) for item in caps)
+            if value not in options.get(stage, {}):
+                if stage != "resolve-comment-limit":
+                    available = ", ".join(options.get(stage, {})) or "none"
+                    raise ValueError(f"{value} is unavailable for {stage}. Available settings are {available}.")
+            if stage in changes:
+                raise ValueError(f"Specify {stage} once per command")
+            changes[stage] = value
+            continue
         fields = part.strip().lower().split(maxsplit=1)
         if not fields or (fields[0] not in options and fields[0] != "triage-agent"):
             raise ValueError("Use a step and its setting for each change. Separate changes with commas.")
@@ -246,11 +287,11 @@ def parse_step_changes(text: str, options: dict) -> dict[str, str]:
     return changes
 
 
-def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
+def recorded_step_changes(control: dict, history: list[dict] | None = None) -> dict[str, tuple[int, str]]:
     """Read each step's latest authenticated receipt, ordered by the Jira request ID."""
     selections: dict[str, tuple[int, str]] = {}
-    allowed_values = {**STEP_AGENTS, "triage-mode": TRIAGE_MODES}
-    for item in comments(control):
+    allowed_values = {**STEP_AGENTS, "triage-mode": TRIAGE_MODES, **RESOLVE_SETTINGS}
+    for item in comments(control) if history is None else history:
         if not is_bot_authored(item):
             continue
         lines = comment_body(item).strip().splitlines()
@@ -261,7 +302,13 @@ def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
             continue
         changes = json.loads(lines[-2].removeprefix(STEP_SETTINGS_MARKER + " "))
         if not isinstance(changes, dict) or any(
-            stage not in allowed_values or not isinstance(value, str) or value not in allowed_values[stage]
+            stage not in allowed_values or not isinstance(value, str)
+            or (value not in allowed_values[stage] and not (
+                stage == "resolve-comment-limit"
+                and re.fullmatch(r"(?:[1-9]|[1-4][0-9]|50) (?:[1-9]|[1-4][0-9]|50) "
+                                 r"(?:[1-9]|[1-4][0-9]|50) (?:[1-9]|[1-4][0-9]|50) "
+                                 r"(?:[1-9]|[1-9][0-9]|100)", value)
+            ))
             for stage, value in changes.items()
         ):
             raise ValueError("Stored Coordinator step settings are invalid")
@@ -274,9 +321,10 @@ def recorded_step_changes(control: dict) -> dict[str, tuple[int, str]]:
 
 def effective_step_settings(
     control: dict, options: dict, *, changes: dict[str, str] | None = None, request_id: int = 0,
+    comment_history: list[dict] | None = None,
 ) -> tuple[dict[str, str | None], set[str]]:
-    recorded = recorded_step_changes(control)
-    legacy = stored_agent_choices(control) or {}
+    recorded = recorded_step_changes(control, comment_history)
+    legacy = stored_agent_choices(control) or {} if comment_history is None else {}
     for stage, value in (changes or {}).items():
         if stage not in recorded or request_id > recorded[stage][0]:
             recorded[stage] = request_id, value
@@ -288,7 +336,13 @@ def effective_step_settings(
         if not saved and stage in legacy:
             legacy_agents = set(stage_agents(stage, legacy[stage]))
             selected = next((name for name, agents in available.items() if set(agents) == legacy_agents), None)
-        if selected in available:
+        if stage == "resolve-comment-limit" and isinstance(selected, str) and re.fullmatch(
+            r"(?:[1-9]|[1-4][0-9]|50) (?:[1-9]|[1-4][0-9]|50) "
+            r"(?:[1-9]|[1-4][0-9]|50) (?:[1-9]|[1-4][0-9]|50) "
+            r"(?:[1-9]|[1-9][0-9]|100)", selected,
+        ):
+            explicit.add(stage)
+        elif selected in available:
             explicit.add(stage)
         else:
             selected = next(iter(available), None)

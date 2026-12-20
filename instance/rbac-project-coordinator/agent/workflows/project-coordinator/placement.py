@@ -1,10 +1,10 @@
 """Human approval of direct Epic child Team and repository assignments."""
 
 import json
+import os
 import re
 import sys
 import tempfile
-from functools import lru_cache
 from pathlib import Path
 
 from coordinator_helpers import (
@@ -70,17 +70,8 @@ SCHEMA = {
 }
 
 
-@lru_cache(maxsize=1)
 def enabled():
-    """Read the same profile parameter used by the dispatcher."""
-    import yaml
-
-    path = Path(__file__).resolve().parents[2] / "instance.yaml"
-    profile = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return any(
-        item.get("id") == "fabric-project-state" and item.get("with", {}).get("placement_required") is True
-        for item in profile["preflights"]
-    )
+    return os.getenv("BOT_COORDINATOR_PLACEMENT_REQUIRED") == "true"
 
 
 def validate(data, control_key, epic_key):
@@ -125,8 +116,6 @@ def save(control, data, previous):
             saved = memory("task_document_update", {
                 **args, "expected_id": previous["id"], "expected_revision": previous["revision"],
             })
-        # A lost response or a competing identical write can leave the intended
-        # document in place even when the MCP client returns None.
         if saved is None:
             saved = memory("task_document_get", identity)
         if (
@@ -615,7 +604,7 @@ def run(actions, request, config):
                 "evidence": evidence, "split_recommendations": splits,
             }
             try:
-                stored = save(control, previous, stored)
+                save(control, previous, stored)
             except Exception:
                 return failed("Bot Memory could not save the proposed placement.")
         rows = previous["rows"]
