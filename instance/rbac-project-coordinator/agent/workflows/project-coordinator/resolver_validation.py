@@ -135,7 +135,7 @@ def _resolver_action_validation(manifest: dict, resolution: dict) -> tuple[list[
             errors.append(f"action ID is invalid or duplicated: {action_id or '(empty)'}")
             continue
         action_ids.add(action_id)
-        if action.get("type") not in _actions.RESOLVE_ACTION_TYPES:
+        if action.get("type") not in RESOLVE_ACTION_TYPES:
             errors.append(f"{action_id} has an unsupported action type")
             continue
         if action_id not in references:
@@ -163,10 +163,10 @@ def _resolver_action_validation(manifest: dict, resolution: dict) -> tuple[list[
                     if str(source.get("author_class") or "") == "human":
                         has_human_comment = True
             elif citation.get("type") == "jira":
-                if _actions._resolver_citation_is_verified(citation, manifest):
+                if _resolver_citation_is_verified(citation, manifest):
                     verified_citations.append(citation)
             elif citation.get("type") in {"path", "pr", "doc"}:
-                if _actions._resolver_citation_is_verified(citation, manifest):
+                if _resolver_citation_is_verified(citation, manifest):
                     verified_citations.append(citation)
             else:
                 continue
