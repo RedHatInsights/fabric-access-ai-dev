@@ -81,6 +81,40 @@ def test_resolver_keeps_latest_ten_child_comments_after_the_watermark():
     assert result["ticket_stats"]["RHCLOUD-123"] == {"new": 15, "selected": 10, "skipped": 5}
 
 
+def test_resolver_report_saturates_when_the_full_window_is_newer_than_the_watermark():
+    # R-F6: the preflight caps each ticket window at 50. When all 50 are newer
+    # than the watermark the exact skipped count is unknowable, so intake flags
+    # the ticket saturated and the report says "more than 50 new".
+    importlib.import_module("actions")  # initialize the module chain before its parts
+    intake = importlib.import_module("resolver_intake")
+    report = importlib.import_module("resolver_report")
+    watermark = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+
+    def window(count):
+        return [
+            {"id": str(index), "created": (watermark + timedelta(minutes=index)).isoformat(),
+             "author": {"accountId": "human"}}
+            for index in range(1, count + 1)
+        ]
+
+    assert intake.window_saturated(window(50), watermark=watermark, boundary_ids=set(), now=now, cap=50)
+    assert not intake.window_saturated(window(49), watermark=watermark, boundary_ids=set(), now=now, cap=50)
+    # A full window that reaches back to the watermark (an older or boundary
+    # comment) is not saturated: the exact new count is known.
+    aged = window(50)
+    aged[0]["created"] = (watermark - timedelta(minutes=5)).isoformat()
+    assert not intake.window_saturated(aged, watermark=watermark, boundary_ids=set(), now=now, cap=50)
+    assert not intake.window_saturated(window(50), watermark=watermark, boundary_ids={"1"}, now=now, cap=50)
+
+    assert report._intake_source_line(
+        "RHCLOUD-7", {"saturated": True, "new": 50, "selected": 50, "skipped": 0}, "human 50", 50,
+    ) == "- RHCLOUD-7: more than 50 new, latest 50 processed; authors: human 50."
+    assert report._intake_source_line(
+        "RHCLOUD-7", {"saturated": False, "new": 49, "selected": 49, "skipped": 0}, "human 49", 50,
+    ) == "- RHCLOUD-7: 49 new, latest 49 processed, 0 skipped; authors: human 49."
+
+
 def test_resolver_boundary_skips_only_comment_ids_recorded_at_the_same_timestamp():
     boundary = datetime(2026, 12, 17, 11, 0, tzinfo=timezone.utc)
     comments = [

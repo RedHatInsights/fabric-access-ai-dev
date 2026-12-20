@@ -26,6 +26,19 @@ def verified_resolver_receipt(issue: dict, comment_id: str, watermark_marker: st
 
 
 
+def _intake_source_line(ticket_key: str, counts: dict, authors: str, per_issue_cap: int) -> str:
+    """Render one per-ticket intake line; saturated tickets report R-F6 wording."""
+    if counts.get("saturated"):
+        return (
+            f"- {ticket_key}: more than {per_issue_cap} new, "
+            f"latest {counts.get('selected', 0)} processed; authors: {authors}."
+        )
+    return (
+        f"- {ticket_key}: {counts.get('new', 0)} new, latest {counts.get('selected', 0)} processed, "
+        f"{counts.get('skipped', 0)} skipped; authors: {authors}."
+    )
+
+
 def resolve_publish(request: dict, config: tuple[str, str, str]) -> dict:
     """Validate and publish one Resolver result, advancing its comment watermark."""
     control = _actions.checked_resolver_control(request["control_key"], config)
@@ -82,6 +95,7 @@ def resolve_publish(request: dict, config: tuple[str, str, str]) -> dict:
     start = datetime.fromisoformat(str(manifest["run_started"]).replace("Z", "+00:00"))
     source_lines = []
     stats = manifest.get("ticket_stats") if isinstance(manifest.get("ticket_stats"), dict) else {}
+    per_issue_cap = int(manifest.get("limits", {}).get("per_issue_read_cap", 50))
     source_lines.append(
         f"Scanned {manifest.get('total_selected', 0)} new comments; "
         f"{manifest.get('total_skipped', 0)} were skipped by limits."
@@ -104,10 +118,7 @@ def resolve_publish(request: dict, config: tuple[str, str, str]) -> dict:
             continue
         author_summary = ticket_author_counts.get(ticket_key, {})
         authors = ", ".join(f"{name} {count}" for name, count in sorted(author_summary.items())) or "none"
-        source_lines.append(
-            f"- {ticket_key}: {counts.get('new', 0)} new, latest {counts.get('selected', 0)} processed, "
-            f"{counts.get('skipped', 0)} skipped; authors: {authors}."
-        )
+        source_lines.append(_intake_source_line(ticket_key, counts, authors, per_issue_cap))
     not_processed = [
         ticket_key for ticket_key, counts in sorted(stats.items())
         if isinstance(counts, dict) and counts.get("new", 0) and not counts.get("selected", 0)

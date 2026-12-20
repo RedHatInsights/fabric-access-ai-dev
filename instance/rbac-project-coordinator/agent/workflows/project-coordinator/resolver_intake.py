@@ -14,6 +14,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
+def window_saturated(comments: list, *, watermark, boundary_ids, now, cap: int) -> bool:
+    """R-F6: True when a full read window is entirely newer than the watermark.
+
+    The preflight caps the per-ticket window at `cap` (50). When every comment
+    in a full window is newer than the watermark, the preflight may have dropped
+    older new comments, so the exact new-comment count cannot be known.
+    """
+    return len(comments) >= cap and all(
+        (created := _actions.resolve_comment_time(comment)) is not None
+        and str(comment.get("id") or "") not in boundary_ids
+        and watermark <= created < now
+        for comment in comments
+    )
 
 
 def _resolver_manifest_from_preflight(request: dict, control: dict, config: tuple[str, str, str]) -> dict:
@@ -274,6 +287,17 @@ def _resolver_manifest_from_preflight(request: dict, control: dict, config: tupl
         limits=limits,
         unlimited_ticket=target_ticket,
     )
+    # R-F6: the preflight passes at most the 50 newest comments per ticket. When
+    # a ticket's full 50-comment window is entirely newer than the watermark,
+    # older new comments may have been dropped upstream, so the exact skipped
+    # count is unknowable and the report says "more than 50 new" instead.
+    cap = _actions.RESOLVE_COMMENT_LIMIT
+    for source in sources:
+        stats = intake["ticket_stats"].get(source["ticket"])
+        if stats is not None:
+            stats["saturated"] = window_saturated(
+                source["comments"], watermark=watermark, boundary_ids=boundary_ids, now=now, cap=cap,
+            )
     external_context = _actions._resolver_external_context(context, control_key, parent, plan)
     manifest = {
         "control_key": control_key,
