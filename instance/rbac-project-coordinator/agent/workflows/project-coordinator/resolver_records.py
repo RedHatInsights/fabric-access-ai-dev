@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import actions as _actions
+from _actions_late import actions as _actions
 import re
 import resolver_state
 from datetime import datetime, timezone

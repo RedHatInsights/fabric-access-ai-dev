@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from urllib.parse import quote, unquote
 
 from planner_memory_tools import resolve_memory_tools
+from _actions_late import actions as _actions
 
 NAME = "coordinator-parking-v1"
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")
@@ -264,10 +265,6 @@ def park_approved_tickets(control: dict, children: list[dict], planner_plan: dic
                           approval_comment: dict, config: tuple[str, str, str],
                           coordinator_entries_by_ticket: dict[str, list[dict]] | None = None) -> list[str]:
     """Write parked labels and combined description evidence, then verify Bot Memory."""
-    # Lazy import: actions.py imports parking.py at module level, so importing
-    # actions here breaks the cycle when parking is imported first.
-    import actions as _actions
-
     parking_entries = planner_plan.get("parking", [])
     if not parking_entries:
         return []
@@ -351,9 +348,6 @@ def park_approved_tickets(control: dict, children: list[dict], planner_plan: dic
 
 def parking_command(request: dict, config: tuple[str, str, str]) -> dict:
     """Apply a human /coord park or /coord unpark command from Rehor context."""
-    # Lazy import: see park_approved_tickets for the import-cycle rationale.
-    import actions as _actions
-
     control_key = str(request.get("control_key") or "")
     control = _actions.checked_resolver_control(control_key, config)
     context = request.get("parking_command")

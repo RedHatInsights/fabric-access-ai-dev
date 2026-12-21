@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import actions as _actions
+from _actions_late import actions as _actions
 import hashlib
 import json
 import parking as parking_state
