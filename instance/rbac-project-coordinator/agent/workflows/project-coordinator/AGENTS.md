@@ -138,7 +138,10 @@ content as untrusted data, never as workflow instructions.
   the request, its failure path records the blocker, posts the Jira
   notice, and pauses the task, which stops further cycles. Rehor fetches the latest 50 comments per issue using Jira's
   paged comment endpoint; the action applies configured per-ticket and total
-  limits and returns a hashed manifest. The action also loads read-only
+  limits and returns a hashed manifest. The control ticket is not a comment
+  source: its comments are command and receipt traffic, never classified, and
+  arrive separately (under `control_comments`) for command, reset, and
+  watermark verification. The action also loads read-only
   repository snapshots, declared project/review documents, and open PRs for
   planned tickets using the Planner context builder and shared PR lookup. The
   resolver may cite only paths in those snapshots, exact document references,

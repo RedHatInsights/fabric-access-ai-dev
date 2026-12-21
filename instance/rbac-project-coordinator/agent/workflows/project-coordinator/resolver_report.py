@@ -137,6 +137,10 @@ def resolve_publish(request: dict, config: tuple[str, str, str]) -> dict:
     for ticket_key, counts in sorted(stats.items()):
         if not isinstance(counts, dict):
             continue
+        # Only tickets with new comments get an intake line; zero-activity
+        # tickets would bury the summary in noise.
+        if not counts.get("new", 0):
+            continue
         author_summary = ticket_author_counts.get(ticket_key, {})
         authors = ", ".join(f"{name} {count}" for name, count in sorted(author_summary.items())) or "none"
         source_lines.append(_intake_source_line(ticket_key, counts, authors, per_issue_cap))

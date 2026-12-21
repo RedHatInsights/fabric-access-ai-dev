@@ -17,6 +17,42 @@ sys.modules["jira_mcp"].jira_call = lambda *_args, **_kwargs: None
 sys.modules["jira_mcp"].jira_cleanup = lambda: None
 
 resolver = importlib.import_module("resolver")
+resolver_intake = importlib.import_module("resolver_intake")
+
+INTAKE_CONFIG = ("dev-bot-coordinator", "customfield_10001", "implementation-bot")
+
+
+def test_resolver_manifest_separates_control_history_from_sources():
+    def context_with(sources, control_comments=None):
+        base = {
+            "control_key": "RHCLOUD-123",
+            "parent_key": "RHCLOUD-1",
+            "request_comment_id": "300",
+            "sources": sources,
+        }
+        if control_comments is not None:
+            base["control_comments"] = control_comments
+        return {
+            "control_key": "RHCLOUD-123",
+            "request_comment_id": "300",
+            "resolver_context": base,
+        }
+
+    control = {"key": "RHCLOUD-123", "fields": {"parent": {"key": "RHCLOUD-1"}}}
+    epic_source = [{"key": "RHCLOUD-1", "ticket": "RHCLOUD-1", "role": "epic", "comments": []}]
+
+    # The control ticket must not appear as a comment source.
+    with pytest.raises(ValueError, match="must not include the control ticket"):
+        resolver_intake._resolver_manifest_from_preflight(
+            context_with([{"key": "RHCLOUD-123", "role": "control", "comments": []}], []),
+            control,
+            INTAKE_CONFIG,
+        )
+    # The bounded control history must travel separately from the sources.
+    with pytest.raises(ValueError, match="missing the bounded control comment history"):
+        resolver_intake._resolver_manifest_from_preflight(
+            context_with(epic_source), control, INTAKE_CONFIG,
+        )
 
 
 def test_resolver_intake_excludes_every_coord_command_but_keeps_discussion():

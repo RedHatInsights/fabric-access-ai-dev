@@ -46,26 +46,30 @@ def _resolver_manifest_from_preflight(request: dict, control: dict, config: tupl
     if not isinstance(raw_sources, list):
         raise ValueError("Resolver context must include its issue comment sources")
     sources = []
-    control_comments = None
     for source in raw_sources:
-        if (
-            not isinstance(source, dict) or not isinstance(source.get("key"), str)
-            or source.get("role") not in {"control", "epic", "child", "external"}
-            or not isinstance(source.get("comments"), list)
-            or len(source["comments"]) > _actions.RESOLVE_COMMENT_LIMIT
-        ):
+        if not isinstance(source, dict) or not isinstance(source.get("key"), str):
             raise ValueError("Resolver context has an invalid or oversized comment source")
         ticket_key = source["key"]
         if not _actions.ISSUE_KEY_RE.fullmatch(ticket_key):
             raise ValueError("Resolver context contains an invalid Jira key")
         if ticket_key == control_key:
-            control_comments = source["comments"]
+            raise ValueError("Resolver context must not include the control ticket as a comment source")
+        if (
+            source.get("role") not in {"epic", "child", "external"}
+            or not isinstance(source.get("comments"), list)
+            or len(source["comments"]) > _actions.RESOLVE_COMMENT_LIMIT
+        ):
+            raise ValueError("Resolver context has an invalid or oversized comment source")
         sources.append({
             "ticket": ticket_key, "role": source["role"],
             "priority": source.get("priority", 99), "comments": source["comments"],
         })
-    if control_comments is None:
-        raise ValueError("Resolver context is missing control-ticket comments")
+    # The control ticket's comments are command and receipt traffic, not work
+    # feedback: they are never classified and arrive separately from the
+    # sources, for command, reset, and watermark verification only.
+    control_comments = context.get("control_comments")
+    if not isinstance(control_comments, list) or len(control_comments) > _actions.RESOLVE_COMMENT_LIMIT:
+        raise ValueError("Resolver context is missing the bounded control comment history")
     builtin_triage_verdicts = context.get("triage_verdicts", [])
     if not isinstance(builtin_triage_verdicts, list) or len(builtin_triage_verdicts) > 200:
         raise ValueError("Resolver context has invalid built-in triage verdicts")
