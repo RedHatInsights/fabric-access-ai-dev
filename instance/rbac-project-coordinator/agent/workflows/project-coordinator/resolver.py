@@ -6,8 +6,13 @@ import re
 from datetime import datetime, timezone
 
 WATERMARK_RE = re.compile(
-    r"^\[resolve-watermark: (?P<time>\d{4}-\d{2}-\d{2}T[^ ]+) · last-ids: (?P<ids>[0-9,]*)\]$"
+    # Brackets are optional and whitespace is tolerant: mcp-atlassian
+    # re-renders posted Jira wiki markup to markdown and strips the
+    # brackets from the watermark line (leaving a trailing space), so the
+    # raw (preflight) and rendered (mcp) forms must both parse.
+    r"^\[?resolve-watermark: (?P<time>\d{4}-\d{2}-\d{2}T[^ ]+) · last-ids:\s*(?P<ids>[0-9,]*)\]?\s*$"
 )
+RUN_LINE_RE = re.compile(r"^Resolver run: \S+ (?P<hash>[0-9a-f]{64})$")
 JIRA_KEY_RE = re.compile(r"\b[A-Z][A-Z0-9_]*-[1-9][0-9]*\b")
 QUESTION_RE = re.compile(r"\bQ-[1-9][0-9]*\b", re.IGNORECASE)
 RESOLVE_COMMAND_RE = re.compile(

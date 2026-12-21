@@ -489,6 +489,25 @@ def test_resolver_watermark_requires_a_reread_verified_bot_receipt(monkeypatch):
     assert not actions.verified_resolver_receipt(issue, "701", watermark, run)
     wrong_author = {**issue, "comments": [{**receipt, "author": {"accountId": "human"}}]}
     assert not actions.verified_resolver_receipt(wrong_author, "700", watermark, run)
+    # mcp-atlassian re-renders the posted wiki markup to markdown on read and
+    # strips the brackets from the watermark line; the receipt must still
+    # verify against the rendered body.
+    rendered = {
+        **issue,
+        "comments": [{
+            **receipt,
+            "body": "RESOLVER: Coordinator update - Comment resolution\nresolve-watermark: 2026-12-18T12:00:00Z · last-ids: \nResolver run: 456 " + "a" * 64,
+        }],
+    }
+    assert actions.verified_resolver_receipt(rendered, "700", watermark, run)
+    altered_hash = {
+        **issue,
+        "comments": [{
+            **receipt,
+            "body": "RESOLVER: Coordinator update - Comment resolution\nresolve-watermark: 2026-12-18T12:00:00Z · last-ids: \nResolver run: 456 " + "b" * 64,
+        }],
+    }
+    assert not actions.verified_resolver_receipt(altered_hash, "700", watermark, run)
 
 
 def test_resolver_comment_audit_preserves_classification_and_source_identity():

@@ -17,11 +17,32 @@ def verified_resolver_receipt(issue: dict, comment_id: str, watermark_marker: st
     comment = next((item for item in _actions.resolve_issue_comments(issue)
                     if str(item.get("id") or "") == comment_id), None)
     body = _actions.comment_body(comment) if comment else ""
-    return bool(
-        comment and _actions.is_bot_authored(comment)
-        and watermark_marker in body and run_marker in body
-        and body.lstrip().startswith("RESOLVER:")
-    )
+    if not comment or not _actions.is_bot_authored(comment):
+        return False
+    if not body.lstrip().startswith("RESOLVER:"):
+        return False
+    # mcp-atlassian re-renders the posted Jira wiki markup to markdown on
+    # read (for example it strips the brackets around the watermark line),
+    # so exact substring comparison against the posted text can fail.
+    # Verify the receipt by parsing the rendering-stable marker lines and
+    # comparing the values the publisher wrote.
+    expected_run = _actions.RUN_LINE_RE.fullmatch(run_marker.strip())
+    expected_watermark = _actions.RESOLVE_WATERMARK_RE.fullmatch(watermark_marker.strip())
+    if not expected_run or not expected_watermark:
+        return False
+    expected_ids = {part for part in expected_watermark.group("ids").split(",") if part}
+    found_run = found_watermark = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        run_match = _actions.RUN_LINE_RE.fullmatch(stripped)
+        if run_match and run_match.group("hash") == expected_run.group("hash"):
+            found_run = True
+        watermark_match = _actions.RESOLVE_WATERMARK_RE.fullmatch(stripped)
+        if watermark_match and watermark_match.group("time") == expected_watermark.group("time") and (
+            {part for part in watermark_match.group("ids").split(",") if part} == expected_ids
+        ):
+            found_watermark = True
+    return bool(found_run and found_watermark)
 
 
 
