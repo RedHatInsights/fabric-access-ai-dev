@@ -105,6 +105,7 @@ from resolver import (  # noqa: E402
     RESOLVE_COMMAND_RE,
     ACCEPT_COMMAND_RE,
     REJECT_COMMAND_RE,
+    RUN_LINE_RE,
     WATERMARK_RE as RESOLVE_WATERMARK_RE,
     collect_manifest_comments,
     comment_author_identity as resolver_comment_author_identity,
@@ -372,13 +373,18 @@ def verified_human_control_comment(
     comments = resolve_issue_comments(issue)
     comment = next((item for item in comments if str(item.get("id") or "") == request_id), None)
     author = comment.get("author") if isinstance(comment, dict) else None
+    # mcp-atlassian serializes comment authors without an account type, so a
+    # missing live type falls back to the Rehor-supplied type, which was read
+    # from raw Jira. The author-id match and the not-own-comment and
+    # coordination-feedback checks below still run against the live comment.
     actual_type = str(
         (author.get("accountType") or author.get("account_type") or "")
         if isinstance(author, dict) else ""
     ).strip().casefold()
     if (
         not comment or jira_author_id(comment) != author_id
-        or actual_type not in {"atlassian", "customer"} or actual_type != supplied_type
+        or (actual_type and actual_type not in {"atlassian", "customer"})
+        or (actual_type and actual_type != supplied_type)
         or is_own_comment(comment) or not is_coordination_feedback(comment)
     ):
         raise ValueError("Coordinator command must match a recent human-authored Jira comment")

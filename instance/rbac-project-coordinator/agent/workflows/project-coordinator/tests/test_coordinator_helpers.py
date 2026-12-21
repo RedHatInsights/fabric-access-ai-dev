@@ -2855,6 +2855,15 @@ def test_verified_resolver_command_rejects_bot_or_untyped_jira_authors(monkeypat
     with pytest.raises(ValueError, match="human Jira account"):
         actions.verified_human_control_comment("RHCLOUD-101", "600", "human-1", "")
 
+    # mcp-atlassian serializes live comment authors without an account type
+    # (account_id/display_name only); a missing live type defers to the
+    # Rehor-supplied type verified from raw Jira, while the author-id and
+    # own-comment checks still run against the live comment.
+    comment["author"] = {"account_id": "human-1", "display_name": "Human"}
+    assert actions.verified_human_control_comment(
+        "RHCLOUD-101", "600", "human-1", "atlassian",
+    )[1] is comment
+
 
 def test_resolver_issue_comment_reads_default_to_latest_fifty(monkeypatch):
     calls = []
