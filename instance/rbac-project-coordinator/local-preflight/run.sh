@@ -20,10 +20,12 @@ fi
 # Compatibility patches target the committed legacy Rehor sources. If the
 # default checkout has local preflight edits, prefer a clean local checkout
 # that already contains the current implementation. An explicit override is
-# always respected.
+# always respected. Keep the marker aligned with a distinctive line of the
+# current implementation: a checkout whose code drifted from the current
+# revision must fail discovery instead of silently staging older sources.
 state_rel=packages/preflights/src/preflights/fabric-project-state/index.ts
 planner_rel=packages/preflights/src/preflights/fabric-project-state/planner.ts
-current_marker='const automaticOnly = params.placement_required && newComments.length === 0;'
+current_marker='const automaticOnly = params.placement_required && actionableComments.length === 0;'
 if [ -z "$rehor_checkout_override" ] &&
     ! grep -Fq "$current_marker" "$rehor_checkout/$state_rel" &&
     ! git -C "$rehor_checkout" diff --quiet HEAD -- "$state_rel" "$planner_rel"; then
