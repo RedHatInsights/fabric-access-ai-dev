@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -1001,6 +1002,28 @@ def update_planned_ticket(control: dict, ticket_key: str, ticket: dict, source: 
     return True
 
 
+@lru_cache(maxsize=1)
+def epic_link_field_id() -> str | None:
+    """Discover the Epic Link custom field id through the Jira MCP."""
+    try:
+        result = jira_call("search_fields", {"keyword": "Epic Link", "limit": 10})
+    except Exception:
+        return None
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return None
+    for row in result if isinstance(result, list) else []:
+        if (
+            isinstance(row, dict)
+            and str(row.get("name") or "").strip() == "Epic Link"
+            and str(row.get("id") or "").startswith("customfield_")
+        ):
+            return str(row["id"])
+    return None
+
+
 def remove_ticket_from_epic(ticket_key: str, expected_parent: str) -> bool:
     """Remove an approved out-of-scope issue from the Epic without deleting it."""
     issue = get_issue(ticket_key)
@@ -1009,8 +1032,17 @@ def remove_ticket_from_epic(ticket_key: str, expected_parent: str) -> bool:
     parent = get_issue(expected_parent)
     parent_type = value(parent, "issuetype") or value(parent, "issue_type") or {}
     parent_name = str(parent_type.get("name") or "").casefold() if isinstance(parent_type, dict) else str(parent_type).casefold()
-    field = "epicKey" if parent_name == "epic" else "parent"
-    call_write("jira_update_issue", {"issue_key": ticket_key, "fields": json.dumps({field: None})})
+    if parent_name == "epic":
+        # mcp-atlassian drops a null parent and a null epicKey alias, but it
+        # passes None through for a direct custom-field id, so unlink through
+        # the discovered Epic Link field.
+        field_id = epic_link_field_id()
+        if not field_id:
+            raise RuntimeError(f"Could not discover the Epic Link field to unlink {ticket_key}")
+        payload = {field_id: None}
+    else:
+        payload = {"parent": None}
+    call_write("jira_update_issue", {"issue_key": ticket_key, "fields": json.dumps(payload)})
     if parent_key(get_issue(ticket_key)) == expected_parent:
         raise RuntimeError(f"Ticket {ticket_key} is still linked to Epic {expected_parent}")
     return True

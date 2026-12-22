@@ -3267,3 +3267,50 @@ def test_unparking_restores_the_approved_execution_labels(monkeypatch):
     restored = actions._unparked_ticket_labels(issue_data, "RHCLOUD-102", plan, TEAM_FIELD)
 
     assert restored == ["dev-bot-agent-ready", "phase:01", "repo:rbac-config"]
+
+
+def test_remove_ticket_from_epic_clears_the_discovered_epic_link_field(monkeypatch):
+    # mcp-atlassian drops a null parent and a null epicKey alias but passes
+    # None through for a direct custom-field id, so the unlink must go
+    # through the discovered Epic Link field.
+    child = {"key": "RHCLOUD-43", "fields": {"parent": {"key": "RHCLOUD-42"}}}
+    epic = {"key": "RHCLOUD-42", "fields": {"issuetype": {"name": "Epic"}}}
+    unlinked = {"key": "RHCLOUD-43", "fields": {"parent": None}}
+    state = {"unlinked": False}
+
+    def fake_get_issue(key):
+        if key == "RHCLOUD-42":
+            return epic
+        return unlinked if state["unlinked"] else child
+
+    monkeypatch.setattr(actions, "get_issue", fake_get_issue)
+
+    def fake_write(_name, args):
+        writes.append(args)
+        state["unlinked"] = True
+
+    writes = []
+    monkeypatch.setattr(actions, "call_write", fake_write)
+    monkeypatch.setattr(actions, "epic_link_field_id", lambda: "customfield_10014")
+
+    assert actions.remove_ticket_from_epic("RHCLOUD-43", "RHCLOUD-42") is True
+    assert writes[0]["fields"] == json.dumps({"customfield_10014": None})
+
+    # Without a discovered field the unlink fails loudly instead of no-oping.
+    state["unlinked"] = False
+    monkeypatch.setattr(actions, "epic_link_field_id", lambda: None)
+    with pytest.raises(RuntimeError, match="Could not discover the Epic Link field"):
+        actions.remove_ticket_from_epic("RHCLOUD-43", "RHCLOUD-42")
+
+
+def test_epic_link_field_id_discovers_the_epic_link_custom_field(monkeypatch):
+    rows = json.dumps([
+        {"id": "customfield_10011", "name": "Epic Name"},
+        {"id": "customfield_10014", "name": "Epic Link"},
+    ])
+    monkeypatch.setattr(actions, "jira_call", lambda _name, _args: rows)
+    actions.epic_link_field_id.cache_clear()
+    try:
+        assert actions.epic_link_field_id() == "customfield_10014"
+    finally:
+        actions.epic_link_field_id.cache_clear()
