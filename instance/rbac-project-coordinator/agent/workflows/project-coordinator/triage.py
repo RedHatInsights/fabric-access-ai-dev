@@ -19,7 +19,7 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
         control, comment_id, _actions.TRIAGE_SELECTOR_RE, requirement="an explicit /coord triage request",
     )
     selection = _actions.TRIAGE_SELECTOR_RE.fullmatch(_actions.coordinator_request_line(_actions.comment_body(command)))
-    selector, requested_agent = selection.groups()
+    verb, selector, requested_agent = selection.groups()
     parent = _actions.parent_key(control)
     siblings = _actions.search_all(f'parent = "{parent}" ORDER BY key ASC')
     children = _actions.implementation_children(siblings, control, config[1], config[0])
@@ -31,13 +31,29 @@ def triage_tickets(request: dict, config: tuple[str, str, str]) -> dict:
         outside = sorted(set(selected) - by_key.keys())
         if outside:
             raise ValueError(f"Triage selection is outside the control ticket's scope: {', '.join(outside)}")
+    pre_skipped: list[dict] = []
+    if verb.casefold() != "retriage":
+        # /coord triage skips tickets a configured triage route already
+        # processed; /coord retriage forces a rerun regardless.
+        triage_labels = _actions.configured_triage_labels()
+        remaining = []
+        for key in selected:
+            if triage_labels & set(_actions.labels(by_key[key])):
+                pre_skipped.append({"key": key, "reason": "Already triaged; /coord retriage forces a rerun"})
+            else:
+                remaining.append(key)
+        selected = remaining
     catalog = _actions.bot_registry()
     options = _actions.step_options(catalog)
     settings, _ = _actions.effective_step_settings(control, options)
     (selected_agent,) = options["triage"][settings["triage"]]
     agent = (requested_agent or selected_agent).lower()
     result = _actions.run_ticket_triage(control, config, catalog, children, selected, agent, comment_id)
-    return {**result, "request_comment_id": comment_id}
+    return {
+        **result,
+        "request_comment_id": comment_id,
+        "skipped": [*pre_skipped, *result.get("skipped", [])],
+    }
 
 
 

@@ -3314,3 +3314,52 @@ def test_epic_link_field_id_discovers_the_epic_link_custom_field(monkeypatch):
         assert actions.epic_link_field_id() == "customfield_10014"
     finally:
         actions.epic_link_field_id.cache_clear()
+
+
+def test_unwrap_issue_reference_links_only_unwraps_same_site_links():
+    issue = {"key": "RHCLOUD-101", "browse_url": "https://redhat.atlassian.net/browse/RHCLOUD-101"}
+    text = (
+        "Depends on [RHCLOUD-102](https://redhat.atlassian.net/browse/RHCLOUD-102) "
+        "and [RHCLOUD-103](https://evil.example/browse/RHCLOUD-103)."
+    )
+    unwrapped = coordinator.unwrap_issue_reference_links(text, issue)
+    assert "Depends on RHCLOUD-102" in unwrapped
+    # Links to any other site or path are preserved verbatim.
+    assert "[RHCLOUD-103](https://evil.example/browse/RHCLOUD-103)" in unwrapped
+    # A mismatched browse_url disables the unwrapping entirely.
+    assert coordinator.unwrap_issue_reference_links(text, {"key": "RHCLOUD-999"}) == text
+
+
+def test_triage_all_skips_already_triaged_tickets_and_retriage_forces(jira_store, monkeypatch):
+    store, _writes = jira_store
+    control = store["RHCLOUD-101"]
+    control["fields"]["labels"].append("repo:insights-rbac")
+    triaged = store["RHCLOUD-102"]
+    triaged["fields"]["labels"] = ["repo:insights-rbac", "triaged"]
+    fresh = store["RHCLOUD-103"] if "RHCLOUD-103" in store else None
+    if fresh is None:
+        fresh = issue("RHCLOUD-103", labels=["repo:insights-rbac"])
+        store[fresh["key"]] = fresh
+    monkeypatch.setattr(actions, "load_project_repos", lambda: {"insights-rbac": {}})
+    monkeypatch.setattr(actions, "current_planner_plan", lambda *_args: {"current": False})
+    dispatched = []
+    monkeypatch.setattr(actions, "dispatch_jira_comment", lambda key, *_args, **_kwargs: dispatched.append(key) or True)
+
+    control["fields"]["comment"]["comments"].append({
+        "id": "600", "author": {"account_id": "reviewer"},
+        "body": "/coord triage all using fullsend-triage",
+    })
+    result = actions.triage_tickets({"control_key": control["key"], "request_comment_id": "600"}, CONFIG)
+    assert [item["key"] for item in result["queued"]] == [fresh["key"]]
+    assert [item["key"] for item in result["skipped"]] == [triaged["key"]]
+    assert "retriage" in result["skipped"][0]["reason"]
+
+    # /coord retriage forces the already-triaged ticket through again.
+    control["fields"]["comment"]["comments"].append({
+        "id": "601", "author": {"account_id": "reviewer"},
+        "body": "/coord retriage all using fullsend-triage",
+    })
+    dispatched.clear()
+    result = actions.triage_tickets({"control_key": control["key"], "request_comment_id": "601"}, CONFIG)
+    assert sorted(item["key"] for item in result["queued"]) == sorted([fresh["key"], triaged["key"]])
+    assert result["skipped"] == []
