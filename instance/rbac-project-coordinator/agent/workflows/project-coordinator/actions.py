@@ -36,6 +36,8 @@ from coordinator_helpers import (  # noqa: E402
     HUMAN_READY_LABEL,
     JQL_VALUE_RE,
     JIRA_REFERENCE_RE,
+    configured_triage_labels,
+    unwrap_issue_reference_links,
     OWN_COMMENT_PREFIX,
     NEEDS_INFO_LABEL,
     PHASE_RE,
@@ -202,7 +204,7 @@ CREATE_SELECTOR_RE = re.compile(
     re.IGNORECASE,
 )
 TRIAGE_SELECTOR_RE = re.compile(
-    r"/coord[ \t]+triage[ \t]+(all|[A-Z][A-Z0-9]+-\d+(?:[ \t]*,[ \t]*[A-Z][A-Z0-9]+-\d+)*)"
+    r"/coord[ \t]+(triage|retriage)[ \t]+(all|[A-Z][A-Z0-9]+-\d+(?:[ \t]*,[ \t]*[A-Z][A-Z0-9]+-\d+)*)"
     r"(?:[ \t]+using[ \t]+([a-z0-9][a-z0-9-]*))?",
     re.IGNORECASE,
 )
@@ -945,12 +947,7 @@ def matches_planned_description(issue: dict, planned: str) -> bool:
         return True
     # Jira can turn a bare issue key in approved text into a Markdown link
     # when reading the issue back. Only unwrap links to the same Jira site's issue.
-    browse_url = str(issue.get("browse_url") or "")
-    base, _, key = browse_url.rpartition("/browse/")
-    if key == key_of(issue) and base.startswith(("http://", "https://")):
-        for reference in set(JIRA_REFERENCE_RE.findall(planned)):
-            actual = actual.replace(f"[{reference}]({base}/browse/{reference})", reference)
-    return actual == planned
+    return unwrap_issue_reference_links(actual, issue) == planned
 
 
 def update_planned_ticket(control: dict, ticket_key: str, ticket: dict, source: dict,

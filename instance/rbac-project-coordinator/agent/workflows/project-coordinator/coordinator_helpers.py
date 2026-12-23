@@ -175,6 +175,25 @@ PHASE_RE = re.compile(r"^phase:(\d{2})$")
 JQL_VALUE_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
 COMPLETE_STATUSES = frozenset({"done", "closed", "resolved", "release pending"})
 JIRA_REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9_/-])([A-Z][A-Z0-9_]+-\d+(?:-\d+)*)(?![A-Za-z0-9_/-])")
+
+
+def unwrap_issue_reference_links(text: str, issue: dict) -> str:
+    """Undo Jira's automatic issue-key links in a live ticket description.
+
+    Jira turns a bare issue key written into approved text into a Markdown
+    link when the ticket is read back, so an applied refinement round-trips
+    into a different text form. Only links to the same Jira site's issues
+    are unwrapped, mirroring matches_planned_description.
+    """
+    browse_url = str(issue.get("browse_url") or "")
+    base, _, key = browse_url.rpartition("/browse/")
+    if key != key_of(issue) or not base.startswith(("http://", "https://")):
+        return text
+    for reference in set(JIRA_REFERENCE_RE.findall(text)):
+        text = text.replace(f"[{reference}]({base}/browse/{reference})", reference)
+    return text
+
+
 REVIEW_STATUSES = frozenset({"code review", "in review", "review"})
 START_STATUSES = frozenset({"new", "backlog", "refinement", "to do"})
 UNASSIGNED_MARKERS = frozenset({"", "unassigned", "unassigned user"})
@@ -1165,7 +1184,23 @@ def current_planner_plan(
                         (approved_summary, refinement_search_text(approved_description)),
                     })
                 live_text = (live.get("summary"), live.get("description"))
-                if live_text not in allowed_text or any(source.get(field) != live.get(field) for field in stable_fields):
+                text_valid = live_text in allowed_text
+                if not text_valid:
+                    # Jira renders bare issue keys in approved text as links
+                    # on write-back, so an applied refinement can round-trip
+                    # into a different text form. Tolerate exactly the links
+                    # matches_planned_description unwraps when applying.
+                    live_issue = original_by_key[key]
+                    raw_description = strip_coordinator_updates(
+                        str(value(live_issue, "description") or "").strip()
+                    )
+                    unwrapped = unwrap_issue_reference_links(raw_description, live_issue)
+                    text_valid = any(
+                        summary == live.get("summary")
+                        and unwrapped == strip_coordinator_updates(description)
+                        for summary, description in allowed_text
+                    )
+                if not text_valid or any(source.get(field) != live.get(field) for field in stable_fields):
                     valid = False
                 if placement_required and key not in excluded:
                     issue = original_by_key[key]
