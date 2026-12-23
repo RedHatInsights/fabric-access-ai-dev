@@ -36,6 +36,14 @@
     "status": { "enum": ["mapping", "prepared", "published"] },
     "publication_input": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "plan_version": { "type": "integer", "minimum": 1 },
+    "minor_revision": { "type": "integer", "minimum": 0 },
+    "change_log": { "type": "array", "maxItems": 50, "items": { "type": "object" } },
+    "resolver_plan_action_refs": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/resolverActionRef" },
+      "uniqueItems": true
+    },
+    "resolver_plan_source_version": { "type": "integer", "minimum": 1 },
     "input_snapshot_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "ticket_snapshot": {
       "type": "object",
@@ -125,6 +133,41 @@
             "additionalProperties": { "$ref": "#/$defs/text" }
           }
         },
+        "agent_routes": {
+          "type": "object",
+          "additionalProperties": { "type": "object" }
+        },
+        "external_dependencies": {
+          "type": "object",
+          "propertyNames": { "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" },
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["key", "status", "in_epic"],
+              "properties": {
+                "key": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*-[1-9][0-9]*$" },
+                "status": { "$ref": "#/$defs/text" },
+                "in_epic": { "type": "boolean" }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "manual_parking": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["ticket_id", "text", "author", "source_comment_id"],
+            "properties": {
+              "ticket_id": { "type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" },
+              "text": { "$ref": "#/$defs/text" },
+              "author": { "$ref": "#/$defs/text" },
+              "source_comment_id": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+            },
+            "additionalProperties": false
+          }
+        },
         "parent": {
           "type": "object",
           "required": ["key"],
@@ -192,9 +235,52 @@
               }
             }
           }
+        },
+        "incremental_plan_guard": { "$ref": "#/$defs/incrementalPlanGuard" }
         }
-      }
+      },
+    "resolverActionRef": {
+      "type": "object",
+      "required": ["run_hash", "action_id"],
+      "properties": {
+        "run_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "action_id": { "type": "string", "pattern": "^R-[1-9][0-9]*$" }
+      },
+      "additionalProperties": false
     },
+    "incrementalPlanGuard": {
+      "type": "object",
+      "required": [
+        "mode", "plan_version", "action_ids", "action_refs", "actions",
+        "affected_ticket_ids", "allowed_ticket_ids", "baseline_ticket_ids",
+        "baseline_ticket_hashes", "baseline_ticket_hashes_without_phase",
+        "baseline_criteria", "allowed_criterion_ids", "max_new_tickets", "fallback_reason"
+      ],
+      "properties": {
+        "mode": { "enum": ["incremental", "full"] },
+        "fallback_reason": { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] },
+        "plan_version": { "type": "integer", "minimum": 1 },
+        "action_ids": { "type": "array", "items": { "type": "string" } },
+        "action_refs": { "type": "array", "items": { "$ref": "#/$defs/resolverActionRef" } },
+        "actions": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+        "affected_ticket_ids": { "type": "array", "items": { "$ref": "#/$defs/planId" }, "uniqueItems": true },
+        "allowed_ticket_ids": { "type": "array", "items": { "$ref": "#/$defs/planId" }, "uniqueItems": true },
+        "baseline_ticket_ids": { "type": "array", "items": { "$ref": "#/$defs/planId" }, "uniqueItems": true },
+        "baseline_ticket_hashes": {
+          "type": "object", "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        },
+        "baseline_ticket_hashes_without_phase": {
+          "type": "object", "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        },
+        "baseline_criteria": {
+          "type": "object", "additionalProperties": { "$ref": "#/$defs/criterion" }
+        },
+        "allowed_criterion_ids": { "type": "array", "items": { "type": "string", "pattern": "^AC-[1-9][0-9]*$" }, "uniqueItems": true },
+        "max_new_tickets": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "planId": { "type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" },
     "repositoryTicket": {
       "type": "object",
       "required": ["ticket_id", "repository", "reason"],
@@ -229,7 +315,7 @@
         "id": { "type": "string", "pattern": "^AC-[1-9][0-9]*$" },
         "text": { "$ref": "#/$defs/text" },
         "origin": { "enum": ["explicit", "inferred"] },
-        "status": { "enum": ["covered", "partially_covered", "gap", "dropped"] },
+        "status": { "enum": ["covered", "partially_covered", "gap", "deferred", "dropped"] },
         "dropped_by_human": { "type": "boolean" }
       },
       "additionalProperties": true
@@ -270,11 +356,6 @@
             "agent": { "$ref": "#/$defs/text" },
             "reason": { "$ref": "#/$defs/text" }
           },
-          "if": { "properties": { "lane": { "const": "agent" } } },
-          "then": {
-            "required": ["repository"],
-            "properties": { "repository": { "$ref": "#/$defs/text" } }
-          },
           "additionalProperties": true
         }
       },
@@ -301,8 +382,12 @@
       "properties": {
         "id": { "type": "string", "pattern": "^D[1-9][0-9]*$" },
         "ticket_id": { "type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" },
-        "operation": { "enum": ["create", "refine", "split", "remove_from_epic", "link", "route"] },
-        "summary": { "$ref": "#/$defs/text" }
+        "operation": { "enum": ["create", "refine", "split", "remove_from_epic", "link", "route", "close"] },
+        "summary": { "$ref": "#/$defs/text" },
+        "close_reason": { "enum": ["already_done", "duplicate", "obsolete"] },
+        "resolution": { "enum": ["Done", "Duplicate"] },
+        "duplicate_of": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*-[1-9][0-9]*$" },
+        "citations": { "type": "array", "minItems": 1, "items": { "type": "object" } }
       },
       "additionalProperties": true
     },
@@ -310,11 +395,58 @@
       "type": "object",
       "required": ["question"],
       "properties": {
+        "scope": { "enum": ["tickets", "epic"] },
         "criterion_id": { "type": "string", "pattern": "^AC-[1-9][0-9]*$" },
         "question": { "$ref": "#/$defs/text" },
         "ticket_ids": { "type": "array", "items": { "type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" } }
       },
+      "allOf": [
+        {
+          "if": { "properties": { "scope": { "const": "tickets" } }, "required": ["scope"] },
+          "then": {
+            "required": ["ticket_ids"],
+            "properties": { "ticket_ids": { "minItems": 1 } }
+          }
+        }
+      ],
       "additionalProperties": true
+    },
+    "parkingReason": {
+      "oneOf": [
+        {
+          "type": "object", "required": ["type", "question_ids"],
+          "properties": { "type": { "const": "question" }, "question_ids": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^Q-[1-9][0-9]*$" } } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object", "required": ["type", "repository", "team"],
+          "properties": { "type": { "const": "no_implementation_agent" }, "repository": { "type": "string" }, "team": { "type": "string" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object", "required": ["type", "blocker_key", "status", "in_epic"],
+          "properties": { "type": { "const": "external_dependency" }, "blocker_key": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*-[1-9][0-9]*$" }, "status": { "$ref": "#/$defs/text" }, "in_epic": { "type": "boolean" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object", "required": ["type", "ticket_ids"],
+          "properties": { "type": { "const": "dependent_of" }, "ticket_ids": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" } } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object", "required": ["type", "text", "author", "source_comment_id"],
+          "properties": { "type": { "const": "manual" }, "text": { "$ref": "#/$defs/text" }, "author": { "$ref": "#/$defs/text" }, "source_comment_id": { "type": "string", "pattern": "^[1-9][0-9]*$" } },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "parkingEntry": {
+      "type": "object", "required": ["ticket_id", "reasons"],
+      "properties": {
+        "ticket_id": { "type": "string", "pattern": "^(?:[A-Z][A-Z0-9_]*-[1-9][0-9]*|P-[1-9][0-9]*)$" },
+        "reasons": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/parkingReason" } }
+      },
+      "additionalProperties": false
     },
     "plan": {
       "type": "object",
@@ -329,6 +461,7 @@
         "criteria": { "type": "array", "items": { "$ref": "#/$defs/criterion" } },
         "tickets": { "type": "array", "items": { "$ref": "#/$defs/ticket" } },
         "questions": { "type": "array", "items": { "$ref": "#/$defs/question" } },
+        "parking": { "type": "array", "items": { "$ref": "#/$defs/parkingEntry" } },
         "assumptions": { "type": "array", "items": { "$ref": "#/$defs/text" } },
         "diff": { "type": "array", "items": { "$ref": "#/$defs/diff" } }
       },

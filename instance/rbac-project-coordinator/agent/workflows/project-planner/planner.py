@@ -35,6 +35,7 @@ from coordinator_helpers import (  # noqa: E402
     is_complete,
     is_planning_ticket,
     is_plan_repo_label,
+    jira_author_id,
     key_of,
     labels,
     load_project_repos,
@@ -56,11 +57,13 @@ from coordinator_helpers import (  # noqa: E402
     value,
 )
 from coordinator_agent_routes import DEFAULT_AGENTS, alternative_agents  # noqa: E402
-from plan_contract import excluded_from_execution, load_plan, render_approval_sections, validate_plan  # noqa: E402
+from plan_contract import (  # noqa: E402
+    excluded_from_execution, load_plan, parked_ticket_ids, render_approval_sections, validate_plan,
+)
 from planner_memory_tools import InactiveCoordinatorTask, require_active_task  # noqa: E402
 from planner_task_document_state import ensure_task_record, read_state, store_state  # noqa: E402
 import placement  # noqa: E402
-from repository_review import render_review, render_team_suggestions, unresolved_tickets, validate_review  # noqa: E402
+from repository_review import render_review, render_team_suggestions, validate_review  # noqa: E402
 
 REVIEW_AGENT = Path(__file__).resolve().parents[4] / "rbac-config-review" / "agent"
 PARENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
@@ -249,7 +252,13 @@ def recover_prepared_publication(
     receipt_id = str(matches[0].get("id") or "")
     # The plan was already posted. Finalize exactly what was validated and prepared,
     # rather than requiring the live Jira inputs to match that earlier publication.
-    saved = store_state(control_key, {**state, "status": "published", "published_comment_id": receipt_id})
+    published = finalize_published_document(state, receipt_id)
+    saved = store_state(control_key, published)
+    mark_resolver_planner_actions_published(
+        control_key, state["parent_key"], control_key,
+        int(state.get("resolver_plan_source_version") or 0),
+        state.get("resolver_plan_action_refs") or [], receipt_id,
+    )
     return {"status": "published", "control_key": control_key, "comment_id": receipt_id,
             "recovered": True, "task_document_revision": saved["revision"]}
 
@@ -271,6 +280,248 @@ def carry_resolutions(plan: dict, inputs: dict, prior_questions: list[dict]) -> 
         prior_questions.append(questions[question_id])
         carried.append({"resolution": resolution, "answer": answer})
     return carried
+
+
+def accepted_resolver_answers(control_key: str, plan_version: int, question_ids: set[str]) -> dict[str, dict]:
+    """Load accepted, cited Resolver answers for the exact published plan version."""
+    try:
+        import resolver_state
+    except ImportError:
+        return {}
+    try:
+        state = resolver_state.read(control_key)
+    except Exception:
+        # Resolver state is optional. If it cannot be verified, do not turn a
+        # comment into planner evidence; the question remains open for review.
+        return {}
+    accepted = {}
+    runs = state.get("runs") if isinstance(state, dict) else None
+    for run in sorted(
+        (item for item in (runs or {}).values() if isinstance(item, dict)),
+        key=lambda item: str(item.get("created_at") or ""),
+    ):
+        if run.get("status") != "published" or run.get("plan_version") != plan_version:
+            continue
+        actions = run.get("actions") if isinstance(run.get("actions"), dict) else {}
+        for action in actions.values():
+            if not isinstance(action, dict) or action.get("type") != "answer" or action.get("status") != "accepted":
+                continue
+            record = action.get("answer_record")
+            if not isinstance(record, dict):
+                continue
+            question_id = str(record.get("question_id") or "")
+            comment_id = str(record.get("comment_id") or "")
+            answer = str(record.get("answer") or "").strip()
+            if (
+                question_id not in question_ids or not re.fullmatch(r"Q-[1-9][0-9]*", question_id)
+                or not re.fullmatch(r"[1-9][0-9]*", comment_id) or not answer
+                or record.get("source") not in {"bot", "human_comment"}
+            ):
+                continue
+            accepted[question_id] = {
+                "question_id": question_id,
+                "answer": answer,
+                "comment_id": comment_id,
+                "source": record["source"],
+                "source_ticket": record.get("ticket"),
+                "accepted_by": action.get("accepted_by") or action.get("decision_author"),
+            }
+    return accepted
+
+
+def accepted_resolver_planner_actions(control_key: str, plan_version: int) -> list[dict]:
+    """Read human-accepted Planner-track actions for the exact current plan."""
+    import resolver_state
+    data = resolver_state.read(control_key)
+    actions = []
+    for run_hash, run in sorted(
+        (data.get("runs") or {}).items(),
+        key=lambda item: str((item[1] or {}).get("created_at") or ""),
+    ):
+        if not isinstance(run, dict) or run.get("status") != "published" or run.get("plan_version") != plan_version:
+            continue
+        for action_id, action in (run.get("actions") or {}).items():
+            if (
+                not isinstance(action, dict) or action.get("status") != "accepted"
+                or action.get("application_track") != "planner"
+                or action.get("application_status") == "plan_published"
+            ):
+                continue
+            actions.append({**action, "id": action_id, "run_hash": run_hash})
+    return actions
+
+
+def mark_resolver_planner_actions_published(
+    control_key: str, parent_key_value: str, title: str,
+    plan_version: int, action_refs: list[dict], comment_id: str,
+) -> None:
+    """Consume the exact accepted Planner actions included in a published revision."""
+    if not action_refs:
+        return
+    import resolver_state
+
+    data = resolver_state.read(control_key)
+    runs = dict(data.get("runs") or {})
+    wanted = {
+        (str(ref.get("run_hash") or ""), str(ref.get("action_id") or ""))
+        for ref in action_refs if isinstance(ref, dict)
+    }
+    present: set[tuple[str, str]] = set()
+    changed = False
+    for run_hash, run in list(runs.items()):
+        if not isinstance(run, dict) or run.get("plan_version") != plan_version:
+            continue
+        actions = dict(run.get("actions") or {})
+        for expected_run_hash, action_id in wanted:
+            if expected_run_hash != run_hash:
+                continue
+            action = actions.get(action_id)
+            if not isinstance(action, dict):
+                continue
+            present.add((run_hash, action_id))
+            if action.get("status") != "accepted" or action.get("application_track") != "planner":
+                raise RuntimeError("Resolver action is no longer an accepted Planner action")
+            if action.get("application_status") == "plan_published":
+                if action.get("plan_comment_id") != comment_id:
+                    raise RuntimeError("Resolver action was already consumed by a different Planner publication")
+                continue
+            actions[action_id] = {
+                **action,
+                "application_status": "plan_published",
+                "plan_comment_id": comment_id,
+            }
+            changed = True
+        runs[run_hash] = {**run, "actions": actions}
+    if not wanted <= present:
+        raise RuntimeError("Published Planner revision references missing Resolver actions")
+    if changed:
+        resolver_state.write(
+            control_key,
+            parent_key_value,
+            title,
+            {"control_key": control_key, "runs": runs},
+        )
+
+
+def strip_incremental_guard(manifest: dict) -> dict:
+    """Remove draft-only bounds after publication so later direct changes can proceed."""
+    cleaned = dict(manifest)
+    cleaned.pop("incremental_plan_guard", None)
+    return cleaned
+
+
+def finalize_published_document(document: dict, comment_id: str) -> dict:
+    """Drop one-draft-only bounds from durable state once the plan is published."""
+    published = {**document, "status": "published", "published_comment_id": comment_id}
+    published["validation_manifest"] = strip_incremental_guard(document["validation_manifest"])
+    review = document.get("repository_review")
+    if isinstance(review, dict):
+        published["repository_review"] = {
+            **review,
+            "validation_manifest": strip_incremental_guard(review["validation_manifest"]),
+        }
+    return published
+
+
+def incremental_plan_guard(
+    saved_state: dict | None, current_snapshot_hash: str, resolver_actions: list[dict],
+    *, force_full: bool = False,
+) -> dict | None:
+    """Prepare deterministic ticket and criterion bounds for an accepted incremental revision."""
+    if not resolver_actions or not isinstance(saved_state, dict) or saved_state.get("status") != "published":
+        return None
+    plan = saved_state.get("plan") if isinstance(saved_state.get("plan"), dict) else {}
+    tickets = [item for item in plan.get("tickets", []) if isinstance(item, dict) and item.get("id")]
+    by_id = {str(item["id"]): item for item in tickets}
+    accepted_questions = {str(item.get("question")) for item in resolver_actions if item.get("question")}
+    open_epic_questions = [
+        item for item in plan.get("questions", [])
+        if isinstance(item, dict) and item.get("scope", "epic") == "epic"
+        and str(item.get("id") or "") not in accepted_questions
+    ]
+    active = set(by_id)
+    active -= parked_ticket_ids(plan)
+    active = {key for key in active if not excluded_from_execution(by_id[key])}
+    neighbors = {key: set() for key in by_id}
+    for key, item in by_id.items():
+        for dependency in item.get("dependencies", []) if isinstance(item.get("dependencies"), list) else []:
+            if isinstance(dependency, str):
+                neighbors.setdefault(key, set()).add(dependency)
+                neighbors.setdefault(dependency, set()).add(key)
+    affected: set[str] = set()
+    create_actions = 0
+    for action in resolver_actions:
+        if action.get("type") == "create":
+            create_actions += 1
+        for field in ("ticket", "blocker", "duplicate_of"):
+            value = action.get(field)
+            if isinstance(value, str) and value in by_id:
+                affected.add(value)
+        for citation in action.get("citations", []) if isinstance(action.get("citations"), list) else []:
+            if isinstance(citation, dict) and citation.get("type") == "jira":
+                key = str(citation.get("key") or "")
+                if key in by_id:
+                    affected.add(key)
+    allowed = affected | {
+        other for key in affected for other in neighbors.get(key, set()) if other in active
+    }
+    old_hashes = {
+        str(item["id"]): hashlib.sha256(json.dumps(item, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        for item in tickets
+    }
+    hashes_without_phase = {
+        str(item["id"]): hashlib.sha256(json.dumps(
+            {key: value for key, value in item.items() if key != "phase"},
+            sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        for item in tickets
+    }
+    criteria = {
+        str(item.get("id")): item
+        for item in plan.get("criteria", []) if isinstance(item, dict) and item.get("id")
+    }
+    allowed_criteria = {
+        str(criterion_id) for key in allowed if key in by_id
+        for criterion_id in by_id[key].get("criterion_ids", [])
+    }
+    for action in resolver_actions:
+        for criterion_id in action.get("criterion_ids", []) if isinstance(action.get("criterion_ids"), list) else []:
+            if isinstance(criterion_id, str):
+                allowed_criteria.add(criterion_id)
+        if action.get("criterion_id"):
+            allowed_criteria.add(str(action["criterion_id"]))
+    reasons = []
+    if force_full:
+        reasons.append("A human requested /coord plan, which starts a full planning run.")
+    if saved_state.get("input_snapshot_hash") != current_snapshot_hash:
+        reasons.append("The approved plan is not current against Jira.")
+    if open_epic_questions:
+        reasons.append("An unanswered Epic-scoped question requires a full Planner run.")
+    if not affected and not create_actions:
+        reasons.append("Accepted actions do not identify a bounded ticket set.")
+    if active and len(allowed & active) > len(active) / 2:
+        reasons.append("Affected tickets and their direct neighbours exceed half of active work.")
+    mode = "full" if reasons else "incremental"
+    guard = {
+        "mode": mode,
+        "fallback_reason": "; ".join(reasons) if reasons else None,
+        "plan_version": saved_state.get("plan_version"),
+        "action_ids": sorted(str(item.get("id")) for item in resolver_actions),
+        "action_refs": [
+            {"run_hash": str(item.get("run_hash") or ""), "action_id": str(item.get("id") or "")}
+            for item in resolver_actions if item.get("run_hash") and item.get("id")
+        ],
+        "actions": resolver_actions,
+        "affected_ticket_ids": sorted(affected),
+        "allowed_ticket_ids": sorted(allowed),
+        "baseline_ticket_ids": sorted(by_id),
+        "baseline_ticket_hashes": old_hashes,
+        "baseline_ticket_hashes_without_phase": hashes_without_phase,
+        "baseline_criteria": criteria,
+        "allowed_criterion_ids": sorted(allowed_criteria),
+        "max_new_tickets": create_actions,
+    }
+    return guard
 
 
 def current_request(
@@ -306,8 +557,7 @@ def current_request(
         raise PlannerRequestChanged(f"{control_key}: wait for the Coordinator to complete the reset")
     matched = [item for item in items if str(item.get("id") or "") == comment_id]
     focus = planner_focus(matched[0]) if len(matched) == 1 else None
-    if focus is None:
-        raise PlannerRequestChanged(f"{control_key}: planner command comment was removed or changed")
+    resolver_planner_request = False
     team = bot_team_config("rbac-project-coordinator")
     team_field_id = team["jira_team_field_id"]
     if control_key.split("-", 1)[0] != team["jira-project"]:
@@ -325,6 +575,50 @@ def current_request(
         recovered = recover_prepared_publication(control_key, saved_state, items, comment_id)
         if recovered is not None:
             return recovered
+    pending_resolver_actions = []
+    if saved_state is not None and saved_state.get("status") == "published":
+        consumed = {
+            (str(item.get("run_hash") or ""), str(item.get("action_id") or ""))
+            for item in saved_state.get("resolver_plan_action_refs", [])
+            if isinstance(item, dict)
+        }
+        pending_resolver_actions = [
+            action for action in accepted_resolver_planner_actions(
+                control_key, int(saved_state.get("plan_version") or 0),
+            )
+            if (str(action.get("run_hash") or ""), str(action.get("id") or "")) not in consumed
+        ]
+        if focus is None and len(matched) == 1 and any(
+            str(action.get("decision_comment_id") or "") == comment_id
+            and str(action.get("decision_author_id") or "") == jira_author_id(matched[0])
+            for action in pending_resolver_actions
+        ):
+            resolver_planner_request = True
+            focus = "Accepted Resolver actions: " + ", ".join(
+                str(action.get("id")) for action in pending_resolver_actions
+            )
+    staged_guard = None
+    if (
+        saved_state is not None and saved_state.get("status") in {"mapping", "prepared"}
+        and saved_state.get("request_comment_id") == comment_id
+    ):
+        if saved_state.get("status") == "mapping":
+            pending_review = saved_state.get("pending_repository_review") or {}
+            saved_manifest = pending_review.get("validation_manifest") or saved_state.get("validation_manifest") or {}
+        else:
+            saved_manifest = saved_state.get("validation_manifest") or {}
+        candidate_guard = saved_manifest.get("incremental_plan_guard")
+        if isinstance(candidate_guard, dict) and len(matched) == 1 and any(
+            isinstance(action, dict) and str(action.get("decision_comment_id") or "") == comment_id
+            and str(action.get("decision_author_id") or "") == jira_author_id(matched[0])
+            for action in candidate_guard.get("actions", [])
+        ):
+            staged_guard = candidate_guard
+            if focus is None:
+                resolver_planner_request = True
+                focus = "Accepted Resolver actions: " + ", ".join(candidate_guard.get("action_ids", []))
+    if focus is None:
+        raise PlannerRequestChanged(f"{control_key}: planner or accepted Resolver command was removed or changed")
     has_receipt = any(receipt_matches_draft(item, comment_id, saved_state) for item in items)
     if has_receipt and not (
         saved_plan is not None
@@ -413,6 +707,14 @@ def current_request(
                 for record in [*carried_resolutions, *earlier_inputs.get("carried_question_resolutions", [])]
             }
         prior_question_ids = {item["id"] for item in prior_questions}
+        resolver_answers = accepted_resolver_answers(
+            control_key, saved_state.get("plan_version", 0), prior_question_ids,
+        ) if saved_state and saved_state.get("status") == "published" else {}
+        answers.update(resolver_answers)
+        recorded_answers.update({
+            question_id: str(answer["comment_id"])
+            for question_id, answer in resolver_answers.items()
+        })
         missed_question_ids = (
             (prior_question_ids & earlier_question_ids) - recorded_answers.keys() - previously_closed_ids
         )
@@ -442,13 +744,12 @@ def current_request(
     implementation_tickets = []
     deferred_placement_keys = []
     split_recommendations = {}
+    external_dependencies = {}
     ticket_snapshot_hash = ""
     ticket_snapshot = {}
     if re.fullmatch(r"customfield_\d+", team_field_id):
         siblings = search_all(f'parent = "{parent}" ORDER BY key ASC')
-        children = implementation_children(
-            siblings, control, team_field_id, control_label, team_scoped=placement.enabled(),
-        )
+        children = implementation_children(siblings, control, team_field_id, control_label)
         control_keys = {key_of(control)} | {
             key_of(item) for item in siblings
             if parent_key(item) == parent and is_control_ticket(item, control_label)
@@ -499,6 +800,19 @@ def current_request(
             if record["resolution"]["question_id"] not in obsolete_questions
         ]
         implementation_tickets = [issue_context(item, team_field_id, team) for item in planning_children]
+        epic_children_by_key = {key_of(item): item for item in epic_children}
+        for child in planning_children:
+            child_key = key_of(child)
+            for blocker_key in sorted(linked_issues(child)[0] - planning_keys):
+                blocker = epic_children_by_key.get(blocker_key)
+                in_epic = blocker is not None
+                if blocker is None:
+                    blocker = get_issue(blocker_key, fields="status,parent")
+                external_dependencies.setdefault(child_key, []).append({
+                    "key": blocker_key,
+                    "status": status_name(blocker) or "Unknown",
+                    "in_epic": in_epic,
+                })
         for context in [parent_context, control_context, *implementation_tickets]:
             context["blockers"] = [key for key in context["blockers"] if key not in completed_keys]
             context["related"] = [key for key in context["related"] if key not in skipped_keys]
@@ -506,11 +820,7 @@ def current_request(
         ticket_snapshot_hash = ticket_plan_digest(ticket_snapshot)
     if previous_review and previous_review.get("ticket_snapshot_hash") != ticket_snapshot_hash:
         previous_review = None
-    project_repos = load_project_repos()
-    repo_catalog = {
-        **json.loads((REVIEW_AGENT / "project-repos.json").read_text(encoding="utf-8")),
-        **project_repos,
-    }
+    repo_catalog = load_project_repos()
     context = yaml.safe_load((REVIEW_AGENT / "review-context.yaml").read_text(encoding="utf-8"))
     profiles = context.get("repositories") if isinstance(context, dict) else None
     if not isinstance(profiles, dict):
@@ -539,12 +849,12 @@ def current_request(
     scope_team = control_context.get("team_id")
     if placement.enabled():
         for (owner_id, repo), name in placement.catalog_pairs(
-            catalog, project_repos, team_field_id, team["jira-project"],
+            catalog, load_project_repos(), team_field_id, team["jira-project"],
         ).items():
             if not scope_team or owner_id == scope_team:
                 placement_teams.setdefault(repo, {})[owner_id] = name
     agent_name = next(name for name, agent in catalog["agents"].items() if agent == implementation)
-    native_repositories = set(project_repos) & coordinator_repositories() & {
+    native_repositories = set(load_project_repos()) & coordinator_repositories() & {
         repo["name"] for repo in implementation["repositories"]
     }
     child_teams = {ticket["team_id"] for ticket in implementation_tickets if ticket.get("team_id")}
@@ -566,13 +876,12 @@ def current_request(
     }
     for name, route in delegated.items():
         agent = catalog["agents"][route["agent"]]
-        agent_routes.setdefault(name, {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]})
+        agent_routes[name] = {**route, "config_path": agent["config_path"], "trigger": agent["trigger"]}
     available_repositories = native_repositories | delegated.keys()
     available_repositories.update(placement_teams.keys() & repo_catalog.keys())
     if placement.enabled():
         available_repositories.update(
             label[5:] for ticket in implementation_tickets for label in ticket["repo_labels"]
-            if label[5:] in repo_catalog
         )
     data = {
         "control_key": control_key,
@@ -584,6 +893,7 @@ def current_request(
         "control": control_context,
         "parent": parent_context,
         "implementation_tickets": implementation_tickets,
+        **({"external_dependencies": external_dependencies} if external_dependencies else {}),
         "ticket_snapshot": ticket_snapshot,
         "ticket_snapshot_hash": ticket_snapshot_hash,
         "available_repositories": sorted(available_repositories),
@@ -601,6 +911,15 @@ def current_request(
         "docs_allowed_repositories": sorted(docs_repos),
         "warnings": warnings,
     }
+    if staged_guard is not None:
+        data["incremental_plan_guard"] = staged_guard
+    elif saved_state is not None and saved_state.get("status") == "published":
+        guard = incremental_plan_guard(
+            saved_state, ticket_snapshot_hash, pending_resolver_actions,
+            force_full=bool(pending_resolver_actions and not resolver_planner_request),
+        )
+        if guard:
+            data["incremental_plan_guard"] = guard
     request_id = planner_request_id(data, implementation["trigger"]["jira"]["labels"][0])
     browse_url = str(control.get("browse_url") or "")
     browse_base, _, browse_key = browse_url.rpartition("/browse/")
@@ -663,6 +982,11 @@ def planner_validation_manifest(manifest: dict) -> dict:
         "ticket_snapshot_hash": manifest["ticket_snapshot_hash"],
         "implementation_tickets": manifest.get("implementation_tickets", []),
         "available_repositories": manifest.get("available_repositories", []),
+        "agent_routes": manifest.get("agent_routes", {}),
+        **({"external_dependencies": manifest["external_dependencies"]}
+           if manifest.get("external_dependencies") else {}),
+        **({"manual_parking": manifest["manual_parking"]}
+           if manifest.get("manual_parking") else {}),
         **({"delegated_implementations": manifest["delegated_implementations"]}
            if manifest.get("delegated_implementations") else {}),
         "context_available": manifest.get("context_available", True),
@@ -670,6 +994,8 @@ def planner_validation_manifest(manifest: dict) -> dict:
         "prior_questions": manifest.get("prior_questions", []),
         **({"carried_question_resolutions": manifest["carried_question_resolutions"]}
            if manifest.get("carried_question_resolutions") else {}),
+        **({"incremental_plan_guard": manifest["incremental_plan_guard"]}
+           if manifest.get("incremental_plan_guard") else {}),
     }
 
 
@@ -764,7 +1090,10 @@ def publish_repository_review(manifest_path: Path, review_path: Path) -> dict:
         f"repo:{item['repository']}" for item in review["tickets"]
         if item.get("repository") and f"repo:{item['repository']}" not in selected
     })
-    unresolved = unresolved_tickets(review["tickets"], manifest, selected)
+    unresolved = [
+        item["ticket_id"] for item in review["tickets"]
+        if item.get("repository") is None or f"repo:{item['repository']}" in missing_labels
+    ]
     record = repository_review_record(manifest, review, unresolved, None)
     staged = stage_repository_review(manifest, record)
     effective = staged.get("pending_repository_review") or staged["repository_review"]
@@ -855,7 +1184,10 @@ def require_repository_review(manifest: dict, plan: dict | None) -> dict:
         return review
     mappings = {item["ticket_id"]: item["repository"] for item in review["tickets"]}
     selected = repository_label_hints(manifest)
-    unresolved = set(unresolved_tickets(review["tickets"], manifest, selected))
+    unresolved = {
+        ticket_id for ticket_id, repository in mappings.items()
+        if repository is None or f"repo:{repository}" not in selected
+    }
     needs_info = review.get("needs_info", [])
     if not isinstance(needs_info, list) or any(not isinstance(item, str) for item in needs_info):
         raise ValueError("Repository review needs_info must be a list of ticket keys")
@@ -882,10 +1214,8 @@ def require_repository_review(manifest: dict, plan: dict | None) -> dict:
         routing = ticket.get("routing") or {}
         if repository is not None and routing.get("repository") != repository:
             raise ValueError(f"{ticket_id} repository differs from the published repository review; request a new plan")
-        if ticket_id in unresolved and (
-            routing.get("lane") != "human" or ticket_id not in question_tickets
-        ):
-            raise ValueError(f"{ticket_id} has unresolved repository context and needs a human-routed blocking question")
+        if ticket_id in unresolved and ticket_id not in question_tickets:
+            raise ValueError(f"{ticket_id} has unresolved repository context and needs a blocking question")
     for ticket in plan.get("tickets", []):
         if not isinstance(ticket, dict) or ticket.get("action") == "remove_from_epic":
             continue
@@ -959,6 +1289,10 @@ def publish(manifest_path: Path) -> dict:
         "previous_repository_review": previous_repository_review,
         "pending_repository_review": None,
         "plan": plan_data,
+        **({
+            "resolver_plan_action_refs": manifest["incremental_plan_guard"].get("action_refs", []),
+            "resolver_plan_source_version": manifest["incremental_plan_guard"].get("plan_version"),
+        } if manifest.get("incremental_plan_guard") else {}),
     }
     if same_request:
         if current["status"] == "published":
@@ -1043,10 +1377,14 @@ def publish(manifest_path: Path) -> dict:
     # The task document is the durable source; Jira carries the request receipt.
     store_state(control_key, document, restart_from=saved if placed and current != document else None)
     comment = call("jira_add_comment", {"issue_key": control_key, "comment": body})
-    published = dict(document)
-    published["status"] = "published"
-    published["published_comment_id"] = str(comment.get("id") or "")
+    published_comment_id = str(comment.get("id") or "")
+    published = finalize_published_document(document, published_comment_id)
     stored = store_state(control_key, published)
+    mark_resolver_planner_actions_published(
+        control_key, parent_key_value, str(request["control"].get("summary") or control_key),
+        int(document.get("resolver_plan_source_version") or 0),
+        document.get("resolver_plan_action_refs") or [], published_comment_id,
+    )
     return {"status": "published", "control_key": control_key,
             "comment_id": comment.get("id"), "task_document_revision": stored["revision"],
             "warnings": warnings}

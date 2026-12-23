@@ -2,7 +2,7 @@ workflow: ./workflows/project-coordinator
 source: scheduled
 runtime: opencode
 provider: rehor-openai
-model: gpt-6.1-sol
+model: gpt-5.6-luna
 image:
   repository: quay.io/redhat-services-prod/hcc-accessmanagement-tenant/fabric-access-ai-dev
   tag: latest

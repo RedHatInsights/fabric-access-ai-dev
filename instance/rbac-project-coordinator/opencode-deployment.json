@@ -14,8 +14,15 @@
         "apiKey": "{env:REHOR_MODEL_PROXY_TOKEN}"
       },
       "models": {
-        "gpt-6.1-sol": {
-          "name": "GPT-6.1 Sol",
+        "gpt-5.6-luna": {
+          "name": "GPT-5.6 Luna",
+          "capabilities": { "reasoning": { "supported": true } },
+          "settings": {
+            "reasoningEffort": "medium"
+          }
+        },
+        "gpt-6-luna": {
+          "name": "GPT-6 Luna",
           "capabilities": { "reasoning": { "supported": true } },
           "settings": {
             "reasoningEffort": "medium"
